@@ -79,6 +79,18 @@
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4191.47" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\third_party\Flyleaf\FlyleafLib\FlyleafLib.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\third_party\Flyleaf\LICENSE.txt" Condition="Exists('..\third_party\Flyleaf\LICENSE.txt')">
+      <Link>Licenses\Flyleaf-LGPL-3.0.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+
 
   <!--
     ============================================================
