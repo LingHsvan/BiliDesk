@@ -326,4 +326,93 @@ public class WasapiExclusiveDolbyBackendTests
 
         Assert.Equal(0L, clock.GetPositionTicks());
     }
+
+    private sealed class FakeAudioClient(Func<int> onStart) : IAudioClient
+    {
+        public int Initialize(int shareMode, uint streamFlags, long hnsBufferDuration, long hnsPeriodicity, IntPtr pFormat, IntPtr audioSessionGuid) => 0;
+        public int GetBufferSize(out uint pNumBufferFrames) { pNumBufferFrames = 6144; return 0; }
+        public int GetStreamLatency(out long phnsLatency) { phnsLatency = 0; return 0; }
+        public int GetCurrentPadding(out uint pNumPaddingFrames) { pNumPaddingFrames = 0; return 0; }
+        public int IsFormatSupported(int shareMode, IntPtr pFormat, out IntPtr ppClosestMatch) { ppClosestMatch = IntPtr.Zero; return 0; }
+        public int GetMixFormat(out IntPtr ppDeviceFormat) { ppDeviceFormat = IntPtr.Zero; return 0; }
+        public int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod) { phnsDefaultDevicePeriod = 0; phnsMinimumDevicePeriod = 0; return 0; }
+        public int Start() => onStart();
+        public int Stop() => 0;
+        public int Reset() => 0;
+        public int SetEventHandle(IntPtr eventHandle) => 0;
+        public int GetService(ref Guid riid, out object ppv) { ppv = null!; return unchecked((int)0x80004002); }
+    }
+
+    [Fact]
+    public void Seek_WhenAudioClientStartReturnsFailureHresult_SignalsFaultAndReleasesBackpressure()
+    {
+        var ac = new FakeAudioClient(() => unchecked((int)0x88890004)); // AUDCLNT_E_DEVICE_INVALIDATED
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock: null, audioClient: ac);
+
+        for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+        {
+            var pkt = MakeEac3SingleBurstPacket(i, ptsTicks: i * 320_000L);
+            Assert.True(backend.OnRawAudioPacket(in pkt));
+        }
+        // Seek 会先清空队列，再模拟重启失败
+        int faultCount = 0;
+        string? faultReason = null;
+        backend.Faulted += msg =>
+        {
+            faultReason = msg;
+            Interlocked.Increment(ref faultCount);
+        };
+
+        backend.Seek(12.5);
+
+        Assert.False(backend.IsRunningForTest);
+        Assert.True(backend.HasQueueSpaceForTest);
+        Assert.Equal(1, faultCount);
+        Assert.Contains("Seek", faultReason);
+        Assert.Contains("88890004", faultReason, StringComparison.OrdinalIgnoreCase);
+
+        backend.SignalFaultForTest("duplicate");
+        Assert.Equal(1, faultCount);
+    }
+
+    [Fact]
+    public void Seek_WhenAudioClientStartThrows_SignalsFaultAndStopsRunning()
+    {
+        var ac = new FakeAudioClient(() => throw new System.Runtime.InteropServices.COMException("restart boom", unchecked((int)0x88890004)));
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock: null, audioClient: ac);
+
+        int faultCount = 0;
+        string? faultReason = null;
+        backend.Faulted += msg =>
+        {
+            faultReason = msg;
+            Interlocked.Increment(ref faultCount);
+        };
+
+        backend.Seek(3.0);
+
+        Assert.False(backend.IsRunningForTest);
+        Assert.True(backend.HasQueueSpaceForTest);
+        Assert.Equal(1, faultCount);
+        Assert.Contains("Seek", faultReason);
+        Assert.Contains("restart boom", faultReason);
+    }
+
+    [Fact]
+    public void Seek_WhenAudioClientStartReturnsNotStopped_DoesNotFault()
+    {
+        var ac = new FakeAudioClient(() => unchecked((int)0x88890005)); // AUDCLNT_E_NOT_STOPPED
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock: null, audioClient: ac);
+
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+
+        backend.Seek(5.0);
+
+        Assert.True(backend.IsRunningForTest);
+        Assert.Equal(0, faultCount);
+    }
 }

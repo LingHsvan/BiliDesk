@@ -62,7 +62,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
 
     public event Action<string>? Faulted;
 
-    internal void EnableTestSession(int negotiatedSampleRate = 48_000, WasapiExclusiveAudioClock? clock = null)
+    internal void EnableTestSession(int negotiatedSampleRate = 48_000, WasapiExclusiveAudioClock? clock = null, IAudioClient? audioClient = null)
     {
         lock (_packetGate)
         {
@@ -79,6 +79,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         _negotiatedBytesPerSec = negotiatedSampleRate == 44_100 ? 705_600u : 768_000u;
         _underrunSilenceBytesRemainder = 0;
         _clock = clock;
+        _audioClient = audioClient;
         _bufferFrames = Iec61937Eac3Packetizer.FrameSizeBytes / WaveFormatExtensibleIec61937.DefaultBlockAlign;
         Interlocked.Exchange(ref _faultSignaled, 0);
         _paused = false;
@@ -574,6 +575,26 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         _clock?.RecordUnderrunSilence(ticks);
     }
 
+    private void RestartAudioClientLocked(IAudioClient ac, string errorPrefix)
+    {
+        try
+        {
+            int hr = ac.Start();
+            if (hr < 0 && hr != AudclntENotStopped)
+            {
+                SignalFault($"{errorPrefix}失败: 0x{hr:X8}");
+                return;
+            }
+            _clock?.SetPaused(false);
+            _paused = false;
+            try { _bufferEvent?.Set(); } catch { }
+        }
+        catch (Exception ex)
+        {
+            SignalFault($"{errorPrefix}异常: {ex.Message}");
+        }
+    }
+
     public void Play()
     {
         lock (_stateGate)
@@ -581,22 +602,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             if (_disposed || !_running || !_paused) return;
             var ac = _audioClient;
             if (ac == null) return;
-            try
-            {
-                int hr = ac.Start();
-                if (hr < 0 && hr != AudclntENotStopped)
-                {
-                    SignalFault($"IAudioClient.Start 失败: 0x{hr:X8}");
-                    return;
-                }
-                _clock?.SetPaused(false);
-                _paused = false;
-                try { _bufferEvent?.Set(); } catch { }
-            }
-            catch (Exception ex)
-            {
-                SignalFault($"IAudioClient.Start 异常: {ex.Message}");
-            }
+            RestartAudioClientLocked(ac, "IAudioClient.Start ");
         }
     }
 
@@ -627,19 +633,8 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 try { _audioClient?.Reset(); } catch { }
                 if (double.IsFinite(seconds) && seconds >= 0)
                     _clock?.ResetAnchor((long)Math.Round(seconds * 10_000_000.0));
-                if (!wasPaused && _running && !_disposed)
-                {
-                    try
-                    {
-                        if (_audioClient?.Start() is int hr && (hr >= 0 || hr == AudclntENotStopped))
-                        {
-                            _clock?.SetPaused(false);
-                            _paused = false;
-                            try { _bufferEvent?.Set(); } catch { }
-                        }
-                    }
-                    catch { }
-                }
+                if (!wasPaused && _running && !_disposed && _audioClient is { } ac)
+                    RestartAudioClientLocked(ac, "Seek 后重启 IAudioClient.Start ");
             }
         }
     }
