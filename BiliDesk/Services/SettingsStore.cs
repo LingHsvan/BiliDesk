@@ -422,6 +422,19 @@ public class SettingsStore
     /// <summary>启用 WASAPI 独占模式 IEC 61937 E-AC-3 源码直通（路由 C）。</summary>
     public bool EnableDolbyPassthrough { get; set; }
 
+    /// <summary>启用 NVIDIA RTX 视频超分辨率（VSR）。</summary>
+    public bool RtxVsrEnabled { get; set; }
+
+    /// <summary>NVIDIA RTX VSR 档位（0 = 自动，1..4 = 质量档位 1–4）。</summary>
+    public int RtxVsrQuality { get; set; }
+
+    /// <summary>启用 NVIDIA RTX TrueHDR（SDR 转 HDR）。</summary>
+    public bool RtxTrueHdrEnabled { get; set; }
+
+    public event Action? VideoEnhancementSettingsChanged;
+
+    public void NotifyVideoEnhancementSettingsChanged() => VideoEnhancementSettingsChanged?.Invoke();
+
     /// <summary>
     /// 下次打开视频时自动跳到此前的观看进度(默认开)。
     /// 关闭后仍然记录进度, 只是不自动跳转 —— 给"想从头再看一遍"的用户留一个入口。
@@ -1251,6 +1264,9 @@ public class SettingsStore
         PreferredAudioTier = AudioPreference.Normalize(s.PreferredAudioTier);
         EnableWinRtDolbyAtmos = s.EnableWinRtDolbyAtmos;
         EnableDolbyPassthrough = s.EnableDolbyPassthrough;
+        RtxVsrEnabled = s.RtxVsrEnabled;
+        RtxVsrQuality = Math.Clamp(s.RtxVsrQuality, 0, 4);
+        RtxTrueHdrEnabled = s.RtxTrueHdrEnabled;
 
         // 播放器窗口大小记忆: 老配置没有这三个字段 ⇒
         // AppSettings 的初始化值就是"开启 + 尚未记过尺寸(0)", 不需要版本兼容。
@@ -1514,6 +1530,9 @@ public class SettingsStore
         PreferredAudioTier = PreferredAudioTier,
         EnableWinRtDolbyAtmos = EnableWinRtDolbyAtmos,
         EnableDolbyPassthrough = EnableDolbyPassthrough,
+        RtxVsrEnabled = RtxVsrEnabled,
+        RtxVsrQuality = Math.Clamp(RtxVsrQuality, 0, 4),
+        RtxTrueHdrEnabled = RtxTrueHdrEnabled,
         AutoResume = AutoResume,
         OpenVideoOnComments = OpenVideoOnComments,
         SaveReply = SaveReply,

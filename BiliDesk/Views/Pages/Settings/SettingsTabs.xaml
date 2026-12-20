@@ -1124,6 +1124,58 @@
                                   VerticalAlignment="Center"
                                   IsChecked="{Binding HardwareDecoding, Mode=TwoWay}" />
                     </Grid>
+
+                    <!-- 组九: 视频增强 (NVIDIA RTX) -->
+                    <Border Style="{StaticResource SettingsGroupDivider}" />
+                    <ContentControl Content="视频增强 (NVIDIA RTX)" Style="{StaticResource SettingsGroupHeaderStyle}" />
+
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="NVIDIA RTX 视频超分辨率 (VSR)" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="通过 D3D11VP 调用 RTX VSR 提升低分辨率视频清晰度（需 NVIDIA RTX 显卡与驱动支持）"
+                                       Style="{StaticResource SettingsRowDescStyle}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding RtxVsrEnabled, Mode=TwoWay}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
+                    <Grid Style="{StaticResource SettingsRowStyle}" IsEnabled="{Binding CanPickRtxVsrQuality}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="RTX VSR 增强档位" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="档位越高锐化与降噪越强、GPU 占用更高；自动档由 NVIDIA 驱动动态调节"
+                                       Style="{StaticResource SettingsRowDescStyle}" />
+                        </StackPanel>
+                        <ComboBox Grid.Column="1" Style="{StaticResource SettingsComboStyle}"
+                                  Width="170" VerticalAlignment="Center"
+                                  ItemsSource="{Binding RtxVsrQualityOptions}"
+                                  SelectedItem="{Binding RtxVsrQualitySelected, Mode=TwoWay}" />
+                    </Grid>
+                    <Border Style="{StaticResource SettingsRowDivider}" />
+
+                    <Grid Style="{StaticResource SettingsRowStyle}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock Text="NVIDIA RTX TrueHDR (SDR 转 HDR)" Style="{StaticResource SettingsRowTitleStyle}" />
+                            <TextBlock Text="仅在 HDR 显示模式且播放 SDR 视频时生效；经 PQ10 → FP16 scRGB 着色器桥接合成，不支持时静默降级"
+                                       Style="{StaticResource SettingsRowDescStyle}" />
+                        </StackPanel>
+                        <CheckBox Grid.Column="1" Style="{StaticResource SettingsToggleStyle}"
+                                  VerticalAlignment="Center"
+                                  IsChecked="{Binding RtxTrueHdrEnabled, Mode=TwoWay}" />
+                    </Grid>
                 </StackPanel>
             </Border>
 

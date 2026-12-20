@@ -179,6 +179,7 @@ public partial class PlayerWindow : FluentWindow
         Svc.Settings.SponsorBlockChanged += OnSponsorSettingsChanged;
         // 字幕设置: 字号/开关在设置页改了要立刻反映到播放中的窗口
         Svc.Settings.SubtitleSettingsChanged += OnSubtitleSettingsChanged;
+        Svc.Settings.VideoEnhancementSettingsChanged += OnVideoEnhancementSettingsChanged;
         // 进度条色块是按像素摆的, 控件一改宽度就得重画(窗口缩放、切全屏、控制栏重排都会触发)。
         // 重画成本只有几个 Rectangle, 不必做节流。
         SponsorMarks.SizeChanged += (_, _) => RenderSponsorMarks();

@@ -247,6 +247,7 @@ public partial class PlayerWindow : FluentWindow
         CancelAutoPlayCountdown();
         // 字幕: 退订 + 掐掉还没回来的请求(在飞的下载不能留着写已关闭窗口的状态)
         Svc.Settings.SubtitleSettingsChanged -= OnSubtitleSettingsChanged;
+        Svc.Settings.VideoEnhancementSettingsChanged -= OnVideoEnhancementSettingsChanged;
         CancelSubtitleFetch();
         _subtitleTracks.Clear();
         _subtitleCues.Clear();

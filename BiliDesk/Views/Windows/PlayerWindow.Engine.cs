@@ -227,6 +227,7 @@ public partial class PlayerWindow
                 $"[flyleaf] engine initialized surface=0x{fv.HostHandle.ToInt64():X}\n");
             engine.SetVolume(_volumeCache);
             engine.SetMute(false);
+            ApplyVideoEnhancementSettings(engine);
             return engine;
         }
         catch (Exception ex)
@@ -235,6 +236,25 @@ public partial class PlayerWindow
             WritePlayerDebug($"[flyleaf] engine init failed: {ex}\n");
             return null;
         }
+    }
+
+    private void OnVideoEnhancementSettingsChanged()
+    {
+        if (_closing || _engine == null) return;
+        ApplyVideoEnhancementSettings(_engine);
+    }
+
+    private static void ApplyVideoEnhancementSettings(IPlayerEngine engine)
+    {
+        try
+        {
+            engine.TrueHdrEnabled = Svc.Settings.RtxTrueHdrEnabled;
+            if (engine is FlyleafPlayerEngine fle)
+                _ = fle.ApplyRtxVsrModeAsync(Svc.Settings.RtxVsrEnabled, Svc.Settings.RtxVsrQuality);
+            else
+                engine.VideoSuperResolutionEnabled = Svc.Settings.RtxVsrEnabled;
+        }
+        catch { }
     }
 
     /// <summary>窗口加载完成时调用：建引擎并兑现加载前挂起的起播请求。</summary>
