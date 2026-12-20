@@ -1,5 +1,6 @@
 using System.Linq;
 using BiliDesk.Models;
+using BiliDesk.Services;
 using Xunit;
 
 namespace BiliDesk.Tests;
@@ -66,4 +67,22 @@ public class QualityPreferenceTests
     [Fact]
     public void LabelOf_AutoHasShortLabelForControlBar() =>
         Assert.Equal("自动", QualityPreference.ShortLabelOf(QualityPreference.AutoQn));
+
+    [Fact]
+    public void BuildDashFnval_AlwaysIncludesHdrAndDolbyVisionBits()
+    {
+        // 未开启高音质且 qn < 125 时仍必须包含 DASH(16) | HDR(64) | 杜比视界(512) = 592
+        int baseFnval = int.Parse(ApiClient.BuildDashFnval(wantHighQualityStreams: false));
+        Assert.Equal(592, baseFnval);
+        Assert.True((baseFnval & 16) != 0);
+        Assert.True((baseFnval & 64) != 0);
+        Assert.True((baseFnval & 512) != 0);
+
+        // 高音质/目录探测升级为 4048
+        int fullFnval = int.Parse(ApiClient.BuildDashFnval(wantHighQualityStreams: true));
+        Assert.Equal(4048, fullFnval);
+        Assert.True((fullFnval & 64) != 0);
+        Assert.True((fullFnval & 512) != 0);
+        Assert.True((fullFnval & 256) != 0);
+    }
 }

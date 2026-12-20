@@ -186,6 +186,30 @@ public class AudioSinkRouterTests
         Assert.Equal(WinRtAudioSourceMode.HttpRangeStream, cacheDisabled);
     }
 
+    [Fact]
+    public void ResolveWinRtSourceMode_NonLoopbackFallbackCdnUrl_UsesHttpRangeStream()
+    {
+        var mode = AudioSinkRouter.ResolveWinRtSourceMode(new AudioRouteRequest
+        {
+            ProxyAudioUrl = "https://upos-sz-mirror.bilivideo.com/dolby.m4s",
+            OriginalAudioUrl = "https://upos-sz-mirror.bilivideo.com/dolby.m4s",
+            PlayCacheDisabled = false,
+        });
+        Assert.Equal(WinRtAudioSourceMode.HttpRangeStream, mode);
+    }
+
+    [Fact]
+    public void ResolveWinRtSourceMode_LocalFileUri_UsesUriModeEvenWhenPlayCacheDisabled()
+    {
+        var mode = AudioSinkRouter.ResolveWinRtSourceMode(new AudioRouteRequest
+        {
+            ProxyAudioUrl = null,
+            OriginalAudioUrl = "file:///C:/Videos/dolby_track.m4s",
+            PlayCacheDisabled = true,
+        });
+        Assert.Equal(WinRtAudioSourceMode.LoopbackProxy, mode);
+    }
+
     [Theory]
     [InlineData(1.5)]
     [InlineData(0.75)]

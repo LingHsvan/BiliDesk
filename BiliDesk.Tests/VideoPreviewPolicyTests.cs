@@ -103,4 +103,24 @@ public class VideoPreviewPolicyTests
     [InlineData(-1, -1)]
     public void FitFrame_InvalidSource_ReturnsZero(int sw, int sh)
         => Assert.Equal((0, 0), VideoPreviewPolicy.FitFrame(sw, sh));
+
+    [Theory]
+    [InlineData(1920, 1080, 0, 0, 480, 270)]
+    [InlineData(1920, 1080, 0, 90, 270, 480)]
+    [InlineData(1920, 1080, 0, 270, 270, 480)]
+    [InlineData(1920, 1080, 0, 180, 480, 270)]
+    [InlineData(1440, 1080, 16.0 / 9.0, 90, 270, 480)]
+    public void ResolvePreviewSourceSize_SwapsDimensionsForQuarterTurnAndAppliesDar(
+        int rawW,
+        int rawH,
+        double dar,
+        uint rotation,
+        int expectedW,
+        int expectedH)
+    {
+        var (dispW, dispH) = VideoPreviewService.ResolvePreviewSourceSize(rawW, rawH, dar, rotation);
+        var (fitW, fitH) = VideoPreviewPolicy.FitFrame(dispW, dispH);
+        Assert.Equal(expectedW, fitW);
+        Assert.Equal(expectedH, fitH);
+    }
 }

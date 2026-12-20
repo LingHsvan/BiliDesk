@@ -236,4 +236,94 @@ public class WasapiExclusiveDolbyBackendTests
         Assert.False(backend.OnRawAudioPacket(in pkt));
         Assert.Equal(1, faultCount);
     }
+
+    private sealed class FakeRenderClient(Func<uint, (int hr, IntPtr ptr)> onGetBuffer) : IAudioRenderClient
+    {
+        public int GetBuffer(uint numFramesRequested, out IntPtr ppData)
+        {
+            var res = onGetBuffer(numFramesRequested);
+            ppData = res.ptr;
+            return res.hr;
+        }
+
+        public int ReleaseBuffer(uint numFramesWritten, uint dwFlags) => 0;
+    }
+
+    private sealed class FakeWasapiClockSource : IWasapiClockSource
+    {
+        public ulong PositionBytes { get; set; }
+        public int GetFrequency(out ulong frequency)
+        {
+            frequency = 768_000;
+            return 0;
+        }
+        public int GetPosition(out ulong position, out ulong qpcPosition)
+        {
+            position = PositionBytes;
+            qpcPosition = 0;
+            return 0;
+        }
+    }
+
+    [Fact]
+    public void RunRenderIteration_BufferTooLargeWhileNotPaused_DoesNotFaultOrStop()
+    {
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000);
+
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+
+        var rc = new FakeRenderClient(_ => (WasapiConstants.AUDCLNT_E_BUFFER_TOO_LARGE, IntPtr.Zero));
+        backend.RunRenderIterationForTest(rc, bufferFrames: 6144);
+
+        Assert.True(backend.IsRunningForTest);
+        Assert.Equal(0, faultCount);
+    }
+
+    [Fact]
+    public void RunRenderIteration_ExceptionReleasesBackpressureAndDeduplicatesFaulted()
+    {
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000);
+
+        for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+        {
+            var pkt = MakeEac3SingleBurstPacket(i, ptsTicks: i * 320_000L);
+            Assert.True(backend.OnRawAudioPacket(in pkt));
+        }
+        Assert.False(backend.HasQueueSpaceForTest);
+
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+
+        var rc = new FakeRenderClient(_ => throw new System.Runtime.InteropServices.COMException("device invalidated", unchecked((int)0x88890004)));
+        backend.RunRenderIterationForTest(rc, bufferFrames: 6144);
+
+        Assert.False(backend.IsRunningForTest);
+        Assert.True(backend.HasQueueSpaceForTest);
+        Assert.Equal(1, faultCount);
+
+        // 重复故障不得二次派发 Faulted
+        backend.SignalFaultForTest("duplicate");
+        Assert.Equal(1, faultCount);
+    }
+
+    [Fact]
+    public void RenderIntoBuffer_UnderrunSilence_IsDeductedFromClock()
+    {
+        var clockSource = new FakeWasapiClockSource { PositionBytes = 0 };
+        var clock = new WasapiExclusiveAudioClock(clockSource, () => 0, deferHwOrigin: true) { IsActive = true };
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock);
+
+        Assert.Equal(0L, clock.GetPositionTicks());
+
+        // 空队列下渲染 1 帧（24,576 字节 = 32ms @ 768,000 B/s）并同步推进模拟硬件位置
+        var silenceOut = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
+        backend.RenderIntoBufferForTest(silenceOut);
+        clockSource.PositionBytes += (ulong)silenceOut.Length;
+
+        Assert.Equal(0L, clock.GetPositionTicks());
+    }
 }
