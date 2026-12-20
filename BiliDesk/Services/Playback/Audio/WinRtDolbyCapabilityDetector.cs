@@ -7,8 +7,10 @@ using Windows.Media.Core;
 namespace BiliDesk.Services.Playback.Audio;
 
 /// <summary>
-/// 检测 WinRT 是否具备可解码 Dolby Atmos (E-AC-3 JOC) 依赖子流的第三方扩展（如 Dolby Access / Dolby Audio Extensions），
-/// 显式规避系统内置 CLSID_CMSDDPlusDecMFT（Msauddecmft.dll）跳过 dependent substreams 的限制。
+/// 检测 WinRT 是否具备可用的 E-AC-3 / Dolby Digital Plus 解码器。
+/// Windows 11 开启 Dolby Access（Dolby Atmos for Home Theater / Headphones）后，
+/// WinRT MediaPlayer 依赖系统官方 Microsoft Dolby Digital Plus Decoder MFT 配合
+/// Windows Spatial Audio / Dolby MAT 管线输出全景声，因此只要存在可用 E-AC-3 解码器即放行路由 B。
 /// </summary>
 public static class WinRtDolbyCapabilityDetector
 {
@@ -17,7 +19,7 @@ public static class WinRtDolbyCapabilityDetector
 
     /// <summary>
     /// 评估音轨打开后的解码器支持状态。
-    /// 仅当 DecoderStatus == FullySupported 且非系统内置 MFT 独占时才判定为完整支持 Atmos。
+    /// 以 DecoderStatus == FullySupported 为核心放行条件，不再因仅检测到系统官方 DD+ MFT 而拦截。
     /// </summary>
     public static WinRtDolbyProbeResult EvaluateTrackSupport(
         MediaDecoderStatus decoderStatus,
@@ -35,24 +37,17 @@ public static class WinRtDolbyCapabilityDetector
                 FailureReason: $"AudioTrackSupportInfo.DecoderStatus={statusName}，不支持完整杜比解码");
         }
 
-        if (!hasNonInboxAtmosDecoder)
-        {
-            return new WinRtDolbyProbeResult(
-                Supported: false,
-                IsInboxFallbackOnly: true,
-                DecoderStatusName: statusName,
-                DecoderDisplayName: decoderDisplayName ?? InboxDdPlusDecoderName,
-                FailureReason: "仅检测到系统内置 Microsoft Dolby Digital Plus Decoder MFT，无法解码 Atmos 依赖子流");
-        }
-
+        var isInboxOnly = !hasNonInboxAtmosDecoder;
         return new WinRtDolbyProbeResult(
             Supported: true,
-            IsInboxFallbackOnly: false,
+            IsInboxFallbackOnly: isInboxOnly,
             DecoderStatusName: statusName,
-            DecoderDisplayName: decoderDisplayName);
+            DecoderDisplayName: isInboxOnly
+                ? (decoderDisplayName ?? InboxDdPlusDecoderName)
+                : decoderDisplayName);
     }
 
-    /// <summary>判定 CodecInfo 显示名称是否属于系统内置不支持 Atmos JOC 的基础 DD+ MFT。</summary>
+    /// <summary>判定 CodecInfo 显示名称是否属于系统官方内置 DD+ MFT。</summary>
     public static bool IsInboxDdPlusDecoder(string? displayName)
     {
         if (string.IsNullOrWhiteSpace(displayName)) return false;
@@ -61,7 +56,7 @@ public static class WinRtDolbyCapabilityDetector
             || displayName.Contains("msauddecmft", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>判定 CodecInfo 显示名称是否为 Dolby Access / Dolby Audio Extensions 等支持 JOC 的扩展解码器。</summary>
+    /// <summary>判定 CodecInfo 显示名称是否为第三方 Dolby Access / Dolby Audio Extensions 等扩展解码器。</summary>
     public static bool IsDolbyExtensionDecoder(string? displayName)
     {
         if (string.IsNullOrWhiteSpace(displayName) || IsInboxDdPlusDecoder(displayName)) return false;
@@ -93,9 +88,13 @@ public static class WinRtDolbyCapabilityDetector
 
     public static WinRtDolbyProbeResult EvaluateCodecInfos(IEnumerable<string?> displayNames)
     {
-        bool sawInbox = false;
+        string? inboxDecoderName = null;
+        string? fallbackDecoderName = null;
         foreach (var name in displayNames)
         {
+            if (string.IsNullOrWhiteSpace(name))
+                continue;
+
             if (IsDolbyExtensionDecoder(name))
             {
                 return new WinRtDolbyProbeResult(
@@ -104,18 +103,32 @@ public static class WinRtDolbyCapabilityDetector
                     DecoderStatusName: "ExtensionInstalled",
                     DecoderDisplayName: name);
             }
+
             if (IsInboxDdPlusDecoder(name))
-                sawInbox = true;
+            {
+                inboxDecoderName ??= name;
+                continue;
+            }
+
+            fallbackDecoderName ??= name;
         }
 
-        if (sawInbox)
+        if (inboxDecoderName != null)
         {
             return new WinRtDolbyProbeResult(
-                Supported: false,
+                Supported: true,
                 IsInboxFallbackOnly: true,
                 DecoderStatusName: "InboxOnly",
-                DecoderDisplayName: InboxDdPlusDecoderName,
-                FailureReason: "仅检测到系统内置 Microsoft Dolby Digital Plus Decoder MFT，未安装 Dolby Access 扩展");
+                DecoderDisplayName: inboxDecoderName);
+        }
+
+        if (fallbackDecoderName != null)
+        {
+            return new WinRtDolbyProbeResult(
+                Supported: true,
+                IsInboxFallbackOnly: false,
+                DecoderStatusName: "DecoderAvailable",
+                DecoderDisplayName: fallbackDecoderName);
         }
 
         return new WinRtDolbyProbeResult(

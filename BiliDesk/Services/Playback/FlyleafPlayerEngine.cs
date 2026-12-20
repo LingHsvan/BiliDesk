@@ -692,7 +692,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 var decision = _audioRouter.Decide(routeReq with { PassthroughEnabled = false, PlaybackRate = effRate });
                 if (decision.Route == AudioRouteKind.WinRtDolbyAtmos)
                 {
-                    var winrt = new WinRtDolbyAudioBackend();
+                    var winrt = new WinRtDolbyAudioBackend(msg => SafeLog("[audio-route] " + msg));
                     Action<string> startupLog = msg => SafeLog("[audio-route] WinRT 热降级启动提示: " + msg);
                     winrt.Faulted += startupLog;
                     var ok = winrt.StartAsync(routeReq with { PassthroughEnabled = false, PlaybackRate = effRate }, activeLoadCt).GetAwaiter().GetResult();
@@ -965,7 +965,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
                 if (activatedBackend == null && decision.Route == AudioRouteKind.WinRtDolbyAtmos)
                 {
-                    var winrt = new WinRtDolbyAudioBackend();
+                    var winrt = new WinRtDolbyAudioBackend(msg => SafeLog("[audio-route] " + msg));
                     Action<string> startupLog = msg => SafeLog("[audio-route] WinRT 启动提示: " + msg);
                     winrt.Faulted += startupLog;
                     var ok = winrt.StartAsync(routeRequest, ct).GetAwaiter().GetResult();
@@ -1010,7 +1010,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
                 if (allowExternalRoutes && decision.Route == AudioRouteKind.WinRtDolbyAtmos)
                 {
-                    var winrt = new WinRtDolbyAudioBackend();
+                    var winrt = new WinRtDolbyAudioBackend(msg => SafeLog("[audio-route] " + msg));
                     Action<string> startupLog = msg => SafeLog("[audio-route] WinRT 启动提示: " + msg);
                     winrt.Faulted += startupLog;
                     var ok = winrt.StartAsync(routeRequest, ct).GetAwaiter().GetResult();

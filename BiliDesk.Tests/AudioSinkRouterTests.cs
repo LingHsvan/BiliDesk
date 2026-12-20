@@ -118,10 +118,20 @@ public class AudioSinkRouterTests
 
         var probeInboxOnly = new FakeProbe(
             new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
-            new WinRtDolbyProbeResult(false, true, DecoderDisplayName: WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName));
+            WinRtDolbyCapabilityDetector.EvaluateCodecInfos([WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName]));
         var d2 = new AudioSinkRouter(probeInboxOnly).Decide(DolbyReq(passthrough: true, sampleRate: 32_000));
-        Assert.Equal(AudioRouteKind.NativeXAudio2, d2.Route);
-        Assert.Contains("CLSID_CMSDDPlusDecMFT", d2.FallbackReason);
+        Assert.Equal(AudioRouteKind.WinRtDolbyAtmos, d2.Route);
+        Assert.Equal("Dolby Atmos (WinRT)", d2.StatusBadge);
+        Assert.Equal(0, probeInboxOnly.WasapiCalls);
+        Assert.Contains("32000Hz", d2.FallbackReason);
+
+        var probeMissing = new FakeProbe(
+            new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
+            WinRtDolbyCapabilityDetector.EvaluateCodecInfos(Array.Empty<string?>()));
+        var d3 = new AudioSinkRouter(probeMissing).Decide(DolbyReq(passthrough: true, sampleRate: 32_000));
+        Assert.Equal(AudioRouteKind.NativeXAudio2, d3.Route);
+        Assert.Equal("XAudio2 (降级)", d3.StatusBadge);
+        Assert.Contains("E-AC-3", d3.FallbackReason);
     }
 
     [Fact]
@@ -129,12 +139,64 @@ public class AudioSinkRouterTests
     {
         var probe = new FakeProbe(
             new WasapiProbeResult(false, Guid.Empty),
-            new WinRtDolbyProbeResult(true, false, DecoderStatusName: "FullySupported", DecoderDisplayName: "Dolby Atmos Decoder"));
+            WinRtDolbyCapabilityDetector.EvaluateCodecInfos(["Dolby Atmos Decoder"]));
         var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: false, winrtAtmos: true));
 
         Assert.Equal(AudioRouteKind.WinRtDolbyAtmos, decision.Route);
+        Assert.Equal("Dolby Atmos (WinRT)", decision.StatusBadge);
         Assert.Equal(0, probe.WasapiCalls);
         Assert.Equal(1, probe.WinRtCalls);
+    }
+
+    [Fact]
+    public void DolbyWithoutPassthrough_AndWithInboxDdPlusMftOnly_RoutesToB()
+    {
+        var winrtProbe = WinRtDolbyCapabilityDetector.EvaluateCodecInfos([WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName]);
+        Assert.True(winrtProbe.Supported);
+        Assert.True(winrtProbe.IsInboxFallbackOnly);
+        Assert.Equal(WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName, winrtProbe.DecoderDisplayName);
+
+        var probe = new FakeProbe(
+            new WasapiProbeResult(false, Guid.Empty),
+            winrtProbe);
+        var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: false, winrtAtmos: true));
+
+        Assert.Equal(AudioRouteKind.WinRtDolbyAtmos, decision.Route);
+        Assert.Equal("Dolby Atmos (WinRT)", decision.StatusBadge);
+        Assert.Equal(0, probe.WasapiCalls);
+        Assert.Equal(1, probe.WinRtCalls);
+    }
+
+    [Fact]
+    public void DolbyWithoutPassthrough_AndWithMissingEac3Decoder_FallsBackToA()
+    {
+        var probe = new FakeProbe(
+            new WasapiProbeResult(false, Guid.Empty),
+            WinRtDolbyCapabilityDetector.EvaluateCodecInfos(Array.Empty<string?>()));
+        var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: false, winrtAtmos: true));
+
+        Assert.Equal(AudioRouteKind.NativeXAudio2, decision.Route);
+        Assert.Equal("XAudio2 (降级)", decision.StatusBadge);
+        Assert.Contains("E-AC-3", decision.FallbackReason);
+    }
+
+    [Fact]
+    public void DolbyWithoutPassthrough_AndWithNonFullySupportedDecoderStatus_FallsBackToA()
+    {
+        var degradedProbe = WinRtDolbyCapabilityDetector.EvaluateTrackSupport(
+            MediaDecoderStatus.Degraded,
+            hasNonInboxAtmosDecoder: true,
+            decoderDisplayName: "Dolby Access");
+        Assert.False(degradedProbe.Supported);
+
+        var probe = new FakeProbe(
+            new WasapiProbeResult(false, Guid.Empty),
+            degradedProbe);
+        var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: false, winrtAtmos: true));
+
+        Assert.Equal(AudioRouteKind.NativeXAudio2, decision.Route);
+        Assert.Equal("XAudio2 (降级)", decision.StatusBadge);
+        Assert.Contains("Degraded", decision.FallbackReason);
     }
 
     [Fact]
@@ -142,28 +204,78 @@ public class AudioSinkRouterTests
     {
         var probe = new FakeProbe(
             new WasapiProbeResult(false, Guid.Empty, "HDMI 不支持"),
-            new WinRtDolbyProbeResult(false, true, FailureReason: "仅内置 MFT"));
+            WinRtDolbyCapabilityDetector.EvaluateCodecInfos(Array.Empty<string?>()));
         var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: true, winrtAtmos: true));
 
         Assert.Equal(AudioRouteKind.NativeXAudio2, decision.Route);
+        Assert.Equal("XAudio2 (降级)", decision.StatusBadge);
         Assert.Equal(1, probe.WasapiCalls);
         Assert.Equal(1, probe.WinRtCalls);
         Assert.False(string.IsNullOrWhiteSpace(decision.FallbackReason));
     }
 
     [Fact]
-    public void WinRtCapabilityDetector_RejectsInboxMftAndDegradedStatus()
+    public void WinRtCapabilityDetector_EvaluateCodecInfos_AllowsAnyDecoderAndPrioritizesExtension()
+    {
+        var prefersExt = WinRtDolbyCapabilityDetector.EvaluateCodecInfos([
+            WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName,
+            "Dolby Atmos Audio Decoder",
+        ]);
+        Assert.True(prefersExt.Supported);
+        Assert.False(prefersExt.IsInboxFallbackOnly);
+        Assert.Equal("Dolby Atmos Audio Decoder", prefersExt.DecoderDisplayName);
+
+        var inboxOnly = WinRtDolbyCapabilityDetector.EvaluateCodecInfos([
+            WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName,
+        ]);
+        Assert.True(inboxOnly.Supported);
+        Assert.True(inboxOnly.IsInboxFallbackOnly);
+        Assert.Equal(WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName, inboxOnly.DecoderDisplayName);
+
+        var genericWinsOverNothing = WinRtDolbyCapabilityDetector.EvaluateCodecInfos([
+            "Custom E-AC-3 Decoder",
+        ]);
+        Assert.True(genericWinsOverNothing.Supported);
+        Assert.False(genericWinsOverNothing.IsInboxFallbackOnly);
+        Assert.Equal("Custom E-AC-3 Decoder", genericWinsOverNothing.DecoderDisplayName);
+
+        var inboxPreferredOverGeneric = WinRtDolbyCapabilityDetector.EvaluateCodecInfos([
+            "Custom E-AC-3 Decoder",
+            WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName,
+        ]);
+        Assert.True(inboxPreferredOverGeneric.Supported);
+        Assert.True(inboxPreferredOverGeneric.IsInboxFallbackOnly);
+        Assert.Equal(WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName, inboxPreferredOverGeneric.DecoderDisplayName);
+
+        var empty = WinRtDolbyCapabilityDetector.EvaluateCodecInfos(Array.Empty<string?>());
+        Assert.False(empty.Supported);
+        Assert.Equal("Missing", empty.DecoderStatusName);
+
+        var whitespaceOnly = WinRtDolbyCapabilityDetector.EvaluateCodecInfos([null, "   "]);
+        Assert.False(whitespaceOnly.Supported);
+        Assert.Equal("Missing", whitespaceOnly.DecoderStatusName);
+    }
+
+    [Fact]
+    public void WinRtCapabilityDetector_EvaluateTrackSupport_AllowsFullySupportedAndRejectsOthers()
     {
         var ok = WinRtDolbyCapabilityDetector.EvaluateTrackSupport(MediaDecoderStatus.FullySupported, true, "Dolby Access");
         Assert.True(ok.Supported);
+        Assert.False(ok.IsInboxFallbackOnly);
+        Assert.Equal("Dolby Access", ok.DecoderDisplayName);
 
         var inboxOnly = WinRtDolbyCapabilityDetector.EvaluateTrackSupport(MediaDecoderStatus.FullySupported, false);
-        Assert.False(inboxOnly.Supported);
+        Assert.True(inboxOnly.Supported);
         Assert.True(inboxOnly.IsInboxFallbackOnly);
+        Assert.Equal(WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName, inboxOnly.DecoderDisplayName);
 
         var degraded = WinRtDolbyCapabilityDetector.EvaluateTrackSupport(MediaDecoderStatus.Degraded, true);
         Assert.False(degraded.Supported);
         Assert.Contains("Degraded", degraded.FailureReason);
+
+        var unsupported = WinRtDolbyCapabilityDetector.EvaluateTrackSupport(MediaDecoderStatus.UnsupportedSubtype, false);
+        Assert.False(unsupported.Supported);
+        Assert.Contains("UnsupportedSubtype", unsupported.FailureReason);
     }
 
     [Fact]
@@ -226,10 +338,18 @@ public class AudioSinkRouterTests
 
         var probeInboxOnly = new FakeProbe(
             new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
-            new WinRtDolbyProbeResult(false, true, DecoderDisplayName: WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName));
+            WinRtDolbyCapabilityDetector.EvaluateCodecInfos([WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName]));
         var d2 = new AudioSinkRouter(probeInboxOnly).Decide(DolbyReq(passthrough: true) with { PlaybackRate = speed });
-        Assert.Equal(AudioRouteKind.NativeXAudio2, d2.Route);
+        Assert.Equal(AudioRouteKind.WinRtDolbyAtmos, d2.Route);
         Assert.Equal(0, probeInboxOnly.WasapiCalls);
+
+        var probeMissing = new FakeProbe(
+            new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
+            WinRtDolbyCapabilityDetector.EvaluateCodecInfos(Array.Empty<string?>()));
+        var d3 = new AudioSinkRouter(probeMissing).Decide(DolbyReq(passthrough: true) with { PlaybackRate = speed });
+        Assert.Equal(AudioRouteKind.NativeXAudio2, d3.Route);
+        Assert.Equal("XAudio2 (降级)", d3.StatusBadge);
+        Assert.Equal(0, probeMissing.WasapiCalls);
     }
 
     private sealed class RangeTestHandler(byte[] data) : HttpMessageHandler
