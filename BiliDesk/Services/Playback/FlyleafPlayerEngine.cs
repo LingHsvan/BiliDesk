@@ -21,12 +21,186 @@ namespace BiliDesk.Services.Playback;
 /// </summary>
 public sealed class FlyleafPlayerEngine : IPlayerEngine
 {
+    internal enum SetAudioTrackAction
+    {
+        MuteExternal,
+        UnmuteExternal,
+        TeardownPassthroughAndDisableAudio,
+        Reject,
+        NativeSelect,
+    }
+
+    internal static SetAudioTrackAction ResolveSetAudioTrackAction(
+        AudioRouteKind routeKind,
+        bool externalActive,
+        int trackId)
+    {
+        if (routeKind == AudioRouteKind.WinRtDolbyAtmos && externalActive)
+            return trackId < 0 ? SetAudioTrackAction.MuteExternal
+                 : trackId == 0 ? SetAudioTrackAction.UnmuteExternal
+                 : SetAudioTrackAction.Reject;
+
+        if (routeKind == AudioRouteKind.WasapiExclusivePassthrough && externalActive)
+            return trackId < 0 ? SetAudioTrackAction.TeardownPassthroughAndDisableAudio
+                 : SetAudioTrackAction.Reject;
+
+        return SetAudioTrackAction.NativeSelect;
+    }
+
+    /// <summary>
+    /// 管理 _routeGate 串行锁与等锁超时后的延迟 Stop/Dispose 收尾（Dekker 配对，避免无锁穿透清理与遗漏收尾）。
+    /// </summary>
+    internal sealed class RouteGateLifecycle
+    {
+        private readonly SemaphoreSlim _gate = new(1, 1);
+        private int _disposeRequested;
+        private int _disposePending;
+        private int _finalCleanupCompleted;
+        private int _stopPendingVersion = -1;
+
+        public bool WaitForGate(int millisecondsTimeout) => _gate.Wait(millisecondsTimeout);
+
+        public bool TryEnter(TimeSpan timeout) => _gate.Wait(timeout);
+
+        public void ClearPendingStop() => Interlocked.Exchange(ref _stopPendingVersion, -1);
+
+        public bool TryRequestDispose() => Interlocked.Exchange(ref _disposeRequested, 1) == 0;
+
+        public bool IsDisposePending => Volatile.Read(ref _disposePending) != 0;
+
+        public bool IsFinalCleanupCompleted => Volatile.Read(ref _finalCleanupCompleted) != 0;
+
+        public bool StopWithGate(
+            int stopVersion,
+            TimeSpan timeout,
+            Func<bool> isDisposed,
+            Action stopCleanup,
+            Action drainRetiredCts,
+            Action<string> log)
+        {
+            bool entered = _gate.Wait(timeout);
+            if (!entered)
+            {
+                // 超时绝不无锁穿透清理：仅标记待收尾版本，由当前持锁方退出时在锁内完成收尾
+                Volatile.Write(ref _stopPendingVersion, stopVersion);
+                log("[flyleaf] Stop 等锁超时，已取消当前加载并延迟至持锁方退出时收尾");
+                return false;
+            }
+
+            try
+            {
+                Interlocked.Exchange(ref _stopPendingVersion, -1);
+                if (!isDisposed())
+                    stopCleanup();
+            }
+            finally
+            {
+                ReleaseGateAndFinalize(isDisposed, () => -1, stopCleanup, () => { }, drainRetiredCts);
+            }
+            return true;
+        }
+
+        public bool DisposeWithGate(
+            TimeSpan timeout,
+            Func<bool> isDisposed,
+            Func<int> readCurrentLoadVersion,
+            Action stopCleanup,
+            Action disposeCleanup,
+            Action drainRetiredCts,
+            Action<string> log)
+        {
+            bool entered = _gate.Wait(timeout);
+            if (!entered)
+            {
+                // 超时绝不无锁解绑事件、停止外部后端、销毁 _player 或回收 CTS；
+                // 与 ReleaseGateAndFinalize 做 Dekker 配对，确保最终清理严格执行且仅执行一次。
+                Volatile.Write(ref _disposePending, 1);
+                if (_gate.Wait(0))
+                {
+                    ReleaseGateAndFinalize(isDisposed, readCurrentLoadVersion, stopCleanup, disposeCleanup, drainRetiredCts);
+                    return true;
+                }
+
+                log("[flyleaf] Dispose 等锁超时，已延迟至持锁方退出时完成最终清理");
+                return false;
+            }
+
+            Volatile.Write(ref _disposePending, 1);
+            ReleaseGateAndFinalize(isDisposed, readCurrentLoadVersion, stopCleanup, disposeCleanup, drainRetiredCts);
+            return true;
+        }
+
+        public void ReleaseGateAndFinalize(
+            Func<bool> isDisposed,
+            Func<int> readCurrentLoadVersion,
+            Action stopCleanup,
+            Action disposeCleanup,
+            Action drainRetiredCts)
+        {
+            bool ranDispose = false;
+            try
+            {
+                ranDispose = RunPendingUnderGate(isDisposed, readCurrentLoadVersion, stopCleanup, disposeCleanup, drainRetiredCts);
+            }
+            finally
+            {
+                try { _gate.Release(); } catch (ObjectDisposedException) { }
+            }
+
+            // Dekker 配对兜底：若 Dispose/Stop 恰好在上方读取后、Release 前置位待处理标志，再非阻塞尝试一次锁内收尾
+            bool needsRecheck = !ranDispose &&
+                (Volatile.Read(ref _disposePending) != 0 ||
+                 (!isDisposed() && Volatile.Read(ref _stopPendingVersion) == readCurrentLoadVersion()));
+            if (needsRecheck && _gate.Wait(0))
+            {
+                try
+                {
+                    RunPendingUnderGate(isDisposed, readCurrentLoadVersion, stopCleanup, disposeCleanup, drainRetiredCts);
+                }
+                finally
+                {
+                    try { _gate.Release(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
+
+        private bool RunPendingUnderGate(
+            Func<bool> isDisposed,
+            Func<int> readCurrentLoadVersion,
+            Action stopCleanup,
+            Action disposeCleanup,
+            Action drainRetiredCts)
+        {
+            if (Volatile.Read(ref _disposePending) != 0)
+            {
+                Interlocked.Exchange(ref _disposePending, 0);
+                Interlocked.Exchange(ref _stopPendingVersion, -1);
+                if (Interlocked.Exchange(ref _finalCleanupCompleted, 1) == 0)
+                {
+                    disposeCleanup();
+                    drainRetiredCts();
+                }
+                return true;
+            }
+
+            int pendingStopVer = Volatile.Read(ref _stopPendingVersion);
+            if (!isDisposed() && pendingStopVer >= 0 && pendingStopVer == readCurrentLoadVersion())
+            {
+                if (Interlocked.CompareExchange(ref _stopPendingVersion, -1, pendingStopVer) == pendingStopVer)
+                    stopCleanup();
+            }
+
+            drainRetiredCts();
+            return false;
+        }
+    }
+
     private readonly object _gate = new();
     private readonly List<string> _optionFailures = new();
     private readonly Config _config;
     private readonly Player _player;
     private readonly AudioSinkRouter _audioRouter;
-    private readonly SemaphoreSlim _routeGate = new(1, 1);
+    private readonly RouteGateLifecycle _routeLifecycle = new();
     private readonly SemaphoreSlim _vsrGate = new(1, 1);
     private readonly List<CancellationTokenSource> _retiredLoadCts = new();
     private IAudioSinkBackend? _externalBackend;
@@ -80,7 +254,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private string? _lastError;
     private int[] _audioTrackIds = Array.Empty<int>();
     private int _loadVersion;
-    private bool _disposed;
+    private volatile bool _disposed;
     private double _volume = 100;
     private bool _mute;
     private string _activeAudioRoute = "XAudio2";
@@ -263,6 +437,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         if (_disposed) return false;
 
         options ??= new PlaybackLoadOptions();
+        _routeLifecycle.ClearPendingStop();
         var version = Interlocked.Increment(ref _loadVersion);
 
         lock (_gate)
@@ -452,7 +627,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             {
                 if (_disposed || version != Volatile.Read(ref _loadVersion))
                     return;
-                entered = _routeGate.Wait(50);
+                entered = _routeLifecycle.WaitForGate(50);
             }
 
             if (_disposed || version != Volatile.Read(ref _loadVersion) || _player.Status == Status.Stopped)
@@ -599,9 +774,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         finally
         {
             if (entered)
-            {
-                try { _routeGate.Release(); } catch (ObjectDisposedException) { }
-            }
+                ReleaseRouteGate();
             Interlocked.Exchange(ref _hotDowngradeInProgress, 0);
 
             if (!_disposed && version == Volatile.Read(ref _loadVersion))
@@ -631,7 +804,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             {
                 if (_disposed || version != Volatile.Read(ref _loadVersion) || ct.IsCancellationRequested)
                     return;
-                entered = _routeGate.Wait(50);
+                entered = _routeLifecycle.WaitForGate(50);
             }
 
             DrainRetiredLoadCts();
@@ -976,11 +1149,44 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         finally
         {
             if (entered)
-            {
-                DrainRetiredLoadCts();
-                try { _routeGate.Release(); } catch (ObjectDisposedException) { }
-            }
+                ReleaseRouteGate();
         }
+    }
+
+    private void ReleaseRouteGate()
+        => _routeLifecycle.ReleaseGateAndFinalize(
+            () => _disposed,
+            () => Volatile.Read(ref _loadVersion),
+            PerformStopUnderGate,
+            PerformDisposeUnderGate,
+            DrainRetiredLoadCts);
+
+    private void PerformStopUnderGate()
+    {
+        _userPaused = false;
+        StopExternalBackend(stopPlayerFirst: true);
+        lock (_gate)
+        {
+            _currentSource = null;
+            _currentOptions = null;
+            _currentRouteRequest = null;
+            _fileLoaded = false;
+            _fileEnded = true;
+            _buffering = false;
+            _pendingPlaybackRestart = false;
+            _externalAudioTrackDisabled = false;
+            _endReason = PlaybackEndReason.Stop;
+            _endError = 0;
+            _lastError = null;
+        }
+        EmitSnapshot();
+    }
+
+    private void PerformDisposeUnderGate()
+    {
+        try { UnhookPlayerEvents(); } catch { }
+        try { StopExternalBackend(stopPlayerFirst: true); } catch { }
+        try { _player.Dispose(); } catch { }
     }
 
     private void FailLoad(string error)
@@ -1162,58 +1368,52 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 userMute = _mute;
             }
 
-            if (routeKind == AudioRouteKind.WinRtDolbyAtmos && extClockActive)
+            var action = ResolveSetAudioTrackAction(routeKind, extClockActive, trackId);
+
+            if (action == SetAudioTrackAction.MuteExternal)
             {
                 var ext = Volatile.Read(ref _externalBackend);
-                if (trackId < 0)
-                {
-                    // 禁轨时仅静音而不暂停 WinRT 会话，避免冻结外部主时钟与视频画面
-                    lock (_gate) _externalAudioTrackDisabled = true;
-                    ext?.SetMute(true);
-                    EmitSnapshot();
-                    return true;
-                }
-                if (trackId == 0)
-                {
-                    lock (_gate) _externalAudioTrackDisabled = false;
-                    ext?.SetMute(userMute);
-                    if (!_userPaused && _player.Status == Status.Playing)
-                        ext?.Play();
-                    EmitSnapshot();
-                    return true;
-                }
-                return false;
+                // 路由 B 禁轨时仅静音而不暂停 WinRT 会话，避免冻结外部主时钟与视频画面
+                lock (_gate) _externalAudioTrackDisabled = true;
+                ext?.SetMute(true);
+                EmitSnapshot();
+                return true;
             }
 
-            if (routeKind == AudioRouteKind.WasapiExclusivePassthrough && extClockActive)
+            if (action == SetAudioTrackAction.UnmuteExternal)
             {
-                if (trackId < 0)
-                {
-                    bool wasPlaying = _player.Status == Status.Playing;
-                    if (wasPlaying)
-                        try { _player.Pause(); } catch { }
-                    lock (_gate) _externalAudioTrackDisabled = true;
-                    StopExternalBackend(stopPlayerFirst: false);
-                    _player.Audio.Enabled = false;
-                    if (wasPlaying && !_userPaused)
-                        try { _player.Play(); } catch { }
-                    EmitSnapshot();
-                    return true;
-                }
-                if (trackId == 0)
-                {
-                    lock (_gate) _externalAudioTrackDisabled = false;
-                    var ext = Volatile.Read(ref _externalBackend);
-                    double curSeconds = Math.Max(0, _player.CurTime) / 10_000_000.0;
-                    _player.AudioDecoder.Flush();
-                    ext?.Seek(curSeconds);
-                    if (!_userPaused && _player.Status == Status.Playing)
-                        ext?.Play();
-                    EmitSnapshot();
-                    return true;
-                }
-                return false;
+                var ext = Volatile.Read(ref _externalBackend);
+                lock (_gate) _externalAudioTrackDisabled = false;
+                ext?.SetMute(userMute);
+                if (!_userPaused && _player.Status == Status.Playing)
+                    ext?.Play();
+                EmitSnapshot();
+                return true;
             }
+
+            if (action == SetAudioTrackAction.TeardownPassthroughAndDisableAudio)
+            {
+                // 契约（方案 A）：Route C（WASAPI 独占直通）禁用音轨为单向退回原生 Flyleaf 音频路径。
+                // 停止并释放独占后端后 _activeRouteKind 回到 NativeXAudio2；后续 SetAudioTrack(0) 将走原生启用逻辑，不再尝试假恢复直通。
+                bool wasPlaying = _player.Status == Status.Playing;
+                if (wasPlaying)
+                    try { _player.Pause(); } catch { }
+                StopExternalBackend(stopPlayerFirst: false);
+                lock (_gate)
+                {
+                    _externalAudioTrackDisabled = true;
+                    _activeAudioRoute = "XAudio2";
+                    _audioRouteBadge = null;
+                }
+                _player.Audio.Enabled = false;
+                if (wasPlaying && !_userPaused)
+                    try { _player.Play(); } catch { }
+                EmitSnapshot();
+                return true;
+            }
+
+            if (action == SetAudioTrackAction.Reject)
+                return false;
 
             if (trackId < 0)
             {
@@ -1240,6 +1440,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 bool wasPlaying = _player.Status == Status.Playing;
                 bool needRestart = !_player.Audio.IsOpened && wasPlaying;
                 if (needRestart) _player.Pause();
+                lock (_gate) _externalAudioTrackDisabled = false;
                 _player.Audio.Enabled = true;
                 var res = _player.Open(target, resync: true);
                 if (needRestart && !_userPaused) _player.Play();
@@ -1248,7 +1449,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 return res.Success || _player.Audio.IsOpened;
             }
 
-            // 外挂 DASH 音轨在 SetAudioTrack(-1) 后可能已被 CloseAudio() 释放 AudioDemuxer，从当前源重开
+            // 外挂 DASH 音轨在 SetAudioTrack(-1)（含从 Route C 单向退回原生）后已被禁用或释放，从当前源按原生 Flyleaf 音轨重开
             PlaybackMediaSource? source;
             PlaybackLoadOptions? options;
             lock (_gate)
@@ -1260,6 +1461,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             {
                 bool wasPlaying = _player.Status == Status.Playing;
                 if (wasPlaying) _player.Pause();
+                lock (_gate) _externalAudioTrackDisabled = false;
+                _player.Audio.Enabled = true;
                 var extAudio = BuildExternalAudioStream(source, options);
                 var res = _player.Open(extAudio, resync: true, defaultAudio: true, streamIndex: trackId);
                 if (!res.Success)
@@ -1280,46 +1483,25 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
     public void Stop()
     {
-        Interlocked.Increment(ref _loadVersion);
+        var stopVersion = Interlocked.Increment(ref _loadVersion);
         CancellationTokenSource? cts;
         lock (_gate) cts = _loadCts;
         try { cts?.Cancel(); } catch { }
         if (_disposed) return;
 
-        bool entered = false;
         try
         {
-            entered = _routeGate.Wait(TimeSpan.FromSeconds(5));
-            if (_disposed) return;
-            _userPaused = false;
-            StopExternalBackend(stopPlayerFirst: true);
-            lock (_gate)
-            {
-                _currentSource = null;
-                _currentOptions = null;
-                _currentRouteRequest = null;
-                _fileLoaded = false;
-                _fileEnded = true;
-                _buffering = false;
-                _pendingPlaybackRestart = false;
-                _externalAudioTrackDisabled = false;
-                _endReason = PlaybackEndReason.Stop;
-                _endError = 0;
-                _lastError = null;
-            }
-            EmitSnapshot();
+            _routeLifecycle.StopWithGate(
+                stopVersion,
+                TimeSpan.FromSeconds(5),
+                () => _disposed,
+                PerformStopUnderGate,
+                DrainRetiredLoadCts,
+                SafeLog);
         }
         catch (Exception ex)
         {
             SafeLog("[flyleaf] Stop 异常: " + ex.Message);
-        }
-        finally
-        {
-            if (entered)
-            {
-                DrainRetiredLoadCts();
-                try { _routeGate.Release(); } catch (ObjectDisposedException) { }
-            }
         }
     }
 
@@ -1663,7 +1845,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (!_routeLifecycle.TryRequestDispose()) return;
         _disposed = true;
         Interlocked.Increment(ref _loadVersion);
         CancellationTokenSource? cts;
@@ -1679,22 +1861,14 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         }
         try { cts?.Cancel(); } catch { }
 
-        bool entered = false;
-        try
-        {
-            entered = _routeGate.Wait(TimeSpan.FromSeconds(5));
-            try { UnhookPlayerEvents(); } catch { }
-            try { StopExternalBackend(stopPlayerFirst: true); } catch { }
-            try { _player.Dispose(); } catch { }
-        }
-        finally
-        {
-            DrainRetiredLoadCts();
-            if (entered)
-            {
-                try { _routeGate.Release(); } catch (ObjectDisposedException) { }
-            }
-        }
+        _routeLifecycle.DisposeWithGate(
+            TimeSpan.FromSeconds(5),
+            () => _disposed,
+            () => Volatile.Read(ref _loadVersion),
+            PerformStopUnderGate,
+            PerformDisposeUnderGate,
+            DrainRetiredLoadCts,
+            SafeLog);
 
         GC.SuppressFinalize(this);
     }
