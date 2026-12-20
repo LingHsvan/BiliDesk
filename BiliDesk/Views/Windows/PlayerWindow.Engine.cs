@@ -317,6 +317,7 @@ public partial class PlayerWindow
 
     // ---------- 快照 → 事件语义
 
+    private readonly object _engineTrackingLock = new();
     private long _engineLastTimeDispatchTick;
     private long _engineLastDispatchedMs = -1;
     private long _engineLastDurationMs = -1;
@@ -328,56 +329,81 @@ public partial class PlayerWindow
 
     private void OnEngineSnapshotChanged(PlaybackSnapshot snap)
     {
-        var paused = snap.Paused;
-        if (paused && !_enginePauseObserved)
+        bool dispatchPaused = false;
+        bool dispatchPlayingChanged = false;
+        long dispatchDurationMs = -1;
+        long dispatchTimeMs = -1;
+        var epoch = _mediaEpoch;
+
+        lock (_engineTrackingLock)
         {
-            var epoch = _mediaEpoch;
+            var paused = snap.Paused;
+            if (paused && !_enginePauseObserved)
+                dispatchPaused = true;
+            _enginePauseObserved = paused;
+
+            var playing = SnapshotIsPlaying(snap);
+            if (playing != _enginePlayingObserved)
+            {
+                _enginePlayingObserved = playing;
+                dispatchPlayingChanged = true;
+            }
+
+            if (double.IsFinite(snap.Duration) && snap.Duration > 0)
+            {
+                var durMs = (long)Math.Round(snap.Duration * 1000.0);
+                if (durMs != _engineLastDurationMs)
+                {
+                    _engineLastDurationMs = durMs;
+                    dispatchDurationMs = durMs;
+                }
+            }
+
+            if (double.IsFinite(snap.TimePos) && snap.TimePos >= 0 && !snap.FileEnded)
+            {
+                var ms = (long)Math.Round(snap.TimePos * 1000.0);
+                var now = Environment.TickCount64;
+                var jumped = _engineLastDispatchedMs < 0 || Math.Abs(ms - _engineLastDispatchedMs) > 800
+                             || ms < _engineLastDispatchedMs;
+                if (jumped || now - _engineLastTimeDispatchTick >= 180)
+                {
+                    _engineLastTimeDispatchTick = now;
+                    _engineLastDispatchedMs = ms;
+                    dispatchTimeMs = ms;
+                }
+            }
+        }
+
+        if (dispatchPaused)
+        {
             try { Dispatcher.BeginInvoke(new Action(() => OnEnginePaused(epoch))); } catch { }
         }
-        _enginePauseObserved = paused;
-
-        var playing = SnapshotIsPlaying(snap);
-        if (playing != _enginePlayingObserved)
+        if (dispatchPlayingChanged)
         {
-            _enginePlayingObserved = playing;
-            var epoch = _mediaEpoch;
             try { Dispatcher.BeginInvoke(new Action(() => OnEnginePlayingStateChanged(epoch))); } catch { }
         }
-
-        if (double.IsFinite(snap.Duration) && snap.Duration > 0)
+        if (dispatchDurationMs >= 0)
         {
-            var durMs = (long)Math.Round(snap.Duration * 1000.0);
-            if (durMs != _engineLastDurationMs)
-            {
-                _engineLastDurationMs = durMs;
-                var epoch = _mediaEpoch;
-                try { Dispatcher.BeginInvoke(new Action(() => OnEngineLengthChanged(durMs, epoch))); } catch { }
-            }
+            var dur = dispatchDurationMs;
+            try { Dispatcher.BeginInvoke(new Action(() => OnEngineLengthChanged(dur, epoch))); } catch { }
         }
-
-        if (double.IsFinite(snap.TimePos) && snap.TimePos >= 0 && !snap.FileEnded)
+        if (dispatchTimeMs >= 0)
         {
-            var ms = (long)Math.Round(snap.TimePos * 1000.0);
-            var now = Environment.TickCount64;
-            var jumped = _engineLastDispatchedMs < 0 || Math.Abs(ms - _engineLastDispatchedMs) > 800
-                         || ms < _engineLastDispatchedMs;
-            if (jumped || now - _engineLastTimeDispatchTick >= 180)
-            {
-                _engineLastTimeDispatchTick = now;
-                _engineLastDispatchedMs = ms;
-                var epoch = _mediaEpoch;
-                try { Dispatcher.BeginInvoke(new Action(() => OnEngineTimeChanged(ms, epoch))); } catch { }
-            }
+            var ms = dispatchTimeMs;
+            try { Dispatcher.BeginInvoke(new Action(() => OnEngineTimeChanged(ms, epoch))); } catch { }
         }
     }
 
     private void ResetEngineTimeTrackingForLoad()
     {
-        _engineLastTimeDispatchTick = 0;
-        _engineLastDispatchedMs = -1;
-        _engineLastDurationMs = -1;
-        _enginePauseObserved = false;
-        _enginePlayingObserved = false;
+        lock (_engineTrackingLock)
+        {
+            _engineLastTimeDispatchTick = 0;
+            _engineLastDispatchedMs = -1;
+            _engineLastDurationMs = -1;
+            _enginePauseObserved = false;
+            _enginePlayingObserved = false;
+        }
     }
 
     private void OnEnginePlayingStateChanged(int epoch)
