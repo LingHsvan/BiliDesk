@@ -223,6 +223,30 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             _audioClockCom = clk;
             _clock = new WasapiExclusiveAudioClock(new ComAudioClockSource(clk)) { IsActive = true };
 
+            if (_bufferFrames == 0)
+            {
+                Faulted?.Invoke("WASAPI 缓冲帧数为 0");
+                CleanupCom();
+                return Task.FromResult(false);
+            }
+
+            // Start 之前先预填一帧静音数据，避免部分 HDMI 驱动首帧 underflow
+            int prefillHr = rc.GetBuffer(_bufferFrames, out var prefillPtr);
+            if (prefillHr < 0)
+            {
+                Faulted?.Invoke($"WASAPI 首帧预填 GetBuffer 失败: 0x{prefillHr:X8}");
+                CleanupCom();
+                return Task.FromResult(false);
+            }
+            FillSilence(prefillPtr, checked((int)(_bufferFrames * WaveFormatExtensibleIec61937.DefaultBlockAlign)));
+            int prefillRelHr = rc.ReleaseBuffer(_bufferFrames, 0);
+            if (prefillRelHr < 0)
+            {
+                Faulted?.Invoke($"WASAPI 首帧预填 ReleaseBuffer 失败: 0x{prefillRelHr:X8}");
+                CleanupCom();
+                return Task.FromResult(false);
+            }
+
             _running = true;
             _paused = false;
             _renderThread = new Thread(RenderLoop)
@@ -232,7 +256,17 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 Name = "BiliDesk.WasapiIec61937",
             };
             _renderThread.Start();
-            _audioClient.Start();
+            int startHr = _audioClient.Start();
+            if (startHr < 0)
+            {
+                _running = false;
+                try { _bufferEvent?.Set(); } catch { }
+                try { _renderThread.Join(1000); } catch { }
+                _renderThread = null;
+                Faulted?.Invoke($"IAudioClient.Start 失败: 0x{startHr:X8}");
+                CleanupCom();
+                return Task.FromResult(false);
+            }
             return Task.FromResult(true);
         }
         catch (Exception ex)
@@ -249,13 +283,21 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         {
             while (_running && !_disposed)
             {
-                _bufferEvent?.WaitOne(50);
+                var ev = _bufferEvent;
+                if (ev == null) break;
+
+                bool signaled = ev.WaitOne(50);
                 if (!_running || _disposed) break;
+
+                // 事件超时或暂停状态绝不调用 GetBuffer，防止 AUDCLNT_E_BUFFER_TOO_LARGE 中断直通线程
+                if (!signaled || _paused) continue;
 
                 var rc = _renderClient;
                 if (rc == null || _bufferFrames == 0) continue;
 
                 int hr = rc.GetBuffer(_bufferFrames, out var dataPtr);
+                if (hr == WasapiConstants.AUDCLNT_E_BUFFER_TOO_LARGE && _paused)
+                    continue;
                 if (hr < 0)
                 {
                     Faulted?.Invoke($"WASAPI GetBuffer 失败: 0x{hr:X8}");
@@ -265,12 +307,29 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
 
                 int bytesToWrite = checked((int)(_bufferFrames * WaveFormatExtensibleIec61937.DefaultBlockAlign));
                 FillOutputBuffer(dataPtr, bytesToWrite);
-                rc.ReleaseBuffer(_bufferFrames, 0);
+                int relHr = rc.ReleaseBuffer(_bufferFrames, 0);
+                if (relHr < 0)
+                {
+                    Faulted?.Invoke($"WASAPI ReleaseBuffer 失败: 0x{relHr:X8}");
+                    _running = false;
+                    break;
+                }
             }
         }
         catch (Exception ex)
         {
             Faulted?.Invoke($"WASAPI 独占渲染线程异常: {ex.Message}");
+        }
+    }
+
+    private void FillSilence(IntPtr dstPtr, int bytesToWrite)
+    {
+        int written = 0;
+        while (written < bytesToWrite)
+        {
+            int chunk = Math.Min(bytesToWrite - written, _silenceBurst.Length);
+            Marshal.Copy(_silenceBurst, 0, dstPtr + written, chunk);
+            written += chunk;
         }
     }
 
@@ -314,12 +373,14 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     public void Play()
     {
         _paused = false;
+        _clock?.NotifyPauseResume();
         try { _audioClient?.Start(); } catch { }
     }
 
     public void Pause()
     {
         _paused = true;
+        _clock?.NotifyPauseResume();
         try { _audioClient?.Stop(); } catch { }
     }
 

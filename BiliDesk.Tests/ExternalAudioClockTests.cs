@@ -121,9 +121,12 @@ public class ExternalAudioClockTests
             Frequency = 768_000,
             OnGetPosition = _ => (step++) switch
             {
-                0 => (0, 768_000UL * 10, 10_000_000), // 10s
-                1 => (0, 768_000UL * 9, 10_500_000),  // 异常驱动倒退至 9s
-                _ => (0, 768_000UL * 1, 11_000_000),  // Seek 后新位置 1s
+                0 => (0, 768_000UL * 10, 10_000_000UL), // 10s
+                1 => (0, 768_000UL * 9, 10_500_000UL),  // 异常驱动倒退至 9s
+                2 => (0, 768_000UL * 11, 11_000_000UL), // Seek 后硬件计数继续涨到 11s（锁存基线）
+                3 => (0, 768_000UL * 12, 12_000_000UL), // 12s -> base 3s + 1s = 4s
+                4 => (0, 768_000UL * 13, 13_000_000UL), // 13s -> base 3s + 2s = 5s
+                _ => (0, 768_000UL * 12, 13_500_000UL), // Seek 后异常倒退至 12s（钳位）
             },
         };
         var clock = new WasapiExclusiveAudioClock(fake, () => 10_000_000) { IsActive = true };
@@ -133,7 +136,44 @@ public class ExternalAudioClockTests
 
         clock.ResetAnchor(30_000_000L);
         Assert.True(clock.IsDiscontinuous);
-        Assert.Equal(40_000_000L, clock.GetPositionTicks()); // 3s base + 1s hw = 4s
+        Assert.Equal(30_000_000L, clock.GetPositionTicks()); // 首次采样锁存硬件基线 11s -> 精确输出 3s
+
+        clock.IsDiscontinuous = false;
+        Assert.Equal(40_000_000L, clock.GetPositionTicks()); // 3s + (12s - 11s) = 4s
+        Assert.Equal(50_000_000L, clock.GetPositionTicks()); // 3s + (13s - 11s) = 5s
+        Assert.Equal(50_000_000L, clock.GetPositionTicks()); // Seek 后同样保持单调钳位
+    }
+
+    [Fact]
+    public void WasapiClock_AfterSeek_SFalseKeepsAnchorAndLatchesOriginOnFirstOkThenUsesRelativeQpcFallback()
+    {
+        long qpc = 100_000_000;
+        int phase = 0;
+        var fake = new FakeWasapiClockSource
+        {
+            Frequency = 768_000,
+            OnGetPosition = _ => phase switch
+            {
+                0 => (WasapiExclusiveAudioClock.HResultFalse, 0UL, 0UL),
+                1 => (WasapiExclusiveAudioClock.HResultOk, 768_000UL * 20, 101_000_000UL),
+                _ => (WasapiExclusiveAudioClock.HResultFalse, 0UL, 0UL),
+            },
+        };
+        var clock = new WasapiExclusiveAudioClock(fake, () => qpc) { IsActive = true };
+
+        clock.ResetAnchor(30_000_000L); // 3s
+        // 首次采样连续 S_FALSE -> 维持 3s 锚点，等待锁存硬件基线
+        Assert.Equal(30_000_000L, clock.GetPositionTicks());
+
+        // 首次有效硬件读数 20s -> 锁存 _hwOriginTicks = 20s，输出精确 3s
+        phase = 1;
+        qpc = 101_000_000;
+        Assert.Equal(30_000_000L, clock.GetPositionTicks());
+
+        // 后续再次 S_FALSE，QPC 前进 300ms -> 相对于 _hwOriginTicks 推进到 3.3s，而不是加上 20s
+        phase = 2;
+        qpc = 104_000_000;
+        Assert.Equal(33_000_000L, clock.GetPositionTicks());
     }
 
     [Fact]
