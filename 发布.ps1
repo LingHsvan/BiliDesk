@@ -4,7 +4,7 @@
 #   1) 完整便携版(7z): 自包含 + 单文件压缩 + **内置字体**(抖音美好体/HarmonyOS Sans SC) —— 解压即用;
 #   2) 精简便携版(7z): 同 1 但 -p:EmbedFonts=false, **不嵌 26MB 内置字体**, 默认回落系统字体(微软雅黑) ——
 #      体积小 ~12MB; 两份便携包只差这一点, 安装器与完整便携版观感一致;
-#   3) 安装器载荷: 框架依赖(只含 app + libmpv) + 内置字体 —— 配 Publish\installer.iss 打 Inno 安装包,
+#   3) 安装器载荷: 框架依赖(只含 app + Flyleaf/FFmpeg 原生库) + 内置字体 —— 配 Publish\installer.iss 打 Inno 安装包,
 #      .NET 桌面运行时(10+)由安装器检测、全无时引导下载(见 installer.iss 的 [Code];
 #      程序在 csproj 配了 RollForward=Major, 只有 .NET 10+ 也能跑)。
 #
@@ -14,7 +14,7 @@
 #   Publish\BiliDesk-<ver>-portable.7z         (完整便携版, LZMA2 固实压缩)
 #   Publish\BiliDesk-<ver>-portable-lite.7z    (精简便携版, LZMA2 固实压缩)
 #   便携包需要 7-Zip (7z.exe; PATH 或默认安装目录); 7z 比 zip/Deflate 每包小 ~19MB
-#   三套产物都会带 LICENSE 与 THIRD-PARTY-NOTICES.md (libmpv/FFmpeg 许可与源码获取方式)；
+#   三套产物都会带 LICENSE 与 THIRD-PARTY-NOTICES.md (Flyleaf/FFmpeg 许可与源码获取方式)；
 #   安装器载荷里的文件会被 Publish\installer.iss 一并收进 setup.exe。
 # (2026-10-03 由 "Pulish" 更正为 "Publish" —— 这是拼写错误, 目录、脚本、.gitignore、.iss 一起改。)
 #
@@ -72,6 +72,29 @@ dotnet publish (Join-Path $Root "BiliDesk\BiliDesk.csproj") -c Release -r win-x6
     --self-contained false -p:PublishSingleFile=false `
     -o $InstallerDir
 if ($LASTEXITCODE -ne 0) { throw "安装器载荷发布失败" }
+
+Write-Host "== 3.2/6 校验原生 FFmpeg 动态库完整性(防打出无法播放的残缺包) =="
+$RequiredFfmpegPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")
+foreach ($pdir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
+    $ffDirWinX64 = Join-Path $pdir "FFmpeg\win-x64"
+    $ffDirDirect = Join-Path $pdir "FFmpeg"
+    $ffDir = if (Test-Path $ffDirWinX64) { $ffDirWinX64 } elseif (Test-Path $ffDirDirect) { $ffDirDirect } else { $null }
+    if (-not $ffDir) {
+        throw ("发布产物缺少原生 FFmpeg 目录: {0}\FFmpeg\win-x64 (或 FFmpeg\)。" +
+               "Flyleaf.FFmpeg.ABI 仅包含托管绑定，请先将 x64 原生 FFmpeg DLL 放入 BiliDesk\FFmpeg\win-x64\ 后重新发布。") -f $pdir
+    }
+    $missing = @()
+    foreach ($pat in $RequiredFfmpegPatterns) {
+        if (-not (Get-ChildItem -Path $ffDir -Filter $pat -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            $missing += $pat
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw ("发布产物 {0} 缺少核心 FFmpeg 动态库: {1}。请补全 BiliDesk\FFmpeg\win-x64\ 后重新发布。" -f $ffDir, ($missing -join ", "))
+    }
+    $dllCount = (Get-ChildItem -Path $ffDir -Filter "*.dll" -File).Count
+    Write-Host ("  FFmpeg OK ({0} 个 DLL)  ({1})" -f $dllCount, (Split-Path $pdir -Leaf))
+}
 
 Write-Host "== 3.5/6 拷贝 LICENSE 与第三方组件声明到三套产物 =="
 # 分发 libmpv(及内置字体)必须随附许可与源码获取方式, 详见 docs\third-party-notices.md

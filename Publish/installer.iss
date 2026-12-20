@@ -51,7 +51,11 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 ; Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Files]
-; 框架依赖发布目录(不含 .NET 运行时、含根目录 libmpv-2.dll)
+; 框架依赖发布目录(不含 .NET 运行时、含 Flyleaf/FFmpeg 原生库)
+; Flyleaf.FFmpeg.ABI 不含原生 DLL：编译前要求载荷目录中存在 FFmpeg\win-x64\ 或 FFmpeg\ 目录
+#if !DirExists(AddBackslash(SourcePath) + MySourceDir + "\FFmpeg\win-x64") && !DirExists(AddBackslash(SourcePath) + MySourceDir + "\FFmpeg")
+  #error 缺少原生 FFmpeg 动态库目录：请先将 x64 FFmpeg DLL 放入 BiliDesk\FFmpeg\win-x64\ 并通过 发布.ps1 生成载荷目录
+#endif
 ; 发布脚本已把 *.pdb 从载荷里清掉; Excludes 再兜底, 防止手动编译时把 1.25MB 调试符号打进去
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb"
 
