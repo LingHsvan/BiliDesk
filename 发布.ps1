@@ -53,6 +53,34 @@ foreach ($dir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
 }
 
+Write-Host "== 0/6 检查原生 FFmpeg x64 动态库(缺失时自动拉取) =="
+$RequiredFfmpegPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")
+$SourceFfmpegDir = Join-Path $Root "BiliDesk\FFmpeg\win-x64"
+$SourceFfmpegMissing = @()
+if (-not (Test-Path -LiteralPath $SourceFfmpegDir)) {
+    $SourceFfmpegMissing = @($RequiredFfmpegPatterns)
+}
+else {
+    foreach ($pat in $RequiredFfmpegPatterns) {
+        if (-not (Get-ChildItem -LiteralPath $SourceFfmpegDir -Filter $pat -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            $SourceFfmpegMissing += $pat
+        }
+    }
+}
+if ($SourceFfmpegMissing.Count -gt 0) {
+    Write-Host ("  BiliDesk\FFmpeg\win-x64 缺少核心库: {0}，正在调用 scripts\Download-FFmpeg.ps1..." -f ($SourceFfmpegMissing -join ", "))
+    $downloadScript = Join-Path $Root "scripts\Download-FFmpeg.ps1"
+    if (-not (Test-Path -LiteralPath $downloadScript)) {
+        throw "缺少脚本 scripts\Download-FFmpeg.ps1，无法自动拉取原生 FFmpeg 动态库。"
+    }
+    $global:LASTEXITCODE = 0
+    & $downloadScript
+    if ($LASTEXITCODE -ne 0) { throw "自动拉取原生 FFmpeg 动态库失败" }
+}
+else {
+    Write-Host "  FFmpeg 源目录校验通过"
+}
+
 Write-Host "== 1/6 完整便携版(自包含 + 压缩 + 内置字体) =="
 dotnet publish (Join-Path $Root "BiliDesk\BiliDesk.csproj") -c Release -r win-x64 `
     --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
@@ -74,7 +102,6 @@ dotnet publish (Join-Path $Root "BiliDesk\BiliDesk.csproj") -c Release -r win-x6
 if ($LASTEXITCODE -ne 0) { throw "安装器载荷发布失败" }
 
 Write-Host "== 3.2/6 校验原生 FFmpeg 动态库完整性(防打出无法播放的残缺包) =="
-$RequiredFfmpegPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")
 foreach ($pdir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
     $ffDirWinX64 = Join-Path $pdir "FFmpeg\win-x64"
     $ffDirDirect = Join-Path $pdir "FFmpeg"
