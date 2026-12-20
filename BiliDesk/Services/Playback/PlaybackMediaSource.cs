@@ -33,7 +33,8 @@ public sealed class PlaybackMediaSource
         string? originalVideoUrl,
         string? originalAudioUrl,
         int audioTrackId,
-        string? audioCodecs)
+        string? audioCodecs,
+        int audioSampleRate = 0)
     {
         Kind = kind;
         VideoUrl = videoUrl;
@@ -43,6 +44,7 @@ public sealed class PlaybackMediaSource
         OriginalAudioUrl = string.IsNullOrWhiteSpace(originalAudioUrl) ? audioUrl : originalAudioUrl;
         AudioTrackId = audioTrackId;
         AudioCodecs = audioCodecs;
+        AudioSampleRate = audioSampleRate > 0 ? audioSampleRate : 0;
     }
 
     public PlaybackMediaKind Kind { get; }
@@ -65,6 +67,9 @@ public sealed class PlaybackMediaSource
     /// <summary>音轨编码串（如 "ec-3" / "mp4a.40.2" / "flac"）。</summary>
     public string? AudioCodecs { get; }
 
+    /// <summary>音轨采样率（Hz，0 = 未知）。</summary>
+    public int AudioSampleRate { get; }
+
     /// <summary>仅直播：房间号（0 = 未知）。</summary>
     public long RoomId { get; }
 
@@ -78,7 +83,8 @@ public sealed class PlaybackMediaSource
         string? originalVideoUrl = null,
         string? originalAudioUrl = null,
         int audioTrackId = 0,
-        string? audioCodecs = null)
+        string? audioCodecs = null,
+        int audioSampleRate = 0)
     {
         RequireNonEmpty(videoUrl, nameof(videoUrl));
         if (string.IsNullOrWhiteSpace(audioUrl))
@@ -91,14 +97,16 @@ public sealed class PlaybackMediaSource
             originalVideoUrl,
             originalAudioUrl,
             audioTrackId,
-            audioCodecs);
+            audioCodecs,
+            audioSampleRate);
     }
 
     public static PlaybackMediaSource Progressive(
         string url,
         string? originalUrl = null,
         int audioTrackId = 0,
-        string? audioCodecs = null)
+        string? audioCodecs = null,
+        int audioSampleRate = 0)
     {
         RequireNonEmpty(url, nameof(url));
         return new PlaybackMediaSource(
@@ -109,7 +117,8 @@ public sealed class PlaybackMediaSource
             originalUrl,
             null,
             audioTrackId,
-            audioCodecs);
+            audioCodecs,
+            audioSampleRate);
     }
 
     public static PlaybackMediaSource Live(string flvUrl, long roomId = 0)
@@ -122,11 +131,12 @@ public sealed class PlaybackMediaSource
         string path,
         string? audioPath = null,
         int audioTrackId = 0,
-        string? audioCodecs = null)
+        string? audioCodecs = null,
+        int audioSampleRate = 0)
     {
         RequireNonEmpty(path, nameof(path));
         var audio = string.IsNullOrWhiteSpace(audioPath) ? null : audioPath;
-        return new PlaybackMediaSource(PlaybackMediaKind.LocalFile, path, audio, 0, path, audio, audioTrackId, audioCodecs);
+        return new PlaybackMediaSource(PlaybackMediaKind.LocalFile, path, audio, 0, path, audio, audioTrackId, audioCodecs, audioSampleRate);
     }
 
     private static void RequireNonEmpty(string? value, string paramName)
