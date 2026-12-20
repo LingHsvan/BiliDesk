@@ -225,4 +225,51 @@ public class ExternalAudioClockTests
 
         Assert.Equal(expectedDistanceMs, dist);
     }
+
+    [Fact]
+    public void ScreamerVASD_TryReanchorExternalClock_UpdatesStartTicksAndClearsDiscontinuous()
+    {
+        var ext = new FakeFlyleafExternalClock
+        {
+            IsActive = true,
+            IsDiscontinuous = true,
+            PositionTicks = 42L * 10_000_000,
+        };
+        long startTicks = 10L * 10_000_000;
+
+        Assert.True(Player.TryReanchorExternalClock(ext, fallbackFrameTicks: 15L * 10_000_000, ref startTicks));
+        Assert.Equal(42L * 10_000_000, startTicks);
+        Assert.False(ext.IsDiscontinuous);
+
+        // 非不连续或未激活时不应改动 startTicks
+        Assert.False(Player.TryReanchorExternalClock(ext, fallbackFrameTicks: 99L * 10_000_000, ref startTicks));
+        Assert.Equal(42L * 10_000_000, startTicks);
+
+        ext.IsActive = false;
+        ext.IsDiscontinuous = true;
+        Assert.False(Player.TryReanchorExternalClock(ext, fallbackFrameTicks: 99L * 10_000_000, ref startTicks));
+        Assert.Equal(42L * 10_000_000, startTicks);
+    }
+
+    [Fact]
+    public void WinRtClock_NotifyPauseResume_PreventsStaleQpcExtrapolation()
+    {
+        long qpc = 0;
+        var provider = new FakeWinRtProvider
+        {
+            Position = TimeSpan.FromSeconds(12),
+            PlaybackRate = 1.0,
+            IsPlaying = true,
+        };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+
+        Assert.Equal(TimeSpan.FromSeconds(12).Ticks, clock.GetPositionTicks());
+
+        // 模拟暂停 10 秒后恢复播放：不应把 10 秒 QPC 差值外推到位置中
+        clock.NotifyPauseResume();
+        qpc = TimeSpan.FromSeconds(10).Ticks;
+        provider.IsPlaying = true;
+        provider.Position = TimeSpan.FromSeconds(12);
+        Assert.Equal(TimeSpan.FromSeconds(12).Ticks, clock.GetPositionTicks());
+    }
 }
