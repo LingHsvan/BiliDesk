@@ -21,6 +21,6 @@ public enum WinRtAudioSourceMode
     /// <summary>直接复用 PlaybackCacheService 的 127.0.0.1 本地 HTTP Range 代理 URL。</summary>
     LoopbackProxy = 1,
 
-    /// <summary>仅在 BILIDESK_PLAY_CACHE=0 时回退至带 B 站 HTTP Header 的 AdaptiveMediaSource。</summary>
-    AdaptiveMediaSource = 2,
+    /// <summary>仅在 BILIDESK_PLAY_CACHE=0 时回退至带 B 站 Referer/UA 的 HTTP Range 随机访问流（MediaSource.CreateFromStream）。</summary>
+    HttpRangeStream = 2,
 }

@@ -9,6 +9,7 @@ public sealed record AudioRouteRequest
     public string? AudioCodecs { get; init; }
     public int SampleRate { get; init; } = 48_000;
     public int Channels { get; init; } = 2;
+    public double PlaybackRate { get; init; } = 1.0;
     public bool IsLive { get; init; }
     public bool PassthroughEnabled { get; init; }
     public bool WinRtAtmosEnabled { get; init; } = true;

@@ -69,6 +69,15 @@ public sealed class WinRtAudioClock : IAudioClock
         set { lock (_gate) _discontinuous = value; }
     }
 
+    /// <summary>暂停或恢复时重置 QPC 外推锚点，避免长暂停后叠加过期 QPC 增量。</summary>
+    public void NotifyPauseResume()
+    {
+        lock (_gate)
+        {
+            _hasAnchor = false;
+        }
+    }
+
     public void NotifySeek(long targetTicks)
     {
         lock (_gate)

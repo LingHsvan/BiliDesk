@@ -3,15 +3,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Windows.Media.Core;
 using Windows.Media.Playback;
-using Windows.Media.Streaming.Adaptive;
-using Windows.Web.Http;
 
 namespace BiliDesk.Services.Playback.Audio;
 
 /// <summary>
 /// 路由 B：基于 WinRT Windows.Media.Playback.MediaPlayer 的本地 Dolby Atmos（E-AC-3 JOC）解码后端。
 /// 优先直接消费 PlaybackCacheService 暴露的 127.0.0.1 本地 Range 代理 URL，零重复下载；
-/// 仅在 BILIDESK_PLAY_CACHE=0 时回退至附带 B 站 HTTP Header 的 AdaptiveMediaSource。
+/// 仅在 BILIDESK_PLAY_CACHE=0 时回退至带 B 站 Referer/UA 的 HttpRangeRandomAccessStream（裸 fMP4 .m4s）。
 /// 打开后检查 AudioTrackSupportInfo.DecoderStatus，若无 Dolby Access 扩展支持则立即返回 false 以便自动回退至路由 A。
 /// </summary>
 public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
@@ -19,8 +17,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     private readonly MediaPlayer _player;
     private readonly WinRtAudioClock _clock;
     private MediaSource? _mediaSource;
-    private AdaptiveMediaSource? _adaptiveSource;
-    private HttpClient? _httpClient;
+    private HttpRangeRandomAccessStream? _rangeStream;
     private bool _disposed;
 
     public AudioRouteKind Route => AudioRouteKind.WinRtDolbyAtmos;
@@ -69,25 +66,20 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             else
             {
                 var url = request.OriginalAudioUrl ?? request.ProxyAudioUrl!;
-                _httpClient = new HttpClient();
                 var effRef = string.IsNullOrWhiteSpace(request.Referrer)
                     ? FlyleafOptionsBuilder.DefaultReferrer
                     : request.Referrer!.Trim();
                 var effUa = string.IsNullOrWhiteSpace(request.UserAgent)
                     ? FlyleafOptionsBuilder.DefaultUserAgent
                     : request.UserAgent!.Trim();
-                _httpClient.DefaultRequestHeaders.Referer = new Uri(effRef);
-                _httpClient.DefaultRequestHeaders.UserAgent.TryParseAdd(effUa);
 
-                var adaptiveResult = await AdaptiveMediaSource.CreateFromUriAsync(new Uri(url), _httpClient);
-                if (adaptiveResult.Status != AdaptiveMediaSourceCreationStatus.Success || adaptiveResult.MediaSource == null)
-                {
-                    Faulted?.Invoke($"AdaptiveMediaSource 创建失败: {adaptiveResult.Status}");
-                    ReleaseSources();
-                    return false;
-                }
-                _adaptiveSource = adaptiveResult.MediaSource;
-                _mediaSource = MediaSource.CreateFromAdaptiveMediaSource(_adaptiveSource);
+                _rangeStream = await HttpRangeRandomAccessStream.OpenAsync(
+                    new Uri(url),
+                    effRef,
+                    effUa,
+                    "audio/mp4",
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                _mediaSource = MediaSource.CreateFromStream(_rangeStream, _rangeStream.ContentType);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -134,12 +126,14 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     public void Play()
     {
         if (_disposed) return;
+        _clock.NotifyPauseResume();
         try { _player.Play(); } catch { }
     }
 
     public void Pause()
     {
         if (_disposed) return;
+        _clock.NotifyPauseResume();
         try { _player.Pause(); } catch { }
     }
 
@@ -192,10 +186,8 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     {
         try { _mediaSource?.Dispose(); } catch { }
         _mediaSource = null;
-        try { _adaptiveSource?.Dispose(); } catch { }
-        _adaptiveSource = null;
-        try { _httpClient?.Dispose(); } catch { }
-        _httpClient = null;
+        try { _rangeStream?.Dispose(); } catch { }
+        _rangeStream = null;
     }
 
     public void Dispose()

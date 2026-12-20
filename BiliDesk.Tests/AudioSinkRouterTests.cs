@@ -1,7 +1,16 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading;
+using System.Threading.Tasks;
 using BiliDesk.Models;
 using BiliDesk.Services.Playback.Audio;
 using Windows.Media.Core;
+using Windows.Storage.Streams;
 using Xunit;
 
 namespace BiliDesk.Tests;
@@ -174,6 +183,116 @@ public class AudioSinkRouterTests
             OriginalAudioUrl = "https://cdn.example/dolby.m4s",
             PlayCacheDisabled = true,
         });
-        Assert.Equal(WinRtAudioSourceMode.AdaptiveMediaSource, cacheDisabled);
+        Assert.Equal(WinRtAudioSourceMode.HttpRangeStream, cacheDisabled);
+    }
+
+    [Theory]
+    [InlineData(1.5)]
+    [InlineData(0.75)]
+    [InlineData(2.0)]
+    public void DolbyAtNon1xSpeed_RejectsRouteC_AndFallsBackToBOrA(double speed)
+    {
+        var probeWithAtmos = new FakeProbe(
+            new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
+            new WinRtDolbyProbeResult(true, false, DecoderDisplayName: "Dolby Access"));
+        var d1 = new AudioSinkRouter(probeWithAtmos).Decide(DolbyReq(passthrough: true) with { PlaybackRate = speed });
+        Assert.Equal(AudioRouteKind.WinRtDolbyAtmos, d1.Route);
+        Assert.Equal(0, probeWithAtmos.WasapiCalls);
+        Assert.Contains("倍速", d1.FallbackReason);
+
+        var probeInboxOnly = new FakeProbe(
+            new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
+            new WinRtDolbyProbeResult(false, true, DecoderDisplayName: WinRtDolbyCapabilityDetector.InboxDdPlusDecoderName));
+        var d2 = new AudioSinkRouter(probeInboxOnly).Decide(DolbyReq(passthrough: true) with { PlaybackRate = speed });
+        Assert.Equal(AudioRouteKind.NativeXAudio2, d2.Route);
+        Assert.Equal(0, probeInboxOnly.WasapiCalls);
+    }
+
+    private sealed class RangeTestHandler(byte[] data) : HttpMessageHandler
+    {
+        public List<(string? Referer, string? UserAgent, string? Range)> Requests { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add((
+                request.Headers.Referrer?.ToString(),
+                request.Headers.UserAgent.ToString(),
+                request.Headers.Range?.ToString()));
+
+            var range = request.Headers.Range?.Ranges.FirstOrDefault();
+            long from = range?.From ?? 0;
+            long to = range?.To ?? (data.Length - 1);
+            to = Math.Min(to, data.Length - 1);
+            int len = (int)Math.Max(0, to - from + 1);
+            var slice = new byte[len];
+            Array.Copy(data, from, slice, 0, len);
+
+            var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+            {
+                Content = new ByteArrayContent(slice),
+            };
+            resp.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, data.Length);
+            resp.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+            return Task.FromResult(resp);
+        }
+    }
+
+    [Fact]
+    public async Task HttpRangeRandomAccessStream_SendsHeaders_ReadsAcrossChunks_ClonesIndependently_AndHandlesEof()
+    {
+        var payload = new byte[10_000];
+        for (int i = 0; i < payload.Length; i++)
+            payload[i] = (byte)(i & 0xFF);
+
+        var handler = new RangeTestHandler(payload);
+        using var stream = await HttpRangeRandomAccessStream.OpenAsync(
+            new Uri("https://cdn.example/dolby.m4s"),
+            "https://www.bilibili.com/",
+            "TestUA/1.0",
+            "audio/mp4",
+            chunkSize: 4096,
+            handler: handler);
+
+        Assert.Equal((ulong)payload.Length, stream.Size);
+        Assert.Equal("audio/mp4", stream.ContentType);
+        Assert.True(stream.CanRead);
+        Assert.False(stream.CanWrite);
+
+        // 跨分片读取（chunkSize = 4096，读取 6000 字节）
+        var buf = new Windows.Storage.Streams.Buffer(6000);
+        await stream.ReadAsync(buf, 6000, InputStreamOptions.None);
+        Assert.Equal(6000u, buf.Length);
+        var actual = buf.ToArray();
+        Assert.Equal(payload[..6000], actual);
+        Assert.Equal(6000UL, stream.Position);
+
+        // CloneStream 必须有独立游标且从 0 开始
+        using var clone = stream.CloneStream();
+        Assert.Equal(0UL, clone.Position);
+        var cloneBuf = new Windows.Storage.Streams.Buffer(128);
+        await clone.ReadAsync(cloneBuf, 128, InputStreamOptions.None);
+        Assert.Equal(payload[..128], cloneBuf.ToArray());
+        Assert.Equal(6000UL, stream.Position);
+
+        // Seek 到末尾附近并读取至 EOF
+        stream.Seek((ulong)(payload.Length - 16));
+        var tailBuf = new Windows.Storage.Streams.Buffer(64);
+        await stream.ReadAsync(tailBuf, 64, InputStreamOptions.None);
+        Assert.Equal(16u, tailBuf.Length);
+        Assert.Equal(payload[^16..], tailBuf.ToArray());
+
+        // EOF 后再次读取返回 Length == 0
+        var eofBuf = new Windows.Storage.Streams.Buffer(64);
+        await stream.ReadAsync(eofBuf, 64, InputStreamOptions.None);
+        Assert.Equal(0u, eofBuf.Length);
+
+        // 每次回源都必须带完整 Referer / User-Agent / Range
+        Assert.True(handler.Requests.Count >= 3);
+        Assert.All(handler.Requests, r =>
+        {
+            Assert.Equal("https://www.bilibili.com/", r.Referer);
+            Assert.Equal("TestUA/1.0", r.UserAgent);
+            Assert.StartsWith("bytes=", r.Range);
+        });
     }
 }
