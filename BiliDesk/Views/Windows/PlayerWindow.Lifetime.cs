@@ -48,7 +48,7 @@ public partial class PlayerWindow : FluentWindow
             var finalLength = 0L;
             try
             {
-                if (_mpv != null)
+                if (_engine != null)
                 {
                     finalLength = EngineLengthMs;
                     var t = EngineTimeMs;
@@ -157,10 +157,8 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task TeardownAndCloseAsync()
     {
-        var engine = _mpv;
+        var engine = _engine;
 
-        // 顺序：先 Stop（后台线程，mpv_terminate 可能等待解码/输出线程退出），
-        // 再在 UI 线程释放宿主控件（含 ForegroundWindow 浮层），最后后台 Dispose 引擎。
         if (engine != null)
         {
             await Task.Run(() =>
@@ -171,7 +169,7 @@ public partial class PlayerWindow : FluentWindow
 
         // 回到 UI 线程释放控件（DependencyObject 只能在 UI 线程操作）
         try { VideoView.Content = null; } catch { }
-        // 释放 VideoView 自己持有的原生宿主窗口 + ForegroundWindow
+        // 释放 VideoView 自己持有的资源
         try { VideoView.Dispose(); } catch { }
 
         if (engine != null)
@@ -181,7 +179,7 @@ public partial class PlayerWindow : FluentWindow
                 try { engine.Dispose(); } catch { }
             });
         }
-        _mpv = null;
+        _engine = null;
 
         _teardownDone = true;
         try { Close(); } catch { /* 应用可能已在退出 */ }
@@ -210,8 +208,8 @@ public partial class PlayerWindow : FluentWindow
         // 避免对同一个 MediaPlayer 重复 Dispose。
         if (!_teardownDone)
         {
-            var engine = _mpv;
-            _mpv = null;
+            var engine = _engine;
+            _engine = null;
             try { engine?.Stop(); } catch { }
             try { engine?.Dispose(); } catch { }
             try { VideoView?.Dispose(); } catch { }

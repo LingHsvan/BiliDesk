@@ -435,7 +435,7 @@ public partial class PlayerWindow : FluentWindow
         if (_isListenMode) return;
         // 落在窗口边缘缩放带里的按下是"拖边缘改大小", 不算视频区手势(见 TryBeginEdgeResize)
         if (TryBeginEdgeResize()) { e.Handled = true; return; }
-        if (_mpv == null) return;
+        if (_engine == null) return;
         // 点视频区会把焦点交给那层浮动覆盖窗口/原生视频窗口, 顺手把键盘焦点收回 WPF 树
         RestoreKeyboardFocus();
         // 点击控制栏(播放/清晰度/弹幕区域等)不作为视频区手势, 否则会误触发"单击暂停"
@@ -476,7 +476,7 @@ public partial class PlayerWindow : FluentWindow
         // 松手时视频先暂停再被 seek, 会卡一下。
         // 不起步(_videoGestureActive=false) ⇒ 随后的 Up 会被当成"弹层余波"丢掉,
         // 不会再多排一次播放/暂停(与播完页那条同一个机制)。
-        if (!_isLive && _mpv != null
+        if (!_isLive && _engine != null
             && HitDanmakuTimestamp(e.GetPosition(VideoAreaRoot)) is { } jumpMs)
         {
             _videoGestureActive = false;
@@ -634,7 +634,7 @@ public partial class PlayerWindow : FluentWindow
         // 会让系统进入模态缩放循环 —— 而那个循环等的是左键松开, 右键根本不会给它。
         // ⇒ 这里只判断"在不在缩放带", 在就放行(交给窗口默认行为), 不启动任何东西。
         if (IsOnResizeEdge()) return;
-        if (_mpv == null) return;
+        if (_engine == null) return;
         RestoreKeyboardFocus();
         // 控制栏上的右键不算视频区手势(与左键同款理由)
         if (ControlBar != null && ControlBar.IsMouseOver) return;
@@ -759,7 +759,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool ShouldHideControls()
     {
-        if (_closing || _mpv == null) return false;
+        if (_closing || _engine == null) return false;
         // 播完页不在播放, 但控制栏是用户自己唤出来的, 必须能在鼠标静止后自动收起 ——
         // 否则它会一直压在页面底部。
         var overlayVisible = LoadingOverlay != null && LoadingOverlay.Visibility == Visibility.Visible;
@@ -1134,7 +1134,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void StartLiveDanmakuClock()
     {
-        if (_closing || _mpv == null || !_isLive) return;
+        if (_closing || _engine == null || !_isLive) return;
 
         _dmClockLive = true;
         // 直播没有倍速调节(StartFastForward 对直播直接返回), 但 Rate 是 MediaPlayer 的属性、
@@ -1164,7 +1164,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void SetDanmakuClockRunning(bool running)
     {
-        if (running == _dmClockRunning || _closing || _mpv == null) return;
+        if (running == _dmClockRunning || _closing || _engine == null) return;
         // 两侧都不额外取媒体时间: 冻结取"此刻所见", 恢复从"冻结处"续跑。
         // 基准重置到"现在"是必须的 —— Stopwatch 一直在走, 不重置恢复瞬间会前跳一大段。
         _dmClockMedia = DanmakuClock();
@@ -1184,7 +1184,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void SyncDanmakuClockRate(float newRate)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         // 先把"此刻所见"落成新的校准点(位置连续), 再换速率
         _dmClockMedia = DanmakuClock();
         _dmClockStamp = _dmWatch.ElapsedMilliseconds;
@@ -1286,7 +1286,7 @@ public partial class PlayerWindow : FluentWindow
     {
         if (_closing || _danmakuRaw.Count == 0) return;
 
-        var currentSeconds = _mpv != null ? EngineTimeMs / 1000.0 : 0;
+        var currentSeconds = _engine != null ? EngineTimeMs / 1000.0 : 0;
 
         _danmaku.Clear();
         _danmaku.AddRange(ApplyDanmakuFilter(_danmakuRaw));
@@ -1386,7 +1386,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void DispatchDanmaku()
     {
-        if (!_danmakuOn || _closing || _mpv == null || EngineLengthMs <= 0) return;
+        if (!_danmakuOn || _closing || _engine == null || EngineLengthMs <= 0) return;
         var currentSeconds = EngineTimeMs / 1000.0;
         // 这里不校准弹幕时钟:
         // 本方法是"发弹幕"的入口, 第一句就按 `!_danmakuOn` 早退 —— 关掉弹幕之后时钟

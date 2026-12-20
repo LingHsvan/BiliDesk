@@ -334,7 +334,7 @@ public partial class PlayerWindow : FluentWindow
         // 直到下一条弹幕到达才补上(表现为"聊天列表忽然不动了")。
         if (_liveDanmakuQueue.IsEmpty && _liveChatPending.Count == 0) return;
 
-        var canRender = _mpv != null && EngineIsPlaying && _dmClockRunning && _danmakuOn;
+        var canRender = _engine != null && EngineIsPlaying && _dmClockRunning && _danmakuOn;
         var shown = 0;
         var chatDue = --_liveChatTickCounter <= 0;
         if (chatDue) _liveChatTickCounter = LiveChatTicksPerBatch;

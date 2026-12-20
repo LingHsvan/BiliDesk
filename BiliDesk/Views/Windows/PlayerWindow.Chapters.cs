@@ -307,7 +307,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void JumpToChapter(int index)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         if (index < 0 || index >= _chapters.Count) return;
 
         var target = _chapters[index].FromMs;

@@ -153,7 +153,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void MaybeSkipSponsorSegment()
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         if (_sponsorActive.Count == 0) return;
         if (_isLive || _isLocalPlayback) return;
         if (!Svc.Settings.SponsorBlockEnabled) return;
@@ -240,7 +240,7 @@ public partial class PlayerWindow : FluentWindow
     {
         var seg = _lastSkipSeg;
         HideSkipNotice();
-        if (_closing || _mpv == null || seg == null) return;
+        if (_closing || _engine == null || seg == null) return;
 
         var target = seg.StartMs;
         MarkSeekIssued(target);

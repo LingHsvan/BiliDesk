@@ -60,7 +60,7 @@ public class QualityMenuPolicyTests
             new[] { (0, "自动"), (-1, "坏值"), (126, "杜比视界") },
             new[] { (125, "HDR"), (127, "8K"), (80, "1080P") });
 
-        Assert.Equal(new[] { 80 }, merged.Select(x => x.qn));
+        Assert.Equal(new[] { 126, 125, 80 }, merged.Select(x => x.qn));
     }
 
     [Fact]

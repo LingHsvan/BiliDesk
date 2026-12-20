@@ -404,7 +404,7 @@ public const string AppVersion = "2.0.4";
         Svc.UiLatency?.Stop();
         // 播放缓存: 停掉回环监听、销毁残留会话(正常情况下各播放窗口已自己清过)。
         PlaybackCacheService.Instance.Shutdown();
-        // 卡片悬停预览（迁移期停用，空操作；后续用 libmpv render API 重写）。
+        // 卡片悬停预览（基于 FlyleafLib 无头快照渲染）。
         VideoPreviewService.Instance.Shutdown();
         base.OnExit(e);
     }

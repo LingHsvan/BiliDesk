@@ -1592,12 +1592,12 @@ public class SettingsViewModel : ObservableObject
         get
         {
             if (!Svc.Settings.HardwareDecodingEnabled)
-                return "已关闭：新起播的视频用 CPU 软解（hwdec=no），更吃 CPU；下次起播生效";
+                return "已关闭：新起播的视频用 CPU 软解，更吃 CPU；下次起播生效";
             // 自动自愈是**会话级**的: 设置本身仍写着“开”, 但本次运行已经临时软解。
             // 不解释的话用户会看到开关是开的、却一直在软解。
             if (PlaybackCompatibility.ForceSoftwareDecode)
                 return "本次运行检测到画面冻结，已临时改用软解；重新打开应用可恢复硬解，也可在此关闭此项";
-            return "默认开启（hwdec=auto-safe）；若硬解花屏/画面冻结可关闭此项改用软解（更吃 CPU，下次起播生效）";
+            return "默认开启（Flyleaf D3D11VA 硬解）；若硬解花屏/画面冻结可关闭此项改用软解（更吃 CPU，下次起播生效）";
         }
     }
 
@@ -1633,7 +1633,7 @@ public class SettingsViewModel : ObservableObject
     /// </summary>
     public string QualityHint =>
         Svc.Settings.PreferredQualityQn == QualityPreference.AutoQn
-            ? "每次起播自动取当前账号可用的最高清晰度(最高到 4K; 杜比视界/HDR/8K 播放器暂不支持, 不在清晰度菜单里)"
+            ? "每次起播自动取当前账号可用的最高清晰度(支持杜比视界/HDR/4K; 8K 暂不在清晰度菜单里)"
             : $"每次起播都请求 {QualityPreference.LabelOf(Svc.Settings.PreferredQualityQn)}; " +
               "该清晰度不存在或没有权限时自动降到可用的下一档";
 

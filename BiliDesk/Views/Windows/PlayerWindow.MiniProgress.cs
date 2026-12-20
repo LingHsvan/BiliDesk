@@ -38,7 +38,7 @@ public partial class PlayerWindow
     {
         if (_closing || !_controlsHidden) return false;
         if (_isListenMode || _endPageVisible) return false;
-        if (_mpv == null || ProgressSlider == null || !ProgressSlider.IsEnabled) return false;
+        if (_engine == null || ProgressSlider == null || !ProgressSlider.IsEnabled) return false;
         return true;
     }
 
@@ -120,7 +120,7 @@ public partial class PlayerWindow
     private bool TryGetMiniProgressAnimation(double from, double to, out TimeSpan duration)
     {
         duration = TimeSpan.Zero;
-        if (!_miniProgressShown || _closing || _ended || _isSeeking || _mpv == null) return false;
+        if (!_miniProgressShown || _closing || _ended || _isSeeking || _engine == null) return false;
         try { if (!EngineIsPlaying) return false; } catch { return false; }
 
         // 只补"向前走"; 往回跳(重播/回拖)或原地不动都瞬切。

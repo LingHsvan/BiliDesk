@@ -1627,7 +1627,7 @@
                  (见 Helpers/VideoBackdropInterop), 两者颜色一致, 由 ApplyVideoBackdropTint 同步。 -->
             <Grid x:Name="VideoColumnHost" Grid.Column="0"
                   Background="{DynamicResource PlayerChromeVideoBackdropBrush}">
-                <controls:MpvVideoView x:Name="VideoView">
+                <controls:FlyleafVideoView x:Name="VideoView">
                     <!-- 底色必须是 #01000000(近透明, 不是纯黑): 这一层在 VideoView.Content 里,
                          也就是浮层窗口, 位于 vout HWND 之上 —— 一旦不透明, 盖住的是视频画面而不是
                          想填的 letterbox, 会整个画面全黑。要盖 vout 白底时用独立、平时 Collapsed 的遮罩层
@@ -3238,7 +3238,7 @@
                                 </StackPanel>
                             </Border>
                         </Grid>
-                </controls:MpvVideoView>
+                </controls:FlyleafVideoView>
             </Grid>
 
             <!-- ============ 右: 信息面板 ============ -->

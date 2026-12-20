@@ -481,7 +481,10 @@ public partial class PlayerWindow : FluentWindow
             if (VideoView.ForegroundWindow is not Window fw) return;
             if (ReferenceEquals(fw, _overlayKeyboardWindow)) return;
             _overlayKeyboardWindow = fw;
-            IntegrateVideoOverlayIntoWindow(fw);
+            // FlyleafHost 内部已将 Overlay SetParent 为 Surface 子窗口（Surface 再为 Owner 子窗口），
+            // 绝不可再把 Overlay 重新 SetParent 回主窗口（会落到 Surface 后方被遮挡）。
+            if (VideoView is not FlyleafVideoView)
+                IntegrateVideoOverlayIntoWindow(fw);
             // 覆盖层窗口不是 FluentWindow, 不会自动跟随 UiFont:
             //   控制栏与它里面的弹层(Popup)都被搬进这层覆盖窗口, 字体继承也跟着改到它身上 ——
             //   它的 FontFamily 是系统默认的 "Segoe UI" 栈, 既没有用户选的字体, 也没有
@@ -775,7 +778,7 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            return VideoView is MpvVideoView mv ? mv.HostHandle : IntPtr.Zero;
+            return VideoView is FlyleafVideoView fv ? fv.HostHandle : IntPtr.Zero;
         }
         catch { return IntPtr.Zero; }
     }
@@ -814,7 +817,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void OnOverlayActivated(object? sender, EventArgs e)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         // 刚点过弹幕里的空降时间点: 这一下点击已经被"跳转"消费掉了,
         //   绝不能再补一次播放/暂停(否则视频跳过去又立刻暂停)。
         if (JustHandledDanmakuSeek()) return;

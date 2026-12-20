@@ -44,7 +44,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void OnProgressSliderPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (_closing || ProgressSlider == null || _mpv == null) return;
+        if (_closing || ProgressSlider == null || _engine == null) return;
         // 直播没有总时长(进度条已被 IsEnabled=false 置灰, 这里再兜一道)
         if (!ProgressSlider.IsEnabled) return;
         // 只认左键; 右键在视频区有"铺满窗口"的语义, 不能在这里被吃掉
@@ -113,7 +113,7 @@ public partial class PlayerWindow : FluentWindow
         // 原地按一下松手(值没变)不 seek: 已经在目标附近时 SeekTo 内部也会挡,
         // 但这里先挡掉更省一次换算, 也让"点滑块不拖动"完全无副作用。
         if (!Helpers.ProgressScrub.ShouldSeek(_progressDragStartValue, value)) return;
-        if (_mpv == null || EngineLengthMs <= 0) return;
+        if (_engine == null || EngineLengthMs <= 0) return;
 
         var targetMs = (long)Math.Round(value / 1000.0 * EngineLengthMs);
         // 走统一入口: 由它按片源类型决定"一步到位 / 看门狗重建"。
@@ -195,7 +195,7 @@ public partial class PlayerWindow : FluentWindow
     private void UpdateProgressDragHint(double sliderValue)
     {
         if (_closing || ProgressHint == null || ProgressHintLayer == null) return;
-        if (_mpv == null || EngineLengthMs <= 0) return;   // 直播/本地文件没有总时长, 没什么可提示
+        if (_engine == null || EngineLengthMs <= 0) return;   // 直播/本地文件没有总时长, 没什么可提示
 
         // 记住这一次的目标值: 快照异步到达时用它补画(见 PlayerWindow.Thumbnail.cs 的
         // RefreshThumbnailIfVisible), 这样即使用户把指针停住不动, 图也能自己出来。
@@ -477,7 +477,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnVolumeChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_mpv == null) return;
+        if (_engine == null) return;
         var v = (int)VolumeSlider.Value;
         // 滑块是用户拖动时的入口, 程序化赋值(SetVolume)也会走到这 —— 同值回写, 无副作用。
         // 必须同步权威值: 否则拖完滑块再滚轮, 基数还是旧缓存(见 _volumeCache 的说明)。
@@ -535,7 +535,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void OnVideoAreaMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (_mpv == null || _closing || e.Delta == 0) return;
+        if (_engine == null || _closing || e.Delta == 0) return;
 
         // 弹层是独立 HWND, 但它的滚轮事件仍会冒到视频区这层 PreviewMouseWheel 上
         // (与"点弹层空白处会漏一个 Up"是同一套 airspace 特性)。
@@ -603,7 +603,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void SetVolume(int volume, bool showHint = true)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         var v = Math.Max(0, Math.Min(100, volume));
         // 权威值先落账: 之后所有路径(滚轮/键盘)都以它为基数, 不依赖原生读回(见 _volumeCache 的说明)
         if (v > 0) _lastNonZeroVolume = v;
@@ -636,7 +636,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void ToggleMute()
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         if (_lastNonZeroVolume is <= 0 or > 100) _lastNonZeroVolume = 80;
         SetVolume(_volumeCache == 0 ? _lastNonZeroVolume : 0);
     }
@@ -736,7 +736,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool TryStepFastForwardSpeed(int direction)
     {
-        if (_closing || _mpv == null || !_isFastForwarding) return false;
+        if (_closing || _engine == null || !_isFastForwarding) return false;
 
         var next = Helpers.FastForwardSpeedPolicy.Step(_fastForwardTarget, direction);
         if (Math.Abs(next - _fastForwardTarget) > 0.001f)
@@ -895,7 +895,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnSpeedClick(object sender, RoutedEventArgs e)
     {
-        if (_mpv == null) return;
+        if (_engine == null) return;
         // 点一下展开, 再点一下收起(见 HookPopupToggle): 只有展开时才灌列表
         TogglePlayerPopup(SpeedPopup, FillSpeedMenu);
     }
@@ -954,7 +954,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void ApplyCustomSpeed()
     {
-        if (_mpv == null) return;
+        if (_engine == null) return;
         if (!TryParseSpeed(SpeedCustomText?.Text, out var rate))
         {
             ShowSpeedCustomHint($"请输入 {FormatRate(MinPlaybackRate)} – {FormatRate(MaxPlaybackRate)} 之间的数字, 例如 1.25");
@@ -972,7 +972,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void ApplyPlaybackRate(float rate, bool closePopup)
     {
-        if (_mpv == null) return;
+        if (_engine == null) return;
         // 保留两位小数: 避免自定义输入留下 1.1499999 这种值, 显示与存储都不好看
         rate = Math.Clamp(MathF.Round(rate, 2), MinPlaybackRate, MaxPlaybackRate);
 
@@ -1297,9 +1297,11 @@ public partial class PlayerWindow : FluentWindow
             CancelRemuxPrefetch();
 
             var (_, playErr, main, backups, _, qualities, actualQn, audioUrl, remux,
-                 _, _, _, _) =
+                 _, _, _, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, qn,
                     Svc.Settings.PreferredAudioTier);
+            _currentAudioId = actualAudioId;
+            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
             if (_closing) return;
 
             // 和首次加载同一套: 这一档已缓存就播本地, 没缓存就下完再播(单文件源: 跳转快、结尾完整)

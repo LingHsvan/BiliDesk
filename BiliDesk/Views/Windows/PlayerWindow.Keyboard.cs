@@ -285,7 +285,7 @@ public partial class PlayerWindow : FluentWindow
     private void OnForwardKeyLongPressTick(object? sender, EventArgs e)
     {
         _forwardKeyTimer?.Stop();
-        if (_closing || _mpv == null || _isLive || _ended) return;
+        if (_closing || _engine == null || _isLive || _ended) return;
         if (_isFastForwarding) return;   // 鼠标长按快进中, 不叠加
 
         _forwardKeyFast = true;

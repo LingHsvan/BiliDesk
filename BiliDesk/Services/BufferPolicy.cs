@@ -241,43 +241,35 @@ public static class BufferPolicy
         return Math.Clamp(baseMs, LiveCachingMinMs, LiveCachingMaxMs);
     }
 
-    // ------------------------------------------------------------ mpv 逐文件缓存选项（阶段 D）
+    // ------------------------------------------------------------ Flyleaf 缓冲选项
 
-    /// <summary>映射到 mpv 时的每秒字节预算：16 MiB/s（4K HEVC 高峰约 1.1 MB/s，留足余量）。</summary>
-    public const long MpvBytesPerSecond = 16L * 1024 * 1024;
+    /// <summary>映射到 Flyleaf 时的每秒字节预算：16 MiB/s（4K HEVC 高峰约 1.1 MB/s，留足余量）。</summary>
+    public const long BufferBytesPerSecond = 16L * 1024 * 1024;
 
-    /// <summary>mpv 缓存字节预算的下限（预读下限 300ms 也保留 5 MiB）。</summary>
-    public const long MpvMinBytes = 5L * 1024 * 1024;
+    /// <summary>缓存字节预算的下限（预读下限 300ms 也保留 5 MiB）。</summary>
+    public const long MinBufferBytes = 5L * 1024 * 1024;
 
-    /// <summary>mpv 缓存字节预算的上限（直播预读上限 10s 对应 160 MiB）。</summary>
-    public const long MpvMaxBytes = 160L * 1024 * 1024;
+    /// <summary>缓存字节预算的上限（直播预读上限 10s 对应 160 MiB）。</summary>
+    public const long MaxBufferBytes = 160L * 1024 * 1024;
+
+    /// <summary>Flyleaf 缓冲参数结果。</summary>
+    public sealed record PlaybackBufferOptions(int ReadaheadMs, long MaxBytes, long MinBufferTicks, long MaxBufferTicks);
 
     /// <summary>
-    /// 把 <see cref="Resolve"/> / <see cref="ResolveLiveCaching"/> 算出的"预读缓存(毫秒)"翻译成
-    /// mpv 的逐文件缓存选项（键为 mpv 选项名，由 <c>MpvPlayerEngine.Load</c> 经
-    /// <c>options/&lt;name&gt;</c> 写入；每次 Load 都写全，覆盖粘性值）。
-    ///
-    /// 映射口径（阶段 D）：
-    ///   · 点播/聆听：<see cref="Resolve"/> 的毫秒值；直播：<see cref="ResolveLiveCaching"/>（含断流加深）；
-    ///   · <c>demuxer-readahead-secs</c> = 预读毫秒 / 1000（秒，最多 3 位小数）；
-    ///   · <c>demuxer-max-bytes</c> = 预读毫秒 × 16 MiB/s（夹在 [5 MiB, 160 MiB]），
-    ///     避免只调时长不设字节上限导致大码率 4K 被默认 150 MiB 上限以外的因素干扰；
-    ///   · <c>cache=yes</c>：这三类都是网络流，显式开启 mpv 缓存（与引擎 EnableCache 默认一致）。
+    /// 把 <see cref="Resolve"/> / <see cref="ResolveLiveCaching"/> 算出的预读缓存（毫秒）
+    /// 翻译成 Flyleaf 的起播/解复用缓冲预算（100ns ticks）与字节上限。
     /// </summary>
-    public static IReadOnlyDictionary<string, string> BuildMpvCacheOptions(BufferMediaKind kind,
+    public static PlaybackBufferOptions BuildFlyleafBufferOptions(BufferMediaKind kind,
         string? mediaUrl, bool shortVideo, int userMs, bool auto)
     {
         var ms = kind == BufferMediaKind.Live
             ? ResolveLiveCaching(mediaUrl, userMs, auto)
             : Resolve(kind, mediaUrl, shortVideo, userMs, auto);
-        var seconds = (ms / 1000.0).ToString("0.###", CultureInfo.InvariantCulture);
-        var bytes = Math.Clamp((long)ms * MpvBytesPerSecond / 1000, MpvMinBytes, MpvMaxBytes);
-        return new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["cache"] = "yes",
-            ["demuxer-readahead-secs"] = seconds,
-            ["demuxer-max-bytes"] = bytes.ToString(CultureInfo.InvariantCulture),
-        };
+        var bytes = Math.Clamp((long)ms * BufferBytesPerSecond / 1000, MinBufferBytes, MaxBufferBytes);
+        var minTicks = Math.Max(100L * 10_000, (long)ms * 10_000);
+        // 解复用上限至少比最小起播缓冲大 2 倍（最低 3 秒），兼顾交错音视频与抗抖动。
+        var maxTicks = Math.Max(3_000L * 10_000, minTicks * 2);
+        return new PlaybackBufferOptions(ms, bytes, minTicks, maxTicks);
     }
 
     /// <summary>
