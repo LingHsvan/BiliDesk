@@ -1,0 +1,239 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using BiliDesk.Services.Playback.Audio;
+using Flyleaf.FFmpeg;
+using FlyleafLib.MediaFramework.MediaDecoder;
+using Xunit;
+
+namespace BiliDesk.Tests;
+
+/// <summary>
+/// WasapiExclusiveDolbyBackend 队列背压、Flush/渲染线程并发安全与格式校验回归测试。
+/// </summary>
+public class WasapiExclusiveDolbyBackendTests
+{
+    private static RawAudioPacket MakeEac3SingleBurstPacket(
+        ushort seq,
+        AVCodecID codecId = AVCodecID.Eac3,
+        int sampleRate = 48_000,
+        long ptsTicks = 0)
+    {
+        // bsid=16 (data[5]=0x80), fscod=0 (48kHz), numblkscod=3 (data[4]=0x30 -> repeat=1)
+        var data = new byte[8];
+        data[0] = 0x0B;
+        data[1] = 0x77;
+        data[2] = 0x00;
+        data[3] = 0x00;
+        data[4] = 0x30;
+        data[5] = 0x80;
+        BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(6, 2), seq);
+
+        return new RawAudioPacket(
+            data,
+            ptsTicks,
+            ptsTicks,
+            320_000,
+            ptsTicks,
+            1,
+            10_000_000,
+            codecId,
+            sampleRate,
+            6);
+    }
+
+    private static ushort ReadBurstSeq(byte[] burstFrame)
+    {
+        // BuildBurstFrame 做 16-bit 字节序交换：原 big-endian [seqHi, seqLo] 变为 little-endian [seqLo, seqHi]
+        return BinaryPrimitives.ReadUInt16LittleEndian(burstFrame.AsSpan(Iec61937Eac3Packetizer.BurstHeaderSize + 6, 2));
+    }
+
+    [Fact]
+    public async Task QueueBackpressure_PreservesHeadFrames_AndBlocksUntilConsumed()
+    {
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000);
+
+        for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+        {
+            var pkt = MakeEac3SingleBurstPacket(i, ptsTicks: i * 320_000L);
+            Assert.True(backend.OnRawAudioPacket(in pkt));
+        }
+
+        Assert.Equal(WasapiExclusiveDolbyBackend.QueueCapacity, backend.QueuedBurstCount);
+
+        var enteredWait = new ManualResetEventSlim(false);
+        var waitTask = Task.Run(() =>
+        {
+            enteredWait.Set();
+            return backend.WaitForQueueCapacity(CancellationToken.None);
+        });
+
+        Assert.True(enteredWait.Wait(TimeSpan.FromSeconds(2)));
+        await Task.Delay(120);
+        Assert.False(waitTask.IsCompleted); // 队列满时必须阻塞，不得丢弃前段音频
+
+        var firstOut = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
+        backend.RenderIntoBufferForTest(firstOut);
+        Assert.Equal((ushort)0, ReadBurstSeq(firstOut)); // 首帧必须仍是 seq=0，前段未丢失
+
+        Assert.True(await waitTask.WaitAsync(TimeSpan.FromSeconds(2)));
+
+        // 再压入第 65 帧，全部剩余 64 帧须严格按 FIFO 顺序输出 (seq 1..64)
+        var extra = MakeEac3SingleBurstPacket((ushort)WasapiExclusiveDolbyBackend.QueueCapacity, ptsTicks: 64 * 320_000L);
+        Assert.True(backend.OnRawAudioPacket(in extra));
+        Assert.Equal(WasapiExclusiveDolbyBackend.QueueCapacity, backend.QueuedBurstCount);
+
+        var outBuf = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
+        for (ushort expected = 1; expected <= WasapiExclusiveDolbyBackend.QueueCapacity; expected++)
+        {
+            backend.RenderIntoBufferForTest(outBuf);
+            Assert.Equal(expected, ReadBurstSeq(outBuf));
+        }
+    }
+
+    [Fact]
+    public async Task WaitForQueueCapacity_UnblocksImmediatelyOnCancelFlushAndStop()
+    {
+        // 1) CancellationToken 取消唤醒
+        using (var backend = new WasapiExclusiveDolbyBackend())
+        {
+            backend.EnableTestSession(48_000);
+            for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+            {
+                var pkt = MakeEac3SingleBurstPacket(i);
+                Assert.True(backend.OnRawAudioPacket(in pkt));
+            }
+
+            using var cts = new CancellationTokenSource();
+            var task = Task.Run(() => backend.WaitForQueueCapacity(cts.Token));
+            await Task.Delay(50);
+            cts.Cancel();
+            Assert.False(await task.WaitAsync(TimeSpan.FromSeconds(2)));
+        }
+
+        // 2) OnRawAudioFlushed 唤醒
+        using (var backend = new WasapiExclusiveDolbyBackend())
+        {
+            backend.EnableTestSession(48_000);
+            for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+            {
+                var pkt = MakeEac3SingleBurstPacket(i);
+                Assert.True(backend.OnRawAudioPacket(in pkt));
+            }
+
+            var task = Task.Run(() => backend.WaitForQueueCapacity(CancellationToken.None));
+            await Task.Delay(50);
+            backend.OnRawAudioFlushed();
+            Assert.True(await task.WaitAsync(TimeSpan.FromSeconds(2)));
+        }
+
+        // 3) Stop 唤醒
+        using (var backend = new WasapiExclusiveDolbyBackend())
+        {
+            backend.EnableTestSession(48_000);
+            for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+            {
+                var pkt = MakeEac3SingleBurstPacket(i);
+                Assert.True(backend.OnRawAudioPacket(in pkt));
+            }
+
+            var task = Task.Run(() => backend.WaitForQueueCapacity(CancellationToken.None));
+            await Task.Delay(50);
+            backend.Stop();
+            Assert.False(await task.WaitAsync(TimeSpan.FromSeconds(2)));
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentPacketPush_UnalignedRender_AndFlush_DoesNotThrow()
+    {
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        var errors = new List<Exception>();
+        var errLock = new object();
+
+        void Record(Exception ex)
+        {
+            lock (errLock) errors.Add(ex);
+        }
+
+        var producer = Task.Run(() =>
+        {
+            ushort seq = 0;
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var pkt = MakeEac3SingleBurstPacket(seq++, ptsTicks: seq * 320_000L);
+                    backend.OnRawAudioPacket(in pkt);
+                    if (backend.QueuedBurstCount > WasapiExclusiveDolbyBackend.QueueCapacity * 2)
+                        Thread.Yield();
+                }
+            }
+            catch (Exception ex) { Record(ex); }
+        });
+
+        var renderer = Task.Run(() =>
+        {
+            // 故意使用非 24576 整除的缓冲区长度，迫使 FillOutputBuffer 跨多次调用持有 _pendingBurst / _pendingOffset
+            var buf = new byte[4096 + 137];
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    backend.RenderIntoBufferForTest(buf);
+                }
+            }
+            catch (Exception ex) { Record(ex); }
+        });
+
+        var flusher = Task.Run(() =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    backend.OnRawAudioFlushed();
+                    Thread.SpinWait(50);
+                }
+            }
+            catch (Exception ex) { Record(ex); }
+        });
+
+        await Task.WhenAll(producer, renderer, flusher);
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    [InlineData(AVCodecID.Aac, 48_000)]
+    [InlineData(AVCodecID.Ac3, 48_000)]
+    [InlineData(AVCodecID.Eac3, 44_100)]
+    [InlineData(AVCodecID.Eac3, 32_000)]
+    public void OnRawAudioPacket_RejectsCodecOrSampleRateMismatch_AndRaisesFaulted(AVCodecID codecId, int sampleRate)
+    {
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(negotiatedSampleRate: 48_000);
+
+        string? faultReason = null;
+        int faultCount = 0;
+        backend.Faulted += msg =>
+        {
+            faultReason = msg;
+            Interlocked.Increment(ref faultCount);
+        };
+
+        var pkt = MakeEac3SingleBurstPacket(1, codecId, sampleRate);
+        Assert.False(backend.OnRawAudioPacket(in pkt));
+        Assert.Equal(1, faultCount);
+        Assert.False(string.IsNullOrWhiteSpace(faultReason));
+
+        // 故障后重复包不再重复触发 Faulted，且返回 false 交回软解
+        Assert.False(backend.OnRawAudioPacket(in pkt));
+        Assert.Equal(1, faultCount);
+    }
+}
