@@ -1769,6 +1769,67 @@ public class SettingsViewModel : ObservableObject
     public string EnableDolbyPassthroughHint =>
         "通过 HDMI / eARC 连接杜比功放或回音壁时，以 WASAPI 独占模式直通 IEC 61937 E-AC-3 源码（32kHz 或不支持时自动回退）";
 
+    // ----------------- 视频增强 (NVIDIA RTX) -----------------
+
+    public string[] RtxVsrQualityOptions { get; } = { "自动", "档位 1", "档位 2", "档位 3", "档位 4" };
+
+    public bool RtxVsrEnabled
+    {
+        get => Svc.Settings.RtxVsrEnabled;
+        set
+        {
+            if (value == Svc.Settings.RtxVsrEnabled) return;
+            Svc.Settings.RtxVsrEnabled = value;
+            Svc.Settings.Save();
+            Svc.Settings.NotifyVideoEnhancementSettingsChanged();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(CanPickRtxVsrQuality));
+        }
+    }
+
+    public bool CanPickRtxVsrQuality => Svc.Settings.RtxVsrEnabled;
+
+    public string RtxVsrQualitySelected
+    {
+        get => Svc.Settings.RtxVsrQuality switch
+        {
+            1 => "档位 1",
+            2 => "档位 2",
+            3 => "档位 3",
+            4 => "档位 4",
+            _ => "自动",
+        };
+        set
+        {
+            var tier = value switch
+            {
+                "档位 1" => 1,
+                "档位 2" => 2,
+                "档位 3" => 3,
+                "档位 4" => 4,
+                _ => 0,
+            };
+            if (tier == Svc.Settings.RtxVsrQuality) return;
+            Svc.Settings.RtxVsrQuality = tier;
+            Svc.Settings.Save();
+            Svc.Settings.NotifyVideoEnhancementSettingsChanged();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool RtxTrueHdrEnabled
+    {
+        get => Svc.Settings.RtxTrueHdrEnabled;
+        set
+        {
+            if (value == Svc.Settings.RtxTrueHdrEnabled) return;
+            Svc.Settings.RtxTrueHdrEnabled = value;
+            Svc.Settings.Save();
+            Svc.Settings.NotifyVideoEnhancementSettingsChanged();
+            OnPropertyChanged();
+        }
+    }
+
     // ----------------- 自动续播 -----------------
 
     /// <summary>打开视频时自动跳到此前的本机 / B 站云端进度</summary>

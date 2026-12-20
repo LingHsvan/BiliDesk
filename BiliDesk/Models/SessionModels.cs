@@ -98,6 +98,15 @@ public class AppSettings
     /// <summary>启用 WASAPI 独占模式 IEC 61937 E-AC-3 源码直通（路由 C，用于 HDMI/eARC 功放或回音壁）。</summary>
     public bool EnableDolbyPassthrough { get; set; }
 
+    /// <summary>启用 NVIDIA RTX 视频超分辨率（VSR）。</summary>
+    public bool RtxVsrEnabled { get; set; }
+
+    /// <summary>NVIDIA RTX VSR 档位（0 = 自动，1..4 = 质量档位 1–4）。</summary>
+    public int RtxVsrQuality { get; set; }
+
+    /// <summary>启用 NVIDIA RTX TrueHDR（SDR 转 HDR，D3D11VP + PQ10→FP16 scRGB 桥接）。</summary>
+    public bool RtxTrueHdrEnabled { get; set; }
+
     /// <summary>
     /// 下次打开视频时自动跳到此前的观看进度(默认开)。
     /// 与 Services/SettingsStore.cs 的同名属性是读写契约, 两处必须一致。

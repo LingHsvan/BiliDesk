@@ -105,16 +105,41 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
     public bool TrueHdrEnabled
     {
-        get => _trueHdrEnabled;
+        get => _config.Video.TrueHDR;
         set
         {
-            if (_trueHdrEnabled == value) return;
-            _trueHdrEnabled = value;
-            // M6 将在此处同步驱动 _config.Video.TrueHDR
+            if (_config.Video.TrueHDR == value) return;
+            _config.Video.TrueHDR = value;
             EmitSnapshot();
         }
     }
-    private bool _trueHdrEnabled;
+
+    /// <summary>同步设置 RTX VSR 开关与驱动档位（0 = 自动，1..4 = Quality1..4）。</summary>
+    public async Task ApplyRtxVsrModeAsync(bool enabled, int qualityTier)
+    {
+        _config.Video.SuperResolution = enabled;
+        try
+        {
+            if (enabled)
+            {
+                var mode = qualityTier switch
+                {
+                    1 => NvidiaVideoSuperResolutionMode.Quality1,
+                    2 => NvidiaVideoSuperResolutionMode.Quality2,
+                    3 => NvidiaVideoSuperResolutionMode.Quality3,
+                    4 => NvidiaVideoSuperResolutionMode.Quality4,
+                    _ => NvidiaVideoSuperResolutionMode.Auto,
+                };
+                await NvidiaVideoSuperResolution.SetModeAsync(mode).ConfigureAwait(false);
+                _player.Renderer?.RefreshNvidiaSuperResolution();
+            }
+        }
+        catch (Exception ex)
+        {
+            SafeLog("[video] 设置 RTX VSR 驱动档位失败（已忽略）: " + ex.Message);
+        }
+        EmitSnapshot();
+    }
 
     internal AudioRouteKind ActiveRouteKind => _activeRouteKind;
 
@@ -765,7 +790,13 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 : "no");
 
         bool superResActive = false;
-        try { superResActive = _player.Renderer?.SuperResolution ?? false; } catch { }
+        bool trueHdrActive = false;
+        try
+        {
+            superResActive = _player.Renderer?.SuperResolution ?? false;
+            trueHdrActive = _player.Renderer?.TrueHDR ?? false;
+        }
+        catch { }
 
         return new PlaybackSnapshot
         {
@@ -798,7 +829,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             ActiveAudioRoute = _activeAudioRoute,
             AudioRouteBadge = _audioRouteBadge,
             SuperResolutionActive = superResActive,
-            TrueHdrActive = false,
+            TrueHdrActive = trueHdrActive,
         };
     }
 
