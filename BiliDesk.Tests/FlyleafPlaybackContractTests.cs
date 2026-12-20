@@ -124,4 +124,169 @@ public class FlyleafPlaybackContractTests
         Assert.Equal([0], trackIds);
         Assert.Equal("no", audioTrackId);
     }
+
+    [Fact]
+    public void RouteGateLifecycle_StopTimeout_DefersCleanupUntilHolderReleases()
+    {
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        Assert.True(lifecycle.WaitForGate(0));
+
+        int stopCalls = 0;
+        int drainCalls = 0;
+        bool entered = lifecycle.StopWithGate(
+            stopVersion: 3,
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => false,
+            stopCleanup: () => stopCalls++,
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { });
+
+        Assert.False(entered);
+        Assert.Equal(0, stopCalls);
+        Assert.Equal(0, drainCalls);
+
+        lifecycle.ReleaseGateAndFinalize(
+            isDisposed: () => false,
+            readCurrentLoadVersion: () => 3,
+            stopCleanup: () => stopCalls++,
+            disposeCleanup: () => { },
+            drainRetiredCts: () => drainCalls++);
+
+        Assert.Equal(1, stopCalls);
+        Assert.Equal(1, drainCalls);
+    }
+
+    [Fact]
+    public void RouteGateLifecycle_StopTimeout_DoesNotStopNewerLoadVersion()
+    {
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        Assert.True(lifecycle.WaitForGate(0));
+
+        int stopCalls = 0;
+        bool entered = lifecycle.StopWithGate(
+            stopVersion: 3,
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => false,
+            stopCleanup: () => stopCalls++,
+            drainRetiredCts: () => { },
+            log: _ => { });
+        Assert.False(entered);
+
+        // 模拟 Stop 超时后又发起了新的 Load（version 升为 4）
+        lifecycle.ReleaseGateAndFinalize(
+            isDisposed: () => false,
+            readCurrentLoadVersion: () => 4,
+            stopCleanup: () => stopCalls++,
+            disposeCleanup: () => { },
+            drainRetiredCts: () => { });
+
+        Assert.Equal(0, stopCalls);
+    }
+
+    [Fact]
+    public void RouteGateLifecycle_DisposeTimeout_DefersFinalCleanupAndRunsExactlyOnce()
+    {
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        Assert.True(lifecycle.WaitForGate(0));
+        Assert.True(lifecycle.TryRequestDispose());
+        Assert.False(lifecycle.TryRequestDispose());
+
+        int disposeCalls = 0;
+        int drainCalls = 0;
+        bool entered = lifecycle.DisposeWithGate(
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => true,
+            readCurrentLoadVersion: () => 5,
+            stopCleanup: () => { },
+            disposeCleanup: () => disposeCalls++,
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { });
+
+        Assert.False(entered);
+        Assert.True(lifecycle.IsDisposePending);
+        Assert.False(lifecycle.IsFinalCleanupCompleted);
+        Assert.Equal(0, disposeCalls);
+        Assert.Equal(0, drainCalls);
+
+        lifecycle.ReleaseGateAndFinalize(
+            isDisposed: () => true,
+            readCurrentLoadVersion: () => 5,
+            stopCleanup: () => { },
+            disposeCleanup: () => disposeCalls++,
+            drainRetiredCts: () => drainCalls++);
+
+        Assert.False(lifecycle.IsDisposePending);
+        Assert.True(lifecycle.IsFinalCleanupCompleted);
+        Assert.Equal(1, disposeCalls);
+        Assert.Equal(1, drainCalls);
+
+        // 再次进入 DisposeWithGate 必须严格幂等
+        Assert.True(lifecycle.DisposeWithGate(
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => true,
+            readCurrentLoadVersion: () => 5,
+            stopCleanup: () => { },
+            disposeCleanup: () => disposeCalls++,
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { }));
+        Assert.Equal(1, disposeCalls);
+        Assert.Equal(1, drainCalls);
+    }
+
+    [Fact]
+    public void RouteGateLifecycle_DisposeWinsOverPendingStop()
+    {
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        Assert.True(lifecycle.WaitForGate(0));
+
+        int stopCalls = 0;
+        int disposeCalls = 0;
+        int drainCalls = 0;
+
+        Assert.False(lifecycle.StopWithGate(
+            stopVersion: 2,
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => false,
+            stopCleanup: () => stopCalls++,
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { }));
+
+        Assert.False(lifecycle.DisposeWithGate(
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => true,
+            readCurrentLoadVersion: () => 3,
+            stopCleanup: () => stopCalls++,
+            disposeCleanup: () => disposeCalls++,
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { }));
+
+        lifecycle.ReleaseGateAndFinalize(
+            isDisposed: () => true,
+            readCurrentLoadVersion: () => 3,
+            stopCleanup: () => stopCalls++,
+            disposeCleanup: () => disposeCalls++,
+            drainRetiredCts: () => drainCalls++);
+
+        Assert.Equal(0, stopCalls);
+        Assert.Equal(1, disposeCalls);
+        Assert.Equal(1, drainCalls);
+    }
+
+    [Theory]
+    [InlineData(AudioRouteKind.WinRtDolbyAtmos, true, -1, nameof(FlyleafPlayerEngine.SetAudioTrackAction.MuteExternal))]
+    [InlineData(AudioRouteKind.WinRtDolbyAtmos, true, 0, nameof(FlyleafPlayerEngine.SetAudioTrackAction.UnmuteExternal))]
+    [InlineData(AudioRouteKind.WinRtDolbyAtmos, true, 1, nameof(FlyleafPlayerEngine.SetAudioTrackAction.Reject))]
+    [InlineData(AudioRouteKind.WasapiExclusivePassthrough, true, -1, nameof(FlyleafPlayerEngine.SetAudioTrackAction.TeardownPassthroughAndDisableAudio))]
+    [InlineData(AudioRouteKind.WasapiExclusivePassthrough, true, 0, nameof(FlyleafPlayerEngine.SetAudioTrackAction.Reject))]
+    [InlineData(AudioRouteKind.NativeXAudio2, false, -1, nameof(FlyleafPlayerEngine.SetAudioTrackAction.NativeSelect))]
+    [InlineData(AudioRouteKind.NativeXAudio2, false, 0, nameof(FlyleafPlayerEngine.SetAudioTrackAction.NativeSelect))]
+    [InlineData(AudioRouteKind.NativeXAudio2, false, 2, nameof(FlyleafPlayerEngine.SetAudioTrackAction.NativeSelect))]
+    public void ResolveSetAudioTrackAction_MatchesRouteABCContracts(
+        AudioRouteKind routeKind,
+        bool externalActive,
+        int trackId,
+        string expectedAction)
+    {
+        Assert.Equal(expectedAction, FlyleafPlayerEngine.ResolveSetAudioTrackAction(routeKind, externalActive, trackId).ToString());
+    }
 }
