@@ -416,6 +416,12 @@ public class SettingsStore
     /// </summary>
     public AudioTier PreferredAudioTier { get; set; } = AudioTier.Auto;
 
+    /// <summary>启用 WinRT Dolby Atmos 本地解码（路由 B）。</summary>
+    public bool EnableWinRtDolbyAtmos { get; set; } = true;
+
+    /// <summary>启用 WASAPI 独占模式 IEC 61937 E-AC-3 源码直通（路由 C）。</summary>
+    public bool EnableDolbyPassthrough { get; set; }
+
     /// <summary>
     /// 下次打开视频时自动跳到此前的观看进度(默认开)。
     /// 关闭后仍然记录进度, 只是不自动跳转 —— 给"想从头再看一遍"的用户留一个入口。
@@ -1243,6 +1249,8 @@ public class SettingsStore
 
         // 音质档位: 手改配置可能塞进 30251 之外的数字 ⇒ 一律落回「自动」。
         PreferredAudioTier = AudioPreference.Normalize(s.PreferredAudioTier);
+        EnableWinRtDolbyAtmos = s.EnableWinRtDolbyAtmos;
+        EnableDolbyPassthrough = s.EnableDolbyPassthrough;
 
         // 播放器窗口大小记忆: 老配置没有这三个字段 ⇒
         // AppSettings 的初始化值就是"开启 + 尚未记过尺寸(0)", 不需要版本兼容。
@@ -1504,6 +1512,8 @@ public class SettingsStore
         FastForwardRate = FastForwardRate,
         PreferHighQualityAudio = PreferHighQualityAudio,
         PreferredAudioTier = PreferredAudioTier,
+        EnableWinRtDolbyAtmos = EnableWinRtDolbyAtmos,
+        EnableDolbyPassthrough = EnableDolbyPassthrough,
         AutoResume = AutoResume,
         OpenVideoOnComments = OpenVideoOnComments,
         SaveReply = SaveReply,

@@ -1739,6 +1739,36 @@ public class SettingsViewModel : ObservableObject
     public string PreferHighQualityAudioHint =>
         "有 Hi-Res 无损 / 杜比音轨时优先使用; 需要大会员且视频本身提供, 普通视频仍是 192K AAC";
 
+    public bool EnableWinRtDolbyAtmos
+    {
+        get => Svc.Settings.EnableWinRtDolbyAtmos;
+        set
+        {
+            if (value == Svc.Settings.EnableWinRtDolbyAtmos) return;
+            Svc.Settings.EnableWinRtDolbyAtmos = value;
+            Svc.Settings.Save();
+            OnPropertyChanged();
+        }
+    }
+
+    public string EnableWinRtDolbyAtmosHint =>
+        "检测到 Dolby Access / Dolby Audio Extensions 时启用 WinRT 本地全景声解码（复用本地缓存代理，无扩展时自动回退原生解码）";
+
+    public bool EnableDolbyPassthrough
+    {
+        get => Svc.Settings.EnableDolbyPassthrough;
+        set
+        {
+            if (value == Svc.Settings.EnableDolbyPassthrough) return;
+            Svc.Settings.EnableDolbyPassthrough = value;
+            Svc.Settings.Save();
+            OnPropertyChanged();
+        }
+    }
+
+    public string EnableDolbyPassthroughHint =>
+        "通过 HDMI / eARC 连接杜比功放或回音壁时，以 WASAPI 独占模式直通 IEC 61937 E-AC-3 源码（32kHz 或不支持时自动回退）";
+
     // ----------------- 自动续播 -----------------
 
     /// <summary>打开视频时自动跳到此前的本机 / B 站云端进度</summary>
