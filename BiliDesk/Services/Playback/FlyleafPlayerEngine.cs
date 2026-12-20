@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FlyleafLib;
 using FlyleafLib.Controls.WPF;
+using FlyleafLib.MediaFramework.MediaDecoder;
 using FlyleafLib.MediaFramework.MediaStream;
 using FlyleafLib.MediaPlayer;
 
@@ -54,7 +55,35 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         set
         {
             lock (_gate) _externalAudioClock = value;
-            // M3 将在此处同步注入 _player.ExternalAudioClock
+            _player.ExternalAudioClock = value != null ? new ExternalAudioClockAdapter(value) : null;
+        }
+    }
+
+    internal void SetRawAudioPacketTap(RawAudioPacketTap? tap, Action? onFlushed = null)
+    {
+        _player.AudioDecoder.RawPacketTap = tap;
+        if (_rawPacketFlushedHandler != null)
+        {
+            _player.AudioDecoder.RawPacketFlushed -= _rawPacketFlushedHandler;
+            _rawPacketFlushedHandler = null;
+        }
+        if (onFlushed != null)
+        {
+            _rawPacketFlushedHandler = onFlushed;
+            _player.AudioDecoder.RawPacketFlushed += onFlushed;
+        }
+    }
+    private Action? _rawPacketFlushedHandler;
+
+    private sealed class ExternalAudioClockAdapter(IAudioClock inner) : IExternalAudioClock
+    {
+        public bool IsActive => inner.IsActive;
+        public long GetPositionTicks() => inner.GetPositionTicks();
+        public double PlaybackRate => inner.PlaybackRate;
+        public bool IsDiscontinuous
+        {
+            get => inner.IsDiscontinuous;
+            set => inner.IsDiscontinuous = value;
         }
     }
 
