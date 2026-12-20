@@ -1885,6 +1885,7 @@ public partial class PlayerWindow : FluentWindow
                 _resumeAfterSwitchMs = 0;
                 _resumeIsSeekTarget = false;
                 WritePlayerDebug("[Seek] 重建后 play() 未被接受(本地文件)\n");
+                if (_engineCreationFailed) return;
                 if (retryOnFailure) ShowFail("播放中断，请点击重试");
                 else RestoreEndedOverlay();
             }
@@ -1951,6 +1952,7 @@ public partial class PlayerWindow : FluentWindow
             _resumeByStartTime = false;
             _resumeIsSeekTarget = false;
             WritePlayerDebug("[Seek] 重建后 play() 未被接受(远端流)\n");
+            if (_engineCreationFailed) return;
             // 起播没被接受 ⇒ 屏幕上不会有画面, 必须把"重播"入口还回去,
             // 否则只剩"遮罩收掉了但什么都没有"。
             // 卡顿自愈发起的重建: 退回"已播完"是误导(会以为片子看完了),
