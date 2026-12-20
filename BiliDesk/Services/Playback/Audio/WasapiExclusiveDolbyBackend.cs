@@ -1,8 +1,9 @@
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Flyleaf.FFmpeg;
 using FlyleafLib.MediaFramework.MediaDecoder;
 
 namespace BiliDesk.Services.Playback.Audio;
@@ -15,9 +16,12 @@ namespace BiliDesk.Services.Playback.Audio;
 public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
 {
     private const int MaxQueuedBursts = 64;
+    internal const int QueueCapacity = MaxQueuedBursts;
     private readonly Iec61937Eac3Packetizer _packetizer = new();
-    private readonly ConcurrentQueue<Iec61937BurstFrame> _queue = new();
+    private readonly Queue<Iec61937BurstFrame> _queue = new();
     private readonly object _packetGate = new();
+    private readonly object _queueGate = new();
+    private readonly ManualResetEventSlim _queueHasSpace = new(initialState: true);
     private readonly byte[] _silenceBurst = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
 
     private IMMDeviceEnumerator? _enumerator;
@@ -33,6 +37,10 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     private volatile bool _paused;
     private volatile bool _disposed;
     private bool _anchored;
+    private int _negotiatedSampleRate;
+    private int _faultSignaled;
+    private int _flushEpoch;
+    private int _renderFlushEpoch;
     private Guid _negotiatedSubFormat;
     private byte[]? _pendingBurst;
     private int _pendingOffset;
@@ -41,17 +49,105 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     public IAudioClock Clock => _clock ?? (IAudioClock)_fallbackClock;
     private readonly NullAudioClock _fallbackClock = new();
     public Guid NegotiatedSubFormat => _negotiatedSubFormat;
+    internal int QueuedBurstCount { get { lock (_queueGate) return _queue.Count; } }
 
     public event Action<string>? Faulted;
+
+    internal void EnableTestSession(int negotiatedSampleRate = 48_000)
+    {
+        lock (_packetGate)
+        {
+            _packetizer.Reset();
+            _anchored = false;
+            lock (_queueGate)
+            {
+                _queue.Clear();
+                Interlocked.Increment(ref _flushEpoch);
+                _queueHasSpace.Set();
+            }
+        }
+        _negotiatedSampleRate = negotiatedSampleRate;
+        Interlocked.Exchange(ref _faultSignaled, 0);
+        _paused = false;
+        _disposed = false;
+        _running = true;
+    }
+
+    internal void RenderIntoBufferForTest(byte[] dst)
+    {
+        ArgumentNullException.ThrowIfNull(dst);
+        var handle = GCHandle.Alloc(dst, GCHandleType.Pinned);
+        try
+        {
+            FillOutputBuffer(handle.AddrOfPinnedObject(), dst.Length);
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    /// <summary>等待直通发送队列出现空闲槽位，供 AudioDecoder 在获取 lockCodecCtx 前施加背压。</summary>
+    public bool WaitForQueueCapacity(CancellationToken cancellationToken)
+    {
+        if (_disposed || !_running || cancellationToken.IsCancellationRequested)
+            return false;
+        if (_queueHasSpace.IsSet)
+            return true;
+
+        try
+        {
+            _queueHasSpace.Wait(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        return !_disposed && _running && !cancellationToken.IsCancellationRequested;
+    }
+
+    private void ReleaseBackpressureWaiters()
+    {
+        lock (_queueGate)
+            _queueHasSpace.Set();
+    }
+
+    private void SignalFormatMismatchFault(string reason)
+    {
+        _running = false;
+        ReleaseBackpressureWaiters();
+        if (Interlocked.Exchange(ref _faultSignaled, 1) == 0)
+            Faulted?.Invoke(reason);
+    }
 
     /// <summary>供 Flyleaf AudioDecoder.RawPacketTap 挂接的回调（返回 true 跳过 FFmpeg 软解）。</summary>
     public bool OnRawAudioPacket(in RawAudioPacket packet)
     {
         if (_disposed || !_running) return false;
+
+        if (packet.CodecId != AVCodecID.Eac3)
+        {
+            SignalFormatMismatchFault($"实测音频编码 {packet.CodecId} 非 E-AC-3，已停止直通并热降级");
+            return false;
+        }
+
+        if (packet.SampleRate > 0 && _negotiatedSampleRate > 0 && packet.SampleRate != _negotiatedSampleRate)
+        {
+            SignalFormatMismatchFault($"实测采样率 {packet.SampleRate}Hz 与协商直通采样率 {_negotiatedSampleRate}Hz 不符，已停止直通并热降级");
+            return false;
+        }
+
         if (packet.Data.IsEmpty) return true;
 
         lock (_packetGate)
         {
+            if (_disposed || !_running) return false;
+
             if (!_packetizer.PushPacket(packet.Data.Span, packet.TimestampTicks, out var burst))
                 return true;
 
@@ -61,9 +157,12 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 _clock?.ResetAnchor(burst.PtsTicks);
             }
 
-            while (_queue.Count >= MaxQueuedBursts)
-                _queue.TryDequeue(out _);
-            _queue.Enqueue(burst);
+            lock (_queueGate)
+            {
+                _queue.Enqueue(burst);
+                if (_queue.Count >= MaxQueuedBursts)
+                    _queueHasSpace.Reset();
+            }
         }
         return true;
     }
@@ -73,10 +172,13 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         lock (_packetGate)
         {
             _packetizer.Reset();
-            while (_queue.TryDequeue(out _)) { }
-            _pendingBurst = null;
-            _pendingOffset = 0;
             _anchored = false;
+            lock (_queueGate)
+            {
+                _queue.Clear();
+                Interlocked.Increment(ref _flushEpoch);
+                _queueHasSpace.Set();
+            }
         }
     }
 
@@ -134,6 +236,8 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                     {
                         chosenFormat = candidate;
                         _negotiatedSubFormat = subFormat;
+                        _negotiatedSampleRate = sampleRate;
+                        Interlocked.Exchange(ref _faultSignaled, 0);
                         negotiated = true;
                         break;
                     }
@@ -300,8 +404,9 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                     continue;
                 if (hr < 0)
                 {
-                    Faulted?.Invoke($"WASAPI GetBuffer 失败: 0x{hr:X8}");
                     _running = false;
+                    ReleaseBackpressureWaiters();
+                    Faulted?.Invoke($"WASAPI GetBuffer 失败: 0x{hr:X8}");
                     break;
                 }
 
@@ -310,8 +415,9 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 int relHr = rc.ReleaseBuffer(_bufferFrames, 0);
                 if (relHr < 0)
                 {
-                    Faulted?.Invoke($"WASAPI ReleaseBuffer 失败: 0x{relHr:X8}");
                     _running = false;
+                    ReleaseBackpressureWaiters();
+                    Faulted?.Invoke($"WASAPI ReleaseBuffer 失败: 0x{relHr:X8}");
                     break;
                 }
             }
@@ -346,11 +452,41 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 continue;
             }
 
-            if (_pendingBurst == null || _pendingOffset >= _pendingBurst.Length)
+            int currentEpoch = Volatile.Read(ref _flushEpoch);
+            if (currentEpoch != _renderFlushEpoch)
             {
-                if (_queue.TryDequeue(out var next))
+                _pendingBurst = null;
+                _pendingOffset = 0;
+                _renderFlushEpoch = currentEpoch;
+            }
+
+            var burst = _pendingBurst;
+            int offset = _pendingOffset;
+            if (burst == null || offset >= burst.Length)
+            {
+                bool hasNext = false;
+                Iec61937BurstFrame next = default;
+                lock (_queueGate)
                 {
-                    _pendingBurst = next.Data;
+                    int epochNow = Volatile.Read(ref _flushEpoch);
+                    if (epochNow != _renderFlushEpoch)
+                    {
+                        _pendingBurst = null;
+                        _pendingOffset = 0;
+                        _renderFlushEpoch = epochNow;
+                        continue;
+                    }
+
+                    hasNext = _queue.TryDequeue(out next);
+                    if (_queue.Count < MaxQueuedBursts)
+                        _queueHasSpace.Set();
+                }
+
+                if (hasNext)
+                {
+                    burst = next.Data;
+                    offset = 0;
+                    _pendingBurst = burst;
                     _pendingOffset = 0;
                 }
                 else
@@ -363,9 +499,9 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 }
             }
 
-            int copy = Math.Min(bytesToWrite - written, _pendingBurst.Length - _pendingOffset);
-            Marshal.Copy(_pendingBurst, _pendingOffset, dstPtr + written, copy);
-            _pendingOffset += copy;
+            int copy = Math.Min(bytesToWrite - written, burst.Length - offset);
+            Marshal.Copy(burst, offset, dstPtr + written, copy);
+            _pendingOffset = offset + copy;
             written += copy;
         }
     }
@@ -403,6 +539,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     {
         _running = false;
         if (_clock != null) _clock.IsActive = false;
+        ReleaseBackpressureWaiters();
         try { _bufferEvent?.Set(); } catch { }
         try { _audioClient?.Stop(); } catch { }
         var t = _renderThread;
@@ -429,6 +566,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     {
         if (_disposed) return;
         _disposed = true;
+        ReleaseBackpressureWaiters();
         Stop();
         CleanupCom();
     }

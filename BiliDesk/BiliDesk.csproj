@@ -70,6 +70,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="BiliDesk.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\third_party\Flyleaf\FlyleafLib\FlyleafLib.csproj" />
   </ItemGroup>
 

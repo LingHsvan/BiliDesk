@@ -30,12 +30,16 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
     private readonly ulong _size;
     private readonly int _chunkSize;
     private readonly SemaphoreSlim _ioGate = new(1, 1);
+    private readonly object _posGate = new();
+    private readonly CancellationTokenSource _disposeCts = new();
 
     private byte[] _cacheBuffer = Array.Empty<byte>();
     private ulong _cacheStart;
     private int _cacheLength;
     private ulong _position;
-    private bool _disposed;
+    private long _seekEpoch;
+    private int _state;
+    private int _activeOps = 1;
 
     private HttpRangeRandomAccessStream(
         HttpClient httpClient,
@@ -150,14 +154,14 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
     }
 
     public string ContentType => _contentType;
-    public bool CanRead => !_disposed;
+    public bool CanRead => Volatile.Read(ref _state) == 0;
     public bool CanWrite => false;
 
     public ulong Position
     {
         get
         {
-            lock (_ioGate) return _position;
+            lock (_posGate) return _position;
         }
     }
 
@@ -170,9 +174,10 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
     public void Seek(ulong position)
     {
         ThrowIfDisposed();
-        lock (_ioGate)
+        lock (_posGate)
         {
             _position = position <= _size ? position : _size;
+            _seekEpoch++;
         }
     }
 
@@ -227,68 +232,94 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(buffer);
-        ThrowIfDisposed();
+        if (!TryBeginOperation())
+            throw new ObjectDisposedException(nameof(HttpRangeRandomAccessStream));
 
-        int target = (int)Math.Min(count, buffer.Capacity);
-        if (target <= 0)
-        {
-            buffer.Length = 0;
-            return buffer;
-        }
-
-        await _ioGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            ThrowIfDisposed();
-            if (_position >= _size)
+            int target = (int)Math.Min(count, buffer.Capacity);
+            if (target <= 0)
             {
                 buffer.Length = 0;
                 return buffer;
             }
 
-            int maxAvailable = (int)Math.Min((ulong)target, _size - _position);
-            var temp = new byte[maxAvailable];
-            int totalRead = 0;
-            bool allowPartial = options.HasFlag(InputStreamOptions.Partial);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+            var ct = linkedCts.Token;
 
-            while (totalRead < maxAvailable && _position < _size)
+            await _ioGate.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                if (!HasCachedByte(_position))
+                ThrowIfDisposed();
+
+                ulong readPos;
+                long startEpoch;
+                lock (_posGate)
                 {
-                    await FetchChunkAsync(_position, cancellationToken).ConfigureAwait(false);
-                    if (_cacheLength == 0)
+                    readPos = _position;
+                    startEpoch = _seekEpoch;
+                }
+
+                if (readPos >= _size)
+                {
+                    buffer.Length = 0;
+                    return buffer;
+                }
+
+                int maxAvailable = (int)Math.Min((ulong)target, _size - readPos);
+                var temp = new byte[maxAvailable];
+                int totalRead = 0;
+                bool allowPartial = options.HasFlag(InputStreamOptions.Partial);
+
+                while (totalRead < maxAvailable && readPos < _size)
+                {
+                    if (!HasCachedByte(readPos))
+                    {
+                        await FetchChunkAsync(readPos, ct).ConfigureAwait(false);
+                        if (_cacheLength == 0 || !HasCachedByte(readPos))
+                            break;
+                    }
+
+                    int cacheOffset = checked((int)(readPos - _cacheStart));
+                    int copyLen = Math.Min(maxAvailable - totalRead, _cacheLength - cacheOffset);
+                    if (copyLen <= 0)
+                        break;
+
+                    System.Buffer.BlockCopy(_cacheBuffer, cacheOffset, temp, totalRead, copyLen);
+                    readPos += (ulong)copyLen;
+                    totalRead += copyLen;
+
+                    if (allowPartial && totalRead > 0)
                         break;
                 }
 
-                int cacheOffset = (int)(_position - _cacheStart);
-                int copyLen = Math.Min(maxAvailable - totalRead, _cacheLength - cacheOffset);
-                if (copyLen <= 0)
-                    break;
+                lock (_posGate)
+                {
+                    if (_seekEpoch == startEpoch)
+                        _position = readPos;
+                }
 
-                System.Buffer.BlockCopy(_cacheBuffer, cacheOffset, temp, totalRead, copyLen);
-                _position += (ulong)copyLen;
-                totalRead += copyLen;
+                if (totalRead > 0)
+                {
+                    WindowsRuntimeBufferExtensions.CopyTo(temp, 0, buffer, 0, totalRead);
+                    buffer.Length = (uint)totalRead;
+                    progress.Report((uint)totalRead);
+                }
+                else
+                {
+                    buffer.Length = 0;
+                }
 
-                if (allowPartial && totalRead > 0)
-                    break;
+                return buffer;
             }
-
-            if (totalRead > 0)
+            finally
             {
-                WindowsRuntimeBufferExtensions.CopyTo(temp, 0, buffer, 0, totalRead);
-                buffer.Length = (uint)totalRead;
-                progress.Report((uint)totalRead);
+                _ioGate.Release();
             }
-            else
-            {
-                buffer.Length = 0;
-            }
-
-            return buffer;
         }
         finally
         {
-            _ioGate.Release();
+            EndOperation();
         }
     }
 
@@ -337,17 +368,49 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         return req;
     }
 
+    private bool TryBeginOperation()
+    {
+        if (Volatile.Read(ref _state) != 0)
+            return false;
+
+        while (true)
+        {
+            int cur = Volatile.Read(ref _activeOps);
+            if (cur <= 0)
+                return false;
+
+            if (Interlocked.CompareExchange(ref _activeOps, cur + 1, cur) == cur)
+            {
+                if (Volatile.Read(ref _state) == 0)
+                    return true;
+                EndOperation();
+                return false;
+            }
+        }
+    }
+
+    private void EndOperation()
+    {
+        if (Interlocked.Decrement(ref _activeOps) == 0)
+        {
+            try { _disposeCts.Dispose(); } catch { }
+            try { _ioGate.Dispose(); } catch { }
+        }
+    }
+
     private void ThrowIfDisposed()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) != 0, this);
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _ioGate.Dispose();
+        if (Interlocked.Exchange(ref _state, 1) != 0) return;
+        try { _disposeCts.Cancel(); } catch { }
         if (_ownsHttpClient)
-            _httpClient.Dispose();
+        {
+            try { _httpClient.Dispose(); } catch { }
+        }
+        EndOperation();
     }
 }

@@ -30,15 +30,34 @@ public sealed class Iec61937Eac3Packetizer
     private int _independentFrames;
     private int _targetRepeat = 1;
     private long _burstPtsTicks;
+    private bool _deferUntilNextIndependent;
 
     public int BufferedBytes => _filledBytes;
 
     public void Reset()
     {
+        ClearBurstBuffer();
+        _deferUntilNextIndependent = false;
+    }
+
+    private void ClearBurstBuffer()
+    {
         _filledBytes = 0;
         _independentFrames = 0;
         _targetRepeat = 1;
         _burstPtsTicks = 0;
+    }
+
+    /// <summary>在流结束或停止前排空缓存中已凑齐独立帧的尾组数据。</summary>
+    public bool TryFlush(out Iec61937BurstFrame burst)
+    {
+        burst = default;
+        if (_filledBytes <= 0 || _independentFrames <= 0)
+            return false;
+
+        burst = BuildBurstFrame(_buffer.AsSpan(0, _filledBytes), _burstPtsTicks);
+        ClearBurstBuffer();
+        return true;
     }
 
     public bool PushPacket(ReadOnlySpan<byte> data, long ptsTicks, out Iec61937BurstFrame burst)
@@ -49,25 +68,45 @@ public sealed class Iec61937Eac3Packetizer
 
         int bsid = data[5] >> 3;
         int fscod = data[4] >> 6;
-        int strmtyp = (data[2] >> 6) & 0x3;
+        // 仅 E-AC-3 (bsid > 10) 的字节 2 高 2 位才是 strmtyp；标准 AC-3 (bsid <= 10) 字节 2 是 crc1。
+        bool isDependentSubstream = bsid > 10 && (((data[2] >> 6) & 0x3) == 1);
+
+        // 独立分包模式下若附属子流紧跟上一独立帧之后到达（此时缓存已清空），绝不拼入下一帧头部，
+        // 而是切换为“等待下一独立帧到达再 flush 上一组”的边界模式。
+        if (isDependentSubstream && _filledBytes == 0)
+        {
+            _deferUntilNextIndependent = true;
+            return false;
+        }
+
+        // 新独立帧到达时，若上一组已凑齐且处于延迟输出模式，先输出上一组，再以当前帧开启新一组。
+        if (!isDependentSubstream && _filledBytes > 0 && _independentFrames >= _targetRepeat)
+        {
+            var prevFrame = BuildBurstFrame(_buffer.AsSpan(0, _filledBytes), _burstPtsTicks);
+            ClearBurstBuffer();
+            if (data.Length <= MaxPayloadBytes)
+            {
+                BeginNewGroup(data, ptsTicks, bsid, fscod);
+                data.CopyTo(_buffer);
+                _filledBytes = data.Length;
+                _independentFrames = 1;
+            }
+            burst = prevFrame;
+            return true;
+        }
 
         if (_filledBytes == 0)
-        {
-            _burstPtsTicks = ptsTicks;
-            _independentFrames = 0;
-            if (bsid > 10 && fscod != 3)
-            {
-                int numblkscod = (data[4] & 0x30) >> 4;
-                _targetRepeat = Eac3Repeat[numblkscod];
-            }
-            else
-            {
-                _targetRepeat = 1;
-            }
-        }
+            BeginNewGroup(data, ptsTicks, bsid, fscod);
 
         if (_filledBytes + data.Length > MaxPayloadBytes)
         {
+            if (_filledBytes > 0 && _independentFrames >= _targetRepeat)
+            {
+                var prevFrame = BuildBurstFrame(_buffer.AsSpan(0, _filledBytes), _burstPtsTicks);
+                ClearBurstBuffer();
+                burst = prevFrame;
+                return true;
+            }
             Reset();
             return false;
         }
@@ -75,17 +114,36 @@ public sealed class Iec61937Eac3Packetizer
         data.CopyTo(_buffer.AsSpan(_filledBytes));
         _filledBytes += data.Length;
 
-        // 仅在独立帧（strmtyp != 1）时累加计数；附属 Atmos/7.1 子流并入当前聚合缓存
-        if (strmtyp != 1)
+        // 仅在独立帧（bsid <= 10 或 strmtyp != 1）时累加计数；附属 Atmos/7.1 子流并入当前聚合缓存。
+        if (!isDependentSubstream)
             _independentFrames++;
 
         if (_independentFrames < _targetRepeat)
             return false;
 
+        // E-AC-3 检测到尾随附属子流分包模式后，等待后续可能紧跟的附属子流再由下一独立帧或 TryFlush 输出。
+        if (bsid > 10 && _deferUntilNextIndependent)
+            return false;
+
         var frame = BuildBurstFrame(_buffer.AsSpan(0, _filledBytes), _burstPtsTicks);
-        Reset();
+        ClearBurstBuffer();
         burst = frame;
         return true;
+    }
+
+    private void BeginNewGroup(ReadOnlySpan<byte> data, long ptsTicks, int bsid, int fscod)
+    {
+        _burstPtsTicks = ptsTicks;
+        _independentFrames = 0;
+        if (bsid > 10 && fscod != 3)
+        {
+            int numblkscod = (data[4] & 0x30) >> 4;
+            _targetRepeat = Eac3Repeat[numblkscod];
+        }
+        else
+        {
+            _targetRepeat = 1;
+        }
     }
 
     /// <summary>直接将完整载荷封装为固定 24,576 字节的 IEC 61937-3 E-AC-3 帧。</summary>
