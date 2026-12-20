@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace BiliDesk.Services.Playback.Audio;
 
@@ -20,14 +21,20 @@ public sealed class WinRtAudioClock : IAudioClock
     private const double SmoothAlpha = 0.2;
     private const long SoftSmoothThresholdTicks = 40L * 10_000;   // 40ms
     private const long HardResyncThresholdTicks = 80L * 10_000;   // 80ms
+    private const long SeekSettleToleranceTicks = 250L * 10_000;  // 250ms
+    private const long SeekPendingTimeoutTicks = 2_000L * 10_000; // 2s
 
     private readonly object _gate = new();
-    private readonly IWinRtPositionProvider _provider;
+    private IWinRtPositionProvider? _provider;
     private readonly Func<long> _qpcTicksProvider;
 
     private bool _active;
+    private bool _detached;
     private bool _discontinuous;
     private bool _hasAnchor;
+    private bool _pendingSeek;
+    private long _pendingSeekTargetTicks;
+    private long _pendingSeekDeadlineQpcTicks;
     private long _lastRawSessionTicks;
     private long _lastQpcTicks;
     private long _lastSmoothedTicks;
@@ -54,12 +61,37 @@ public sealed class WinRtAudioClock : IAudioClock
         }
     }
 
+    /// <summary>销毁底层 WinRT 会话前调用，确保并发时钟读取不再访问已关闭对象。</summary>
+    public void Detach()
+    {
+        lock (_gate)
+        {
+            _active = false;
+            _detached = true;
+            _hasAnchor = false;
+            _pendingSeek = false;
+            _provider = null;
+        }
+    }
+
     public double PlaybackRate
     {
         get
         {
-            var r = _provider.PlaybackRate;
-            return double.IsFinite(r) && r > 0 ? r : 1.0;
+            lock (_gate)
+            {
+                if (_detached || _provider is not { } provider)
+                    return 1.0;
+                try
+                {
+                    var r = provider.PlaybackRate;
+                    return double.IsFinite(r) && r > 0 ? r : 1.0;
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or COMException or InvalidComObjectException)
+                {
+                    return 1.0;
+                }
+            }
         }
     }
 
@@ -69,12 +101,28 @@ public sealed class WinRtAudioClock : IAudioClock
         set { lock (_gate) _discontinuous = value; }
     }
 
-    /// <summary>暂停或恢复时重置 QPC 外推锚点，避免长暂停后叠加过期 QPC 增量。</summary>
+    /// <summary>暂停或恢复时重置 QPC 外推锚点，避免长暂停后叠加过期 QPC 增量；不提前清除在途 Seek 保护窗口。</summary>
     public void NotifyPauseResume()
     {
         lock (_gate)
         {
+            if (_pendingSeek)
+            {
+                _lastQpcTicks = _qpcTicksProvider();
+                return;
+            }
             _hasAnchor = false;
+        }
+    }
+
+    public void NotifySeekCompleted()
+    {
+        lock (_gate)
+        {
+            if (!_pendingSeek) return;
+            _pendingSeek = false;
+            _hasAnchor = false;
+            _discontinuous = true;
         }
     }
 
@@ -83,24 +131,63 @@ public sealed class WinRtAudioClock : IAudioClock
         lock (_gate)
         {
             var clamped = Math.Max(0, targetTicks);
+            var nowQpc = _qpcTicksProvider();
             _lastRawSessionTicks = clamped;
             _lastSmoothedTicks = clamped;
             _lastReturnedTicks = clamped;
-            _lastQpcTicks = _qpcTicksProvider();
+            _lastQpcTicks = nowQpc;
             _hasAnchor = true;
+            _pendingSeek = true;
+            _pendingSeekTargetTicks = clamped;
+            _pendingSeekDeadlineQpcTicks = nowQpc + SeekPendingTimeoutTicks;
             _discontinuous = true;
         }
     }
 
     public long GetPositionTicks()
     {
-        var rawTicks = Math.Max(0, _provider.Position.Ticks);
-        var rate = PlaybackRate;
-        var playing = _provider.IsPlaying;
-        var nowQpc = _qpcTicksProvider();
-
         lock (_gate)
         {
+            if (!_active || _detached || _provider is not { } provider)
+                return _lastReturnedTicks;
+
+            long rawTicks;
+            double rate;
+            bool playing;
+            try
+            {
+                rawTicks = Math.Max(0, provider.Position.Ticks);
+                var r = provider.PlaybackRate;
+                rate = double.IsFinite(r) && r > 0 ? r : 1.0;
+                playing = provider.IsPlaying;
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or COMException or InvalidComObjectException)
+            {
+                return _lastReturnedTicks;
+            }
+
+            var nowQpc = _qpcTicksProvider();
+
+            if (_pendingSeek)
+            {
+                bool converged = Math.Abs(rawTicks - _pendingSeekTargetTicks) <= SeekSettleToleranceTicks;
+                bool timedOut = nowQpc >= _pendingSeekDeadlineQpcTicks;
+                if (!converged && !timedOut)
+                {
+                    _lastQpcTicks = nowQpc;
+                    return _pendingSeekTargetTicks;
+                }
+
+                _pendingSeek = false;
+                _lastRawSessionTicks = rawTicks;
+                _lastSmoothedTicks = rawTicks;
+                _lastReturnedTicks = rawTicks;
+                _lastQpcTicks = nowQpc;
+                _hasAnchor = true;
+                _discontinuous = true;
+                return rawTicks;
+            }
+
             if (!_hasAnchor)
             {
                 _hasAnchor = true;

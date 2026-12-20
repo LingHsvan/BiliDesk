@@ -31,17 +31,40 @@ public sealed class AudioSinkRouter
             || c.Contains("dolby", StringComparison.Ordinal);
     }
 
-    /// <summary>决定路由 B 的音频流供给方式：默认直接复用 PlaybackCacheService 回环 URL，仅在 BILIDESK_PLAY_CACHE=0 时回退 HTTP Range 随机访问流。</summary>
+    /// <summary>决定路由 B 的音频流供给方式：本地文件直走 URI，未禁缓存的回环代理走 LoopbackProxy，其余远端 http(s) 走 HttpRangeStream。</summary>
     public static WinRtAudioSourceMode ResolveWinRtSourceMode(AudioRouteRequest request)
     {
         if (request == null) return WinRtAudioSourceMode.None;
-        if (!request.PlayCacheDisabled && !string.IsNullOrWhiteSpace(request.ProxyAudioUrl))
+
+        var proxy = request.ProxyAudioUrl?.Trim();
+        var original = request.OriginalAudioUrl?.Trim();
+
+        if (IsLocalFilePathOrUri(original) || IsLocalFilePathOrUri(proxy))
             return WinRtAudioSourceMode.LoopbackProxy;
-        if (!string.IsNullOrWhiteSpace(request.OriginalAudioUrl))
+
+        if (!request.PlayCacheDisabled && TryParseHttpUri(proxy, out var proxyUri) && proxyUri.IsLoopback)
+            return WinRtAudioSourceMode.LoopbackProxy;
+
+        if (TryParseHttpUri(original, out _) || TryParseHttpUri(proxy, out _))
             return WinRtAudioSourceMode.HttpRangeStream;
-        if (!string.IsNullOrWhiteSpace(request.ProxyAudioUrl))
-            return WinRtAudioSourceMode.HttpRangeStream;
+
         return WinRtAudioSourceMode.None;
+    }
+
+    private static bool IsLocalFilePathOrUri(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        return Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.IsFile;
+    }
+
+    private static bool TryParseHttpUri(string? value, out Uri uri)
+    {
+        uri = null!;
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var parsed)) return false;
+        if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return false;
+        uri = parsed;
+        return true;
     }
 
     public AudioRouteDecision Decide(AudioRouteRequest request)

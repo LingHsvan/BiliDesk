@@ -18,7 +18,8 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     private readonly WinRtAudioClock _clock;
     private MediaSource? _mediaSource;
     private HttpRangeRandomAccessStream? _rangeStream;
-    private bool _disposed;
+    private volatile bool _starting;
+    private volatile bool _disposed;
 
     public AudioRouteKind Route => AudioRouteKind.WinRtDolbyAtmos;
     public IAudioClock Clock => _clock;
@@ -34,6 +35,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             IsMuted = false,
         };
         _player.MediaFailed += OnMediaFailed;
+        _player.PlaybackSession.SeekCompleted += OnSeekCompleted;
         _clock = new WinRtAudioClock(new MediaPlaybackSessionProvider(_player.PlaybackSession));
     }
 
@@ -61,7 +63,12 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
             if (sourceMode == WinRtAudioSourceMode.LoopbackProxy)
             {
-                _mediaSource = MediaSource.CreateFromUri(new Uri(request.ProxyAudioUrl!));
+                var uriText = !string.IsNullOrWhiteSpace(request.ProxyAudioUrl)
+                    && Uri.TryCreate(request.ProxyAudioUrl, UriKind.Absolute, out var pUri)
+                    && (pUri.IsFile || (!request.PlayCacheDisabled && pUri.IsLoopback))
+                    ? request.ProxyAudioUrl!
+                    : request.OriginalAudioUrl!;
+                _mediaSource = MediaSource.CreateFromUri(new Uri(uriText));
             }
             else
             {
@@ -84,15 +91,36 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            var item = new MediaPlaybackItem(_mediaSource);
-            _player.Source = item;
+            var openedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void HandleOpened(MediaPlayer s, object a) => openedTcs.TrySetResult(true);
+            void HandleFailed(MediaPlayer s, MediaPlayerFailedEventArgs a)
+                => openedTcs.TrySetException(new InvalidOperationException($"WinRT MediaPlayer 打开失败: {a.Error} ({a.ErrorMessage})"));
 
-            // 等待媒体打开并检查 AudioTrackSupportInfo.DecoderStatus
-            await _mediaSource.OpenAsync().AsTask(cancellationToken).WaitAsync(TimeSpan.FromSeconds(8), cancellationToken).ConfigureAwait(false);
-
-            var audioTracks = item.AudioTracks;
-            if (audioTracks.Count > 0)
+            _starting = true;
+            _player.MediaOpened += HandleOpened;
+            _player.MediaFailed += HandleFailed;
+            try
             {
+                var item = new MediaPlaybackItem(_mediaSource);
+                _player.Source = item;
+
+                // 等待 MediaPlayer 完成管线打开后再校验音轨解码能力，确保后续 Seek/倍速立即生效
+                await openedTcs.Task.WaitAsync(TimeSpan.FromSeconds(8), cancellationToken).ConfigureAwait(false);
+
+                if (_disposed)
+                {
+                    ReleaseSources();
+                    return false;
+                }
+
+                var audioTracks = item.AudioTracks;
+                if (audioTracks.Count == 0)
+                {
+                    Faulted?.Invoke("WinRT MediaPlayer 未检测到有效音轨");
+                    ReleaseSources();
+                    return false;
+                }
+
                 var support = audioTracks[0].SupportInfo;
                 var eval = WinRtDolbyCapabilityDetector.EvaluateTrackSupport(
                     support.DecoderStatus,
@@ -104,6 +132,12 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                     ReleaseSources();
                     return false;
                 }
+            }
+            finally
+            {
+                _player.MediaOpened -= HandleOpened;
+                _player.MediaFailed -= HandleFailed;
+                _starting = false;
             }
 
             _clock.IsActive = true;
@@ -176,14 +210,24 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         ReleaseSources();
     }
 
-    private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
+    private void OnSeekCompleted(MediaPlaybackSession sender, object args)
     {
         if (_disposed) return;
+        _clock.NotifySeekCompleted();
+    }
+
+    private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
+    {
+        if (_disposed || _starting) return;
         Faulted?.Invoke($"WinRT MediaPlayer 播放失败: {args.Error} ({args.ErrorMessage})");
     }
 
-    private void ReleaseSources()
+    private void ReleaseSources(bool clearPlayerSource = true)
     {
+        if (clearPlayerSource)
+        {
+            try { _player.Source = null; } catch { }
+        }
         try { _mediaSource?.Dispose(); } catch { }
         _mediaSource = null;
         try { _rangeStream?.Dispose(); } catch { }
@@ -194,9 +238,12 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     {
         if (_disposed) return;
         _disposed = true;
-        _clock.IsActive = false;
+        _clock.Detach();
         _player.MediaFailed -= OnMediaFailed;
-        ReleaseSources();
+        _player.PlaybackSession.SeekCompleted -= OnSeekCompleted;
+        try { _player.Pause(); } catch { }
+        try { _player.Source = null; } catch { }
+        ReleaseSources(clearPlayerSource: false);
         try { _player.Dispose(); } catch { }
     }
 
