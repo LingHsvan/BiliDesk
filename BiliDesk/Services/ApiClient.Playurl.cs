@@ -443,7 +443,8 @@ public partial class ApiClient
         {
             await EnsureBuvidAsync();
 
-            // 音质流与 HDR/杜比视界(125/126/自动)都要求 fnval=4048。
+            // DASH 请求始终携带 HDR(64) 与杜比视界(512) 能力位（16|64|512=592），
+            // 高音质/显式音轨或高档位请求升级至 4048 以拉取无损/杜比音轨。
             var isAuto = qn == QualityPreference.AutoQn;
             var wantHighQualityStreams = Svc.Settings.PreferHighQualityAudio ||
                 qn >= 125 || isAuto ||
@@ -509,16 +510,13 @@ public partial class ApiClient
             }
 
             // ---- DASH: 清晰度不受 html5 平台 720P 限制 ----
-            // fnval=4048 才带出全部 DASH 流, 否则拿不到
-            // dash.flac(30251 Hi-Res 无损) / dash.dolby(30250 杜比)。
-            // 关闭「优先高音质音轨」时仍用 16, 避免改变视频流集合 ——
-            // 除非在播放器里明确指定了音质档位(那时必须带 4048, 否则选无损等于没选)。
+            // 始终带上 HDR(64) 与杜比视界(512) 能力位（592），高音质需求时升级为 4048（额外带出 FLAC/杜比音轨/AV1/8K）。
             var ps = new Dictionary<string, string>
             {
                 ["bvid"] = bvid,
                 ["cid"] = cid.ToString(),
                 ["qn"] = qn.ToString(),
-                ["fnval"] = wantHighQualityStreams ? "4048" : "16",
+                ["fnval"] = BuildDashFnval(wantHighQualityStreams),
                 ["fnver"] = "0",
                 ["fourk"] = "1"
             };
@@ -883,6 +881,13 @@ public partial class ApiClient
     /// 不决定 dash.video 里列出哪些流(见 ApplyTryLook); 用最高请求档能一次问全账号 / 免登录 1080P 可用的档位。
     /// 失败返回空表, 调用方回退 durl 列表。
     /// </summary>
+    /// <summary>
+    /// 构造 DASH 请求的 fnval 位掩码：默认 592（DASH=16 | HDR=64 | 杜比视界=512），
+    /// 高音质或目录探测场景升级为 4048。
+    /// </summary>
+    internal static string BuildDashFnval(bool wantHighQualityStreams)
+        => wantHighQualityStreams ? "4048" : "592";
+
     private async Task<List<(int qn, string label)>> FetchDashQualityCatalogAsync(
         string bvid, long cid, bool wantHighQualityStreams)
     {
@@ -894,7 +899,7 @@ public partial class ApiClient
                 ["bvid"] = bvid,
                 ["cid"] = cid.ToString(),
                 ["qn"] = QualityPreference.HighestQn.ToString(),
-                ["fnval"] = wantHighQualityStreams ? "4048" : "16",
+                ["fnval"] = BuildDashFnval(wantHighQualityStreams: true),
                 ["fnver"] = "0",
                 ["fourk"] = "1"
             };
