@@ -105,11 +105,11 @@ public sealed class AudioSinkRouter
             }
         }
 
-        // 2) 探测路由 B（WinRT Dolby Access 本地 Atmos 解码）
+        // 2) 探测路由 B（WinRT Dolby Atmos 解码，兼容系统官方 DD+ MFT + Spatial Audio 与第三方 Dolby 扩展）
         if (request.WinRtAtmosEnabled)
         {
             var winrt = _probe.ProbeWinRtDolbyAtmos();
-            if (winrt.Supported && !winrt.IsInboxFallbackOnly)
+            if (winrt.Supported)
             {
                 return new AudioRouteDecision(
                     AudioRouteKind.WinRtDolbyAtmos,
@@ -117,11 +117,9 @@ public sealed class AudioSinkRouter
                     fallbackReason);
             }
 
-            fallbackReason = winrt.IsInboxFallbackOnly
-                ? "仅检测到系统内置 CLSID_CMSDDPlusDecMFT（不支持 Atmos 依赖子流），已降级为原生解码"
-                : (string.IsNullOrWhiteSpace(winrt.FailureReason)
-                    ? "未检测到 Dolby Access 解码扩展，已降级为原生解码"
-                    : winrt.FailureReason);
+            fallbackReason = string.IsNullOrWhiteSpace(winrt.FailureReason)
+                ? "未检测到可用 E-AC-3 解码器，已降级为原生解码"
+                : winrt.FailureReason;
         }
 
         // 3) 最终回退路由 A（Flyleaf 原生 XAudio2）
