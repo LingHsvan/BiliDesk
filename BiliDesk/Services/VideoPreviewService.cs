@@ -358,26 +358,62 @@ public sealed class VideoPreviewService
             _renderThread.Start();
         }
 
+        private string? _pendingUrl;
+
         public bool Load(string url)
         {
             if (_disposed || string.IsNullOrWhiteSpace(url)) return false;
-            Player.OpenAsync(url, defaultPlaylistItem: true, defaultVideo: true, defaultAudio: false, defaultSubtitles: false);
+            Volatile.Write(ref _pendingUrl, url);
             return true;
         }
 
         private void RenderLoop()
         {
+            long lastPresented = -1;
             try
             {
                 while (!_disposed)
                 {
+                    var pendingUrl = Interlocked.Exchange(ref _pendingUrl, null);
+                    if (pendingUrl != null)
+                    {
+                        if (_disposed) break;
+                        lastPresented = -1;
+                        try
+                        {
+                            // 在 _renderThread 上同步打开预览流，彻底消除 OpenAsync 与 Dispose 的并发竞态
+                            var openArgs = Player.Open(pendingUrl, defaultPlaylistItem: true, defaultVideo: true, defaultAudio: false, defaultSubtitles: false);
+                            if (_disposed || !openArgs.Success)
+                                break;
+                        }
+                        catch
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
                     if (!Player.Video.IsOpened || !Player.IsPlaying)
                     {
                         Thread.Sleep(40);
                         continue;
                     }
 
-                    var (w, h) = VideoPreviewPolicy.FitFrame(Player.Video.Width, Player.Video.Height);
+                    var presented = Player.Video.FramesPresented;
+                    if (presented == lastPresented)
+                    {
+                        Thread.Sleep(20);
+                        continue;
+                    }
+                    lastPresented = presented;
+
+                    var rotation = ((Player.Renderer?.Rotation ?? 0) + (Player.Video.Stream?.Rotation ?? 0)) % 360;
+                    var (dispW, dispH) = ResolvePreviewSourceSize(
+                        Player.Video.Width,
+                        Player.Video.Height,
+                        Player.Video.AspectRatio.Value,
+                        rotation);
+                    var (w, h) = VideoPreviewPolicy.FitFrame(dispW, dispH);
                     if (w <= 0 || h <= 0) { w = 480; h = 270; }
 
                     BitmapSource? snap = null;
@@ -410,7 +446,7 @@ public sealed class VideoPreviewService
             catch { }
             finally
             {
-                try { Player.Stop(); } catch { }
+                try { Player.CancelCurrentOperation(); } catch { }
                 try { Player.Dispose(); } catch { }
                 if (_runtimeRegistered)
                 {
@@ -468,6 +504,28 @@ public sealed class VideoPreviewService
         {
             if (Interlocked.Exchange(ref _teardownStarted, 1) != 0) return;
             _disposed = true;
+            Volatile.Write(ref _pendingUrl, null);
+            try { Player.CancelCurrentOperation(); } catch { }
         }
+    }
+
+    internal static (int DisplayWidth, int DisplayHeight) ResolvePreviewSourceSize(
+        int width,
+        int height,
+        double aspectRatio,
+        uint rotationDegrees)
+    {
+        if (width <= 0 || height <= 0)
+            return (0, 0);
+
+        int dispW = width;
+        int dispH = height;
+        if (double.IsFinite(aspectRatio) && aspectRatio > 0)
+            dispW = Math.Max(1, (int)Math.Round(dispH * aspectRatio));
+
+        if ((rotationDegrees % 180) != 0)
+            (dispW, dispH) = (dispH, dispW);
+
+        return (dispW, dispH);
     }
 }

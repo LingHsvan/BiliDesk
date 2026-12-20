@@ -1300,8 +1300,6 @@ public partial class PlayerWindow : FluentWindow
                  _, _, _, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, qn,
                     Svc.Settings.PreferredAudioTier);
-            _currentAudioId = actualAudioId;
-            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
             if (_closing) return;
 
             // 和首次加载同一套: 这一档已缓存就播本地, 没缓存就下完再播(单文件源: 跳转快、结尾完整)
@@ -1320,6 +1318,8 @@ public partial class PlayerWindow : FluentWindow
                 HideLoading();
                 return;
             }
+            _currentAudioId = actualAudioId;
+            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
             // 菜单只增不减: ≤720P 走 durl, 它的 accept_quality 只到 720P。
             // 直接替换会把 1080P/4K 从菜单里抹掉, 切一次低档就再也切不回去。
             // 合并保留本视频已经见过的全部档位, 新列表只做补充。

@@ -778,7 +778,12 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            return VideoView is FlyleafVideoView fv ? fv.HostHandle : IntPtr.Zero;
+            // FlyleafHost.SurfaceHandle 是 DirectComposition 子窗口（非 Win32 Static），
+            // 其父窗口直接是 PlayerWindow 且 Flyleaf SwapChain 已安装 SetWindowSubclass 钩子。
+            // 返回 IntPtr.Zero 避免 VideoBackdropInterop 覆盖子类化链并污染 PlayerWindow 类背景刷。
+            if (VideoView is FlyleafVideoView)
+                return IntPtr.Zero;
+            return IntPtr.Zero;
         }
         catch { return IntPtr.Zero; }
     }

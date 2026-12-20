@@ -178,10 +178,6 @@ public partial class PlayerWindow : FluentWindow
         {
             var (ok, err, main, backups, _, _, _, audioUrl, _, _, _, _, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier);
-            if (actualAudioId > 0) _currentAudioId = actualAudioId;
-            if (!string.IsNullOrEmpty(audioUrl))
-                _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl) ?? _currentAudioCodecs;
-
             // 期间换了片/换了分P: 结果是上一条的, 丢掉
             if (_closing || gen != _loadGen || _currentCid != cid) return;
             if (!ok || string.IsNullOrEmpty(main))
@@ -189,6 +185,9 @@ public partial class PlayerWindow : FluentWindow
                 WritePlayerDebug($"[UrlFresh] 重取地址失败: {err}\n");
                 return;
             }
+            if (actualAudioId > 0) _currentAudioId = actualAudioId;
+            if (!string.IsNullOrEmpty(audioUrl))
+                _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl) ?? _currentAudioCodecs;
 
             // 只换"将来用"的那一份。保持原来的源形状:
             //   · 原来挂了 input-slave(DASH 双流)才更新 _lastAudioUrl;

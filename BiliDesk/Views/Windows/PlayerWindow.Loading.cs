@@ -2171,8 +2171,6 @@ public partial class PlayerWindow : FluentWindow
                  lastPlayMs, lastPlayCid, _, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, _currentQn,
                     Svc.Settings.PreferredAudioTier, needFullQualityMenu: true);
-            _currentAudioId = actualAudioId;
-            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
             tPlayUrl = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;
             // 不判成败直接拿 main 往下走的话, 取不到地址时 main 是 null, 一路走到
@@ -2183,6 +2181,8 @@ public partial class PlayerWindow : FluentWindow
                 ShowFail(playErr ?? "获取播放地址失败, 请稍后重试");
                 return;
             }
+            _currentAudioId = actualAudioId;
+            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
             _totalMs = durMs;
             UpdateTotalDurationText();
             // 章节通常比 playurl 先回来(它与字幕一起发, 不挡起播), 那时还不知道总时长,
