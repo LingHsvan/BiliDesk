@@ -82,7 +82,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RecoverFromStallAsync()
     {
-        if (_closing || _mpv == null || _stallRecoveryInFlight
+        if (_closing || _engine == null || _stallRecoveryInFlight
             || _voutRecoveryInFlight || _audioRecoveryInFlight) return;
 
         var gen = _loadGen;
@@ -176,8 +176,11 @@ public partial class PlayerWindow : FluentWindow
         _urlRefreshAttemptAt = Environment.TickCount64;
         try
         {
-            var (ok, err, main, backups, _, _, _, audioUrl, _, _, _, _, _) =
+            var (ok, err, main, backups, _, _, _, audioUrl, _, _, _, _, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier);
+            if (actualAudioId > 0) _currentAudioId = actualAudioId;
+            if (!string.IsNullOrEmpty(audioUrl))
+                _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl) ?? _currentAudioCodecs;
 
             // 期间换了片/换了分P: 结果是上一条的, 丢掉
             if (_closing || gen != _loadGen || _currentCid != cid) return;

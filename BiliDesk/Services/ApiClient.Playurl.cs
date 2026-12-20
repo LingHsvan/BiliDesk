@@ -246,6 +246,19 @@ public partial class ApiClient
     private static long ToEpoch(DateTime local)
         => new DateTimeOffset(local).ToUnixTimeSeconds();
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _audioCodecByUrl = new(StringComparer.Ordinal);
+
+    private static void RememberAudioCodec(string? url, string? codecs)
+    {
+        if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(codecs)) return;
+        if (_audioCodecByUrl.Count > 64) _audioCodecByUrl.Clear();
+        _audioCodecByUrl[url] = codecs;
+    }
+
+    /// <summary>查询最近一次由 playurl 选出的音轨 URL 对应的 codecs 字符串（如 "ec-3"）。</summary>
+    public static string? GetCachedAudioCodec(string? audioUrl)
+        => !string.IsNullOrEmpty(audioUrl) && _audioCodecByUrl.TryGetValue(audioUrl, out var c) ? c : null;
+
     /// <summary>一条 DASH 音轨候选(普通 AAC / 杜比 / Hi-Res 无损)。</summary>
     private sealed class AudioCandidate
     {
@@ -430,9 +443,10 @@ public partial class ApiClient
         {
             await EnsureBuvidAsync();
 
-            // 音质流的开关同时决定 fnval: 4048 才会带出 dash.flac / dash.dolby。
-            // 放在 durl 分支之前, 清晰度目录请求也要用它决定 fnval(与主 DASH 取流一致)。
+            // 音质流与 HDR/杜比视界(125/126/自动)都要求 fnval=4048。
+            var isAuto = qn == QualityPreference.AutoQn;
             var wantHighQualityStreams = Svc.Settings.PreferHighQualityAudio ||
+                qn >= 125 || isAuto ||
                 (audioTier != null && AudioPreference.Normalize(audioTier ?? AudioTier.Auto) != AudioTier.Auto);
 
             // durl 合流单流按需优先(仅 ≤720P)。
@@ -447,9 +461,8 @@ public partial class ApiClient
             //      播放器又用 actualQn 覆盖 `_currentQn`(见 FillQualityMenu), 之后每条视频都被钉死在 720P。
             //      durl 的 accept_quality 只代表这条通道(封顶 720P), 不能当成整条视频的档位目录:
             //      首次加载用 FetchDashQualityCatalogAsync 并行补一份完整目录, 切档靠播放器合并旧列表(QualityMenuPolicy)。
-            //   ② AutoQn(=0) 不是最低画质, 而是"自动(最高可用)"(见 QualityPreference, 内部换算成 120/4K)。
+            //   ② AutoQn(=0) 不是最低画质, 而是"自动(最高可用)"(见 QualityPreference)。
             //      判"是否 ≤720P"必须先排除它 —— 直接写 `qn <= 64` 会把 0 也吃进去, 默认就落进 durl 那条路。
-            var isAuto = qn == QualityPreference.AutoQn;
             if (!isAuto && qn <= 64 && !forceDash)
             {
                 // 目录请求与 durl 并行: 只在首次加载(needFullQualityMenu)时发,
@@ -704,6 +717,7 @@ public partial class ApiClient
                             bestAudio.Urls[0], bestAudio.Urls);
                         chosenAudio = bestAudio.Json;
                         actualAudioId = bestAudio.Id;
+                        RememberAudioCodec(audioUrl, bestAudio.Codecs);
                         System.Diagnostics.Trace.WriteLine(
                             $"[AudioPick] id={bestAudio.Id} bw={bestAudio.Bandwidth} " +
                             $"codecs={bestAudio.Codecs} flac={bestAudio.FromFlac} dolby={bestAudio.FromDolby} " +

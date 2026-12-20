@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BiliDesk\BiliDesk.csproj" />
+    <ProjectReference Include="..\third_party\Flyleaf\FlyleafLib\FlyleafLib.csproj" />
   </ItemGroup>
 
   <ItemGroup>

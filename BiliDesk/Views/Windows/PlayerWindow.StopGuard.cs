@@ -40,7 +40,7 @@ public partial class PlayerWindow
     /// </summary>
     private async Task<bool> StopPlayerGuardedAsync(string reason)
     {
-        var mp = _mpv;
+        var mp = _engine;
         if (mp == null) return true;
 
         // 已经判定跑死: 别再挂一条后台线程, 也别让调用方以为"停成功了"。

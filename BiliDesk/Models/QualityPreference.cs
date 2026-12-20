@@ -35,34 +35,16 @@ public static class QualityPreference
 
     /// <summary>
     /// 请求「最高可用」时实际发给 playurl 的 qn。
-    ///
-    /// 取 120(4K) 而不是 127, 理由是"自动"必须封顶在能正常渲染的最高档:
-    ///   · 取流逻辑的选流规则是"不超过请求 qn 的最高一条";
-    ///   · fnval 提到 4048(含 bit 512 = 请求杜比视界)后, dash.video 里会出现
-    ///     126(杜比视界)/125(HDR)/127(8K), 而 LibVLC 3 在 Windows 上渲染不了 DV/HDR
-    ///     (发灰/偏色), 8K 更是纯负担; 127 会把这三档一起放进"自动"的候选,
-    ///     自动起播很可能直接挑中 126。
-    /// 封到 120 后, 自动档最多到 4K。杜比视界/HDR/8K 这三档连清晰度菜单里都不列
-    /// (播放器暂时渲染不了, 见 <see cref="IsUnsupportedTier"/>),
-    /// 所以"自动"的封顶与菜单的可选范围现在是同一件事。
-    ///
-    /// 这与"qn=0 交给服务端默认"不同: 那个拿到的是默认档(常见 1080P)而不是最高档。
+    /// 迁移至 Flyleaf FP16 scRGB 管线后，已解锁 126(杜比视界) 与 125(HDR)，
+    /// 仅继续屏蔽 127(8K)。
     /// </summary>
-    public const int HighestQn = 120;
+    public const int HighestQn = 126;
 
     /// <summary>
-    /// 播放器暂时播不了的档位: 杜比视界(126) / HDR(125) / 8K(127)。
-    ///
-    /// 它同时是清晰度菜单的过滤判据 —— 这三档都渲染不出来(LibVLC 3 做不了 DV/HDR 的
-    /// 色调映射, 8K 又基本解不动), 列在菜单里等于给用户一个点了必然翻车的选项。
-    /// 所以取流时就不把它们放进 qualities(见 ApiClient.GetPlayUrlAsync),
-    /// "自动"选流与 qn 不可用时的兜底也照此跳过。
-    /// 只影响给用户看的可选范围, 不影响"整条视频只有这些流时仍挑一条播"的兜底 ——
-    /// 那种情况宁可播(可能偏色)也别什么都不播。
-    /// 放在这里而不是 ApiClient 里: 它是"哪些档不适合给用户"的产品规则,
-    /// 与上面的档位表同源, 避免魔法数字散落到取流逻辑各处。
+    /// 播放器暂时不支持的档位：仅屏蔽 8K(127)。
+    /// Flyleaf FP16 线性 scRGB 管线已解除对 HDR(125) 与杜比视界(126) 的硬屏蔽。
     /// </summary>
-    public static bool IsUnsupportedTier(int qn) => qn is 125 or 126 or 127;
+    public static bool IsUnsupportedTier(int qn) => qn == 127;
 
     /// <summary>
     /// 全部可选档位。顺序即设置页下拉框的显示顺序(从高到低)。
@@ -71,6 +53,8 @@ public static class QualityPreference
     public static readonly Choice[] All =
     {
         new(AutoQn, "自动 (最高可用)"),
+        new(126, "杜比视界"),
+        new(125, "HDR"),
         new(120, "4K"),
         new(116, "1080P 60帧"),
         new(112, "1080P 高码率"),

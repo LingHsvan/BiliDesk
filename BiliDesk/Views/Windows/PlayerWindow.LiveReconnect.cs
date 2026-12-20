@@ -132,7 +132,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task ReconnectLiveAsync()
     {
-        if (_closing || !_isLive || _mpv == null || _liveReconnectInFlight || _switchingQuality) return;
+        if (_closing || !_isLive || _engine == null || _liveReconnectInFlight || _switchingQuality) return;
 
         var roomId = _liveRoomId;
         if (roomId <= 0)

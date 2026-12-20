@@ -602,6 +602,8 @@ public partial class PlayerWindow : FluentWindow
     /// 否则重播会变成"只有画面没有声音"。
     /// </summary>
     private string? _lastAudioUrl;
+    private int _currentAudioId;
+    private string? _currentAudioCodecs;
 
     // --- 关闭流程状态 ---
     // _closing:     关闭流程一开始就置位, 用于拦住所有 LibVLC 原生回调与尚未跑完的异步流程。
@@ -788,7 +790,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void StartFastForward()
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         // 直播没有"加速往前放"这回事(本来就一直在最新处); 播完了也没有
         if (_isLive || _ended) return;
 
@@ -821,7 +823,7 @@ public partial class PlayerWindow : FluentWindow
         _isFastForwarding = false;
         // 关窗路径不恢复速率: 那里 _closing 已置位, 而且 MediaPlayer 马上就要被 Dispose ——
         // 再去碰它是"访问已释放原生指针"的来源(0xc0000005), 恢复了也没有意义。
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         var back = _rateBeforeFastForward > 0 ? _rateBeforeFastForward : 1.0f;
         // 同 StartFastForward: 先落定弹幕时钟, 再改速率
         SyncDanmakuClockRate(back);

@@ -695,7 +695,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnListenSpeedClick(object sender, RoutedEventArgs e)
     {
-        if (ListenSpeedButton == null || _mpv == null) return;
+        if (ListenSpeedButton == null || _engine == null) return;
         var current = EngineRate;
         var menu = new ContextMenu { PlacementTarget = ListenSpeedButton };
         foreach (var rate in SpeedPresets)
@@ -733,7 +733,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnListenProgressMouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        if (_closing || _mpv == null || ListenProgressSlider == null) return;
+        if (_closing || _engine == null || ListenProgressSlider == null) return;
         if (e.ChangedButton != MouseButton.Left || !ListenProgressSlider.IsEnabled) return;
 
         _listenSeeking = true;
@@ -824,7 +824,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void SeekListenTo(long targetMs)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         TryReadPlayerLength(out var length);
         if (length <= 0) return;
 

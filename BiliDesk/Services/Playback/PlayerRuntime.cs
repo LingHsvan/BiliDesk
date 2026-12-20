@@ -16,7 +16,7 @@ public static class PlayerRuntime
 
     public static void UnregisterPlayer() => Interlocked.Decrement(ref _livePlayers);
 
-    /// <summary>libmpv 引擎按窗口惰性创建，无需预热；保留空方法让卡片悬停调用点语义不变。</summary>
+    /// <summary>Flyleaf 引擎按窗口惰性创建，无需预热；保留空方法让卡片悬停调用点语义不变。</summary>
     public static void PrewarmOnDemand()
     {
     }

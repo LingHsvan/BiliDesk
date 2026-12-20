@@ -27,7 +27,7 @@ public partial class PlayerWindow : FluentWindow
 {
     private void OnPlayPauseClick(object sender, RoutedEventArgs e)
     {
-        if (_mpv == null) return;
+        if (_engine == null) return;
 
         // 已经播完了: 按播放键就是"重播"。LibVLC 到 EOF 之后直接 Play() 有时不会回到开头,
         // 显式把时间归零最稳。
@@ -79,7 +79,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task ResumeAfterLongPauseAsync(long posMs, long pausedForMs)
     {
-        if (_closing || _mpv == null || _longPauseResumeInFlight) return;
+        if (_closing || _engine == null || _longPauseResumeInFlight) return;
         var gen = _loadGen;
         _longPauseResumeInFlight = true;
         try
@@ -127,7 +127,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RestartFromBeginningAsync()
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         // 重播时收掉自动连播倒计时, 否则几秒后画面又被换走(那一条仍留在队列里)。
         CancelAutoPlayCountdown();
         // 用户明确要从头重播: 删除本机进度, 否则下次打开又跳回旧位置。
@@ -161,7 +161,7 @@ public partial class PlayerWindow : FluentWindow
                     return;
                 }
                 if (_closing) return;
-                PlayMedia(BuildLocalMpvRequest(path));
+                PlayMedia(BuildLocalPlaybackRequest(path));
             }
             else
             {
@@ -245,7 +245,7 @@ public partial class PlayerWindow : FluentWindow
     /// </param>
     private void SyncProgressNow(bool seekConfirmed = false)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         if (_aid <= 0 || _currentCid <= 0) return;
         // 跳转还没确认时 EngineTimeMs 只是受理回执, 不是真实进度(见 MaybeSyncProgress)。
         if (!seekConfirmed &&
@@ -318,7 +318,7 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            if (_mpv != null)
+            if (_engine != null)
             {
                 var t = EngineTimeMs;
                 if (t > 0 && t < 24L * 3600 * 1000) return t;
@@ -333,7 +333,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void UpdateProgressUi()
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
 
         // 累计稳定播放时长(够久就允许撤销"强制软解", 见 NoteStablePlayback)。
         // 放在最前面: 它与看门狗/跳转无关, 每拍都要跑。
@@ -754,7 +754,7 @@ public partial class PlayerWindow : FluentWindow
     /// <param name="why">调用点标签, 进诊断日志</param>
     private void HealAudioIfDead(string why)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         var now = Environment.TickCount64;
         if (_audioHealCheckAt >= 0 && now - _audioHealCheckAt < AudioHealGraceMs) return;
         _audioHealCheckAt = now;
@@ -782,7 +782,7 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            if (_mpv == null) return AudioTrackSelection.DisableTrackId;
+            if (_engine == null) return AudioTrackSelection.DisableTrackId;
             return AudioTrackSelection.Pick(EngineAudioTrackIds(), preferredId);
         }
         catch
@@ -796,7 +796,7 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>跳转发出: 静音(记住原音量)。连续拖动时已静音则只更新心跳, 不覆盖原值。</summary>
     private void MuteForSeek()
     {
-        if (_closing || _mpv == null || _seekMuteSavedVolume >= 0) return;
+        if (_closing || _engine == null || _seekMuteSavedVolume >= 0) return;
         try
         {
             // 读权威值而不是原生 EngineVolume: aout 未就绪时原生读回 -1, 会被 "v<=0" 误判成
@@ -823,7 +823,7 @@ public partial class PlayerWindow : FluentWindow
         _volumeCache = v;   // 静音期间滚轮/滑块一直在改权威值, 恢复时对齐一次, 防止两条账本漂移
         try
         {
-            if (_mpv == null) return;
+            if (_engine == null) return;
             EngineVolume = v;
             var applied = EngineVolume;   // aout 未就绪时读回 -1
             if (applied != v)
@@ -851,7 +851,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void RestoreVolumeWhenReady()
     {
-        if (_volumeRestoreDeadline <= 0 || _closing || _mpv == null) return;
+        if (_volumeRestoreDeadline <= 0 || _closing || _engine == null) return;
         var now = Environment.TickCount64;
         try
         {
@@ -900,7 +900,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void EnforceSeekMuteRecovery()
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         var now = Environment.TickCount64;
         var hardCap = _seekMuteSavedVolume >= 0 && _seekIssuedAt >= 0
                       && now - _seekIssuedAt >= SeekMuteHardCapMs;
@@ -992,7 +992,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void UpdateStallDetector(bool inSeekGrace)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
 
         // 直播/本地文件没有"缓冲卡顿"这回事; 播完了也不算
         if (_isLive || _isLocalPlayback || _ended)
@@ -1146,7 +1146,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void UpdateVoutFreezeDetector(bool inSeekGrace)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
 
         // 直播/聆听/播完没有“画面输出”语义: 直接清窗口, 不采样。
         if (_isLive || _isListenMode || _ended)
@@ -1229,7 +1229,7 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            var f = _mpv?.ReadEstimatedFrameNumber() ?? -1;
+            var f = _engine?.ReadEstimatedFrameNumber() ?? -1;
             if (f < 0) return -1;
             return f > int.MaxValue ? int.MaxValue : (int)f;
         }
@@ -1246,7 +1246,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RecoverFromFrozenVoutAsync(long posMs)
     {
-        if (_closing || _mpv == null || _voutRecoveryInFlight
+        if (_closing || _engine == null || _voutRecoveryInFlight
             || _audioRecoveryInFlight || _stallRecoveryInFlight) return;
 
         var gen = _loadGen;
@@ -1325,7 +1325,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void NoteStablePlayback()
     {
-        if (_mpv == null) return;
+        if (_engine == null) return;
 
         var now = Environment.TickCount64;
         var delta = _vodStableLastTick > 0 ? now - _vodStableLastTick : 0;
@@ -1356,7 +1356,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void UpdateAudioOutageDetector(bool inSeekGrace)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
 
         var now = Environment.TickCount64;
         if (_lastAudioSampleAt >= 0 && now - _lastAudioSampleAt < AudioSampleIntervalMs) return;
@@ -1482,7 +1482,7 @@ public partial class PlayerWindow : FluentWindow
     {
         try
         {
-            if (_mpv == null) return false;
+            if (_engine == null) return false;
             var trackCount = EngineAudioTrackCount;
             if (trackCount <= 0) return false;
 
@@ -1526,7 +1526,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RecoverFromAudioAsync(long posMs)
     {
-        if (_closing || _mpv == null || _audioRecoveryInFlight
+        if (_closing || _engine == null || _audioRecoveryInFlight
             || _voutRecoveryInFlight || _stallRecoveryInFlight) return;
         var gen = _loadGen;
         _audioRecoveryInFlight = true;
@@ -1617,7 +1617,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     public void SeekToTimestamp(long milliseconds)
     {
-        if (_closing || _mpv == null || milliseconds < 0) return;
+        if (_closing || _engine == null || milliseconds < 0) return;
 
         if (_isLive)
         {
@@ -1653,7 +1653,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void SeekTo(long targetMs)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         var length = EngineLengthMs;
         if (length <= 0) return;
         targetMs = Math.Clamp(targetMs, 0, Math.Max(0, length - 500));
@@ -1709,7 +1709,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void CommitSeek(long targetMs)
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
 
         // 用户主动发起了一次新跳转 ⇒ 重建预算复位(新的一次该再给一次机会)。
         // 只在这里复位, 不在 MarkSeekIssued 里 —— 见 _seekRebuildTried 的说明。
@@ -1785,7 +1785,7 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>静默期到点后提交合并后的最终目标(由进度心跳调用)。</summary>
     private void FlushQueuedSeek()
     {
-        if (_closing || _mpv == null) { _queuedSeekMs = -1; return; }
+        if (_closing || _engine == null) { _queuedSeekMs = -1; return; }
         if (_queuedSeekMs < 0) return;
         var now = Environment.TickCount64;
         if (now < _queuedSeekQuietUntil) return;
@@ -1880,7 +1880,7 @@ public partial class PlayerWindow : FluentWindow
             }
             if (_closing) return;
 
-            if (!PlayMedia(BuildLocalMpvRequest(path)))
+            if (!PlayMedia(BuildLocalPlaybackRequest(path)))
             {
                 _resumeAfterSwitchMs = 0;
                 _resumeIsSeekTarget = false;
@@ -2045,7 +2045,7 @@ public partial class PlayerWindow : FluentWindow
         // 这条线要跟着走, 否则控制栏收起后进度会停在旧位置。
         // animate:true = 正常播放的一个心跳步进做 500ms 匀速补间; 跳转/暂停/隐藏会自动瞬切。
         UpdateMiniProgressFill(e.NewValue, animate: true);
-        if (_closing || _mpv == null || _updatingSlider) return;
+        if (_closing || _engine == null || _updatingSlider) return;
 
         // 拖动中: 只更新气泡, 不发 seek。气泡通常已由 TrackProgressFromPointer 更新过,
         // 这里补一次是为了"拖动中别的地方改了 Value"这类边界不至于没有反馈。
@@ -2069,8 +2069,8 @@ public partial class PlayerWindow : FluentWindow
         SeekTo(targetMs);
     }
 
-    /// <summary>时长变化（由 PlayerWindow.Mpv.cs 从 mpv duration 观察值派发到 UI 线程）。</summary>
-    private void OnMpvLengthChanged(long lengthMs, int epoch)
+    /// <summary>时长变化（由 PlayerWindow.Engine.cs 从引擎快照派发到 UI 线程）。</summary>
+    private void OnEngineLengthChanged(long lengthMs, int epoch)
     {
         if (_closing || epoch != _mediaEpoch) return;
         // 只接受合法时长: 过渡期(重建/停止)可能报非法值, 覆盖掉接口给的 timelength 后,
@@ -2087,8 +2087,8 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>上一次 TimeChanged 的位置(遮罩安全网用来判"位置真的在推进")。-1 = 还没收到。</summary>
     private long _lastLoadingRevealMs = -1;
 
-    /// <summary>时间推进（由 PlayerWindow.Mpv.cs 从 mpv time-pos 观察值节流派发到 UI 线程）。</summary>
-    private void OnMpvTimeChanged(long timeMs, int epoch)
+    /// <summary>时间推进（由 PlayerWindow.Engine.cs 从引擎快照节流派发到 UI 线程）。</summary>
+    private void OnEngineTimeChanged(long timeMs, int epoch)
     {
         if (_closing || epoch != _mediaEpoch) return;
         // 记下最后已知位置: 换片/EOF 后只能靠这里留底。
@@ -2130,7 +2130,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private void MaybeSyncProgress()
     {
-        if (_closing || _mpv == null) return;
+        if (_closing || _engine == null) return;
         if (!EngineIsPlaying || _isSeeking) return;
         // seek 刚发出时 LibVLC 会把 Time 立刻改成目标值(受理回执), 但它并不代表画面
         // 真的到了那里。把这个值写进本机/云端记录, 就得到一条从没看过的进度, 下次打开

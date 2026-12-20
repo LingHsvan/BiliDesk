@@ -800,17 +800,17 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool PlayLiveStream(string url, long roomId)
     {
-        var cacheOptions = BufferPolicy.BuildMpvCacheOptions(BufferMediaKind.Live, url, shortVideo: false,
+        var bufferOptions = BufferPolicy.BuildFlyleafBufferOptions(BufferMediaKind.Live, url, shortVideo: false,
             Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy);
         WritePlayerDebug(
-            $"[BufferPolicy] kind=Live mpv cache=yes readahead={cacheOptions["demuxer-readahead-secs"]}s " +
-            $"max-bytes={cacheOptions["demuxer-max-bytes"]}\n");
+            $"[BufferPolicy] kind=Live flyleaf readahead={bufferOptions.ReadaheadMs}ms " +
+            $"max-bytes={bufferOptions.MaxBytes}\n");
         // 直播是持续流, 没有可 seek 的时间轴; 标成"可靠源"让看门狗别去重建它
         _isReliableSeekSource = true;
-        return PlayMedia(new MpvPlaybackRequest(
-            MpvMediaSource.Live(url, roomId),
+        return PlayMedia(new PlaybackRequest(
+            PlaybackMediaSource.Live(url, roomId),
             Referrer: "https://live.bilibili.com/" + roomId.ToString(CultureInfo.InvariantCulture),
-            ExtraOptions: cacheOptions));
+            BufferOptions: bufferOptions));
     }
 
     /// <summary>
@@ -1214,6 +1214,8 @@ public partial class PlayerWindow : FluentWindow
         // 音频掉线自愈: 采样时刻与在途闸都属于"这一片"。
         _audioRecoveryInFlight = false;
         _lastAudioSampleAt = -1;
+        _currentAudioId = 0;
+        _currentAudioCodecs = null;
         // 音频掉线兜底(issue #150): 状态机/放弃提示/seek 静音计时同属"这一片"。
         _audioOutagePolicy.Reset();
         _audioOutageGiveUpToasted = false;
@@ -1361,7 +1363,7 @@ public partial class PlayerWindow : FluentWindow
         nameof(_listenAudioUrl), nameof(_listenResumeMs), nameof(_listenWaveTick),
         nameof(_listenSeeking), nameof(_listenProgressStartValue), nameof(_listenProgressUpdating), nameof(_listenLyricLastText),
         nameof(_listenCoverGen), nameof(_loadedListenCoverUrl),
-        nameof(_lastPlayUrl), nameof(_lastAudioUrl),   // 出错诊断日志要打"当时正在播的地址"
+        nameof(_lastPlayUrl), nameof(_lastAudioUrl), nameof(_currentAudioId), nameof(_currentAudioCodecs),   // 出错诊断与音频路由元数据
         // 字幕: 轨道/时间轴/开关态/延迟/加载标志全部属于"这一片" ——
         // 换片后必须重取, 留着上一条的时间轴会把 A 视频的字幕打在 B 视频画面上。
         // _subtitleLan 与 _subtitleDelayMs 也在清单里: 前者的持久偏好存在
@@ -1558,10 +1560,10 @@ public partial class PlayerWindow : FluentWindow
         nameof(_danmakuTextEffect),
         nameof(_teardownDone),       // 拆解只做一次
         nameof(_runtimeRegistered),  // 注册计数, 生命周期是窗口而非片源
-        // libmpv 引擎的窗口级状态(见 PlayerWindow.Mpv.cs): 创建标记/事件节流游标都是窗口生命周期,
+        // Flyleaf 引擎的窗口级状态(见 PlayerWindow.Engine.cs): 创建标记/事件节流游标都是窗口生命周期,
         // 每次 PlayMedia 会显式复位节流游标, 不随换片清单清。
-        nameof(_mpvCreationFailed), nameof(_mpvPauseObserved), nameof(_mpvPlayingObserved),
-        nameof(_mpvLastTimeDispatchTick), nameof(_mpvLastDispatchedMs), nameof(_mpvLastDurationMs),
+        nameof(_engineCreationFailed), nameof(_enginePauseObserved), nameof(_enginePlayingObserved),
+        nameof(_engineLastTimeDispatchTick), nameof(_engineLastDispatchedMs), nameof(_engineLastDurationMs),
         // 倍速弹层/窗口几何记忆的窗口级状态
         nameof(_fillingSpeedMenu),   // 填充倍速列表时抑制 SelectionChanged, 纯 UI 瞬时闸
         nameof(_hasNormalPlacement), nameof(_placementSettling), nameof(_hasPlacementSettleSample), // 常规几何快照与稳定期
@@ -1818,7 +1820,7 @@ public partial class PlayerWindow : FluentWindow
             // 读完再回 UI 线程落地, 用 _localChapterGen 作废"已经换片"的结果。
             var chapterGen = ++_localChapterGen;
             _ = LoadLocalChaptersAsync(path, chapterGen);
-            PlayMedia(BuildLocalMpvRequest(path, audioPath));
+            PlayMedia(BuildLocalPlaybackRequest(path, audioPath));
 
             // 随包弹幕/字幕: 下载时保存的 sidecar, 直接读文件, 不请求接口。
             LoadLocalSidecars(entry, path);
@@ -2026,7 +2028,7 @@ public partial class PlayerWindow : FluentWindow
             ApplyVideoBackdropTint();
         }));
         // 宿主 HWND 此时已建好：创建 libmpv 引擎并兑现加载前挂起的起播请求（见 PlayerWindow.Mpv.cs）。
-        InitMpvOnLoaded();
+        InitEngineOnLoaded();
         // 不重复启动: 新窗口第一次打开时 PlayerService 已经先调过 PlayVideo(→LoadVideoAsync),
         // Loaded 事件随后才到。没有这个闸门就会跑两遍详情/取流/测速, 甚至
         // "先远端起播、下完再切本地"二次重启(起播慢的隐藏原因之一)。
@@ -2166,9 +2168,11 @@ public partial class PlayerWindow : FluentWindow
             SetLoadingText("正在获取播放地址…");
             // 默认请求 1080P(qn=80), B 站会按登录态/大会员返回实际可用的清晰度
             var (playOk, playErr, main, backups, durMs, qualities, actualQn, audioUrl, remux,
-                 lastPlayMs, lastPlayCid, _, _) =
+                 lastPlayMs, lastPlayCid, _, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, _currentQn,
                     Svc.Settings.PreferredAudioTier, needFullQualityMenu: true);
+            _currentAudioId = actualAudioId;
+            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
             tPlayUrl = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;
             // 不判成败直接拿 main 往下走的话, 取不到地址时 main 是 null, 一路走到
@@ -2352,38 +2356,45 @@ public partial class PlayerWindow : FluentWindow
     /// · 逐文件选项（hwdec / vd-lavc-threads）每次都写全：options/&lt;name&gt; 是粘性的，
     ///   不能只在"要软解"那次写，否则之后恢复硬解仍会沿用软解。
     /// </summary>
-    private bool PlayMedia(MpvPlaybackRequest request)
+    private bool PlayMedia(PlaybackRequest request)
     {
         if (request is null) return false;
         try
         {
             if (_closing) return false;
-            var engine = EnsureMpvEngine();
-            WritePlayerDebug($"[mpv] PlayMedia kind={request.Source.Kind} engine={engine != null} host=0x{(VideoView is MpvVideoView mvh ? mvh.HostHandle.ToInt64() : 0):X}\n");
+            var engine = EnsurePlayerEngine();
+            WritePlayerDebug($"[flyleaf] PlayMedia kind={request.Source.Kind} engine={engine != null} host=0x{(VideoView is FlyleafVideoView fvh ? fvh.HostHandle.ToInt64() : 0):X}\n");
             if (engine == null)
             {
-                if (_mpvCreationFailed) return false;
+                if (_engineCreationFailed) return false;
                 _pendingPlay = request;
                 return true;
             }
-            // 每次起一条新 input 都换代次：旧 input 排队中的事件不会写到新片身上。
             _mediaEpoch++;
-            // 新 input 起来后, 上一轮还在静默期里排队的 seek 目标已经过时。
             _queuedSeekMs = -1;
             _queuedSeekQuietUntil = 0;
-            ResetMpvTimeTrackingForLoad();
+            ResetEngineTimeTrackingForLoad();
             _playWatch = Stopwatch.StartNew();
-            var extraOptions = BuildPerFileMpvOptions();
-            if (request.ExtraOptions != null)
+
+            var software = PlaybackCompatibility.ShouldDisableHardwareDecoding;
+            var buf = request.BufferOptions;
+            var loadOptions = new PlaybackLoadOptions
             {
-                foreach (var kv in request.ExtraOptions) extraOptions[kv.Key] = kv.Value;
-            }
-            var rc = engine.Load(request.Source, request.StartSeconds,
-                request.Referrer ?? MpvOptionsBuilder.DefaultReferrer, extraOptions);
-            if (rc < 0)
+                StartSeconds = request.StartSeconds,
+                Referrer = request.Referrer ?? FlyleafOptionsBuilder.DefaultReferrer,
+                UserAgent = FlyleafOptionsBuilder.DefaultUserAgent,
+                HardwareDecoding = !software,
+                SoftwareDecodeThreads = software ? SoftwareDecodePolicy.ThreadCount(Environment.ProcessorCount) : 0,
+                ReadaheadMs = buf?.ReadaheadMs ?? 1000,
+                MaxBufferBytes = buf?.MaxBytes ?? 16L * 1024 * 1024,
+                MinBufferTicks = buf?.MinBufferTicks ?? 500L * 10_000,
+                MaxBufferTicks = buf?.MaxBufferTicks ?? 3_000L * 10_000,
+            };
+
+            if (!engine.Load(request.Source, loadOptions))
             {
                 _playWatch = null;
-                WritePlayerDebug($"[Play] mpv loadfile 失败 rc={rc} kind={request.Source.Kind}\n");
+                WritePlayerDebug($"[Play] flyleaf load 失败 kind={request.Source.Kind}\n");
                 return false;
             }
             return true;
@@ -2396,49 +2407,20 @@ public partial class PlayerWindow : FluentWindow
         }
     }
 
-    /// <summary>
-    /// 逐文件 mpv 选项（每次 Load 写全）：硬件解码开关 + 软件解码的帧级线程上限。
-    /// 对应 <see cref="SoftwareDecodePolicy.MediaOptions"/>（LibVLC 的 :avcodec-hw/:avcodec-threads）。
-    /// </summary>
-    private static Dictionary<string, string> BuildPerFileMpvOptions()
-    {
-        var software = PlaybackCompatibility.ShouldDisableHardwareDecoding;
-        return new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["hwdec"] = software ? "no" : MpvOptionsBuilder.DefaultHwdec,
-            ["vd-lavc-threads"] = software
-                ? SoftwareDecodePolicy.ThreadCount(Environment.ProcessorCount).ToString(CultureInfo.InvariantCulture)
-                : "0",
-        };
-    }
-
-    /// <summary>本地文件请求：同样写全 mpv 缓存选项（覆盖上一次远端/直播留下的粘性值）。</summary>
-    private MpvPlaybackRequest BuildLocalMpvRequest(string path, string? audioPath = null)
+    /// <summary>本地文件请求。</summary>
+    private PlaybackRequest BuildLocalPlaybackRequest(string path, string? audioPath = null)
     {
         var isShort = _totalMs > 0 && _totalMs <= 60_000;
-        var cacheOptions = BufferPolicy.BuildMpvCacheOptions(BufferMediaKind.VodSingle, path, isShort,
+        var bufferOptions = BufferPolicy.BuildFlyleafBufferOptions(BufferMediaKind.VodSingle, path, isShort,
             Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy);
-        return new MpvPlaybackRequest(MpvMediaSource.LocalFile(path, audioPath), ExtraOptions: cacheOptions);
+        return new PlaybackRequest(
+            PlaybackMediaSource.LocalFile(path, audioPath, _currentAudioId, _currentAudioCodecs),
+            BufferOptions: bufferOptions);
     }
 
-    /// <summary>
-    /// 构造媒体源（取代 LibVLC 的 `new Media` + 一串 `:xxx` 选项）。
-    ///
-    /// · 远端 DASH 双流 / 聆听音轨单流 → <see cref="MpvMediaSource.Progressive"/>（音轨单流）或
-    ///   <see cref="MpvMediaSource.VodDash"/>（视频 + 独立音轨，引擎翻译成 audio-files）；
-    /// · 合流单流 → <see cref="MpvMediaSource.Progressive"/>；
-    /// · 本地路径 → <see cref="MpvMediaSource.LocalFile"/>（分轨时带 audioPath）；
-    /// · 直播走 <see cref="PlayLiveStream"/>（<see cref="MpvMediaSource.Live"/>），不经过本方法。
-    ///
-    /// 仍保留 <see cref="_isReliableSeekSource"/> 判定（单文件源 = true，其余 false），
-    /// 看门狗与重建策略按它分流。
-    /// 缓冲/重采样等 VLC 专属选项不再存在：UA/referrer 由引擎统一给（默认
-    /// <see cref="MpvOptionsBuilder.DefaultReferrer"/>，直播单独覆盖），demuxer 固定为 mpv 的
-    /// FFmpeg 解复用。
-    /// </summary>
-    private MpvPlaybackRequest BuildMedia(string url, string? audioUrl, long startMs = 0)
+    /// <summary>构造媒体源（保留 PlaybackCacheService 127.0.0.1 代理 URL 及原始 URL/音轨元数据）。</summary>
+    private PlaybackRequest BuildMedia(string url, string? audioUrl, long startMs = 0)
     {
-        // issue #67: 远端流的 URL 换成"本地回放缓存代理"(本地文件/直播不经过这里)。
         var mediaUrl = url;
         var mediaAudio = audioUrl;
         if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
@@ -2451,38 +2433,27 @@ public partial class PlayerWindow : FluentWindow
 
         var isListenAudio = _isListenMode &&
                             string.Equals(url, _listenAudioUrl, StringComparison.Ordinal);
-        if (string.IsNullOrEmpty(audioUrl) && !isListenAudio)
-        {
-            // 单文件源: 没有独立音轨, seek 一次到位
-            _isReliableSeekSource = true;
-        }
-        else
-        {
-            // DASH 双流 / 聆听音轨单流: 仍按"不可靠"处理(保留看门狗 + 重建兜底)
-            _isReliableSeekSource = false;
-        }
+        _isReliableSeekSource = string.IsNullOrEmpty(audioUrl) && !isListenAudio;
 
         if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            return BuildLocalMpvRequest(url, mediaAudio);
+            return BuildLocalPlaybackRequest(url, mediaAudio);
 
-        // 缓冲策略 → mpv 逐文件缓存选项（BufferPolicy.BuildMpvCacheOptions）。
         var isShortVideo = _totalMs > 0 && _totalMs <= 60_000;
         var kind = isListenAudio ? BufferMediaKind.ListenAudio
                  : string.IsNullOrEmpty(audioUrl) ? BufferMediaKind.VodSingle
                  : BufferMediaKind.VodDash;
-        var cacheOptions = BufferPolicy.BuildMpvCacheOptions(kind, url, isShortVideo,
+        var bufferOptions = BufferPolicy.BuildFlyleafBufferOptions(kind, url, isShortVideo,
             Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy);
         WritePlayerDebug(
-            $"[BufferPolicy] kind={kind} short={isShortVideo} mpv cache=yes " +
-            $"readahead={cacheOptions["demuxer-readahead-secs"]}s max-bytes={cacheOptions["demuxer-max-bytes"]} " +
+            $"[BufferPolicy] kind={kind} short={isShortVideo} flyleaf " +
+            $"readahead={bufferOptions.ReadaheadMs}ms max-bytes={bufferOptions.MaxBytes} " +
             $"auto={Svc.Settings.AutoBufferPolicy}\n");
 
-        MpvMediaSource source = !string.IsNullOrEmpty(audioUrl)
-            ? MpvMediaSource.VodDash(mediaUrl, mediaAudio!)
-            : MpvMediaSource.Progressive(mediaUrl);
-        // 起播即定位（对应 VLC 的 :start-time）：只对远端流生效；本地文件由起播后的 EngineTimeMs 定位。
+        PlaybackMediaSource source = !string.IsNullOrEmpty(audioUrl)
+            ? PlaybackMediaSource.VodDash(mediaUrl, mediaAudio!, url, audioUrl, _currentAudioId, _currentAudioCodecs)
+            : PlaybackMediaSource.Progressive(mediaUrl, url, _currentAudioId, _currentAudioCodecs);
         var startSeconds = startMs > 0 ? startMs / 1000.0 : 0;
-        return new MpvPlaybackRequest(source, startSeconds, ExtraOptions: cacheOptions);
+        return new PlaybackRequest(source, startSeconds, BufferOptions: bufferOptions);
     }
 
     /// <summary>

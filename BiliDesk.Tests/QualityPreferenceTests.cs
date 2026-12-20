@@ -5,22 +5,20 @@ using Xunit;
 namespace BiliDesk.Tests;
 
 /// <summary>
-/// 「默认画质」档位表 + "播放器暂时播不了"的判据。
-///
-/// 这套规则值得单测: 它同时决定设置页能预选什么与播放器清晰度菜单列什么
-/// (杜比视界/HDR/8K 三档不在菜单中)。判据写漏一档, 用户就会点到一个
-/// 画面发灰/卡死的选项; 而 Normalize 写漏, 手改坏的旧配置会把不支持的 qn 直接发进取流请求。
+/// 「默认画质」档位表 + 杜比视界/HDR 解锁判据。
+/// Flyleaf FP16 线性 scRGB 管线已解除对 HDR(125) 与杜比视界(126) 的硬屏蔽，仅保留 8K(127) 屏蔽。
 /// </summary>
 public class QualityPreferenceTests
 {
-    [Theory]
-    [InlineData(125)]   // HDR
-    [InlineData(126)]   // 杜比视界
-    [InlineData(127)]   // 8K
-    public void IsUnsupportedTier_TrueForUnrenderableTiers(int qn) =>
-        Assert.True(QualityPreference.IsUnsupportedTier(qn));
+    [Fact]
+    public void IsUnsupportedTier_OnlyTrueFor8K()
+    {
+        Assert.True(QualityPreference.IsUnsupportedTier(127));
+    }
 
     [Theory]
+    [InlineData(126)]   // 杜比视界（已解锁）
+    [InlineData(125)]   // HDR（已解锁）
     [InlineData(120)]   // 4K
     [InlineData(116)]   // 1080P 60帧
     [InlineData(112)]   // 1080P 高码率
@@ -37,25 +35,32 @@ public class QualityPreferenceTests
         Assert.DoesNotContain(QualityPreference.All, c => QualityPreference.IsUnsupportedTier(c.Qn));
 
     [Fact]
-    public void All_HighestOfferedTierIs4K() =>
-        Assert.Equal(120, QualityPreference.All
+    public void All_OffersDolbyVisionAndHdr_HighestIs126()
+    {
+        Assert.Contains(QualityPreference.All, c => c.Qn == 126);
+        Assert.Contains(QualityPreference.All, c => c.Qn == 125);
+        Assert.Equal(126, QualityPreference.All
             .Where(c => c.Qn != QualityPreference.AutoQn)
             .Max(c => c.Qn));
+    }
 
     [Fact]
     public void HighestQn_IsItselfPlayable() =>
         Assert.False(QualityPreference.IsUnsupportedTier(QualityPreference.HighestQn));
 
     [Fact]
-    public void RequestQn_AutoMapsToPlayableCeiling() =>
-        Assert.Equal(120, QualityPreference.RequestQn(QualityPreference.AutoQn));
+    public void RequestQn_AutoMapsToDolbyVisionCeiling() =>
+        Assert.Equal(126, QualityPreference.RequestQn(QualityPreference.AutoQn));
 
     [Fact]
-    public void Normalize_UnrenderableTierFallsBackToDefault()
+    public void Normalize_PreservesDvAndHdr_FallsBackFor8K()
     {
-        // 旧配置/手改配置里可能存着 126: 它既不在档位表里, 也不能被当成请求 qn 发出去
-        Assert.Equal(QualityPreference.DefaultQn, QualityPreference.Normalize(126));
-        Assert.Equal(QualityPreference.DefaultQn, QualityPreference.RequestQn(126));
+        Assert.Equal(126, QualityPreference.Normalize(126));
+        Assert.Equal(126, QualityPreference.RequestQn(126));
+        Assert.Equal(125, QualityPreference.Normalize(125));
+        Assert.Equal(125, QualityPreference.RequestQn(125));
+        Assert.Equal(QualityPreference.DefaultQn, QualityPreference.Normalize(127));
+        Assert.Equal(QualityPreference.DefaultQn, QualityPreference.RequestQn(127));
     }
 
     [Fact]

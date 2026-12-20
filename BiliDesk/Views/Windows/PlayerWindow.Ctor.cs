@@ -217,8 +217,8 @@ public partial class PlayerWindow : FluentWindow
         UpdateSubtitleDelayText();
         UpdateSubtitleButton();
 
-        // 播放引擎（libmpv）改为宿主 HWND 就绪后惰性创建，见 PlayerWindow.Mpv.cs
-        // （EnsureMpvEngine / InitMpvOnLoaded；事件映射也在那里）。
+        // 播放引擎（FlyleafLib）改为宿主加载后惰性创建，见 PlayerWindow.Engine.cs
+        // （EnsurePlayerEngine / InitEngineOnLoaded；事件映射也在那里）。
         _currentBvid = bvid;
         // 这条构造函数路径(直接带 bvid new 出窗口)不走 ResetForNewMedia
         // —— 而 _currentQn 的字段初值是"内置默认档"而不是设置值。
@@ -249,7 +249,7 @@ public partial class PlayerWindow : FluentWindow
         // 这里必须读设置, 不能写死 80 —— 否则每个视频都要重调一遍音量。
         // 也不能只依赖"复用同一个窗口时不重置": PlayerService 关窗重开时构造路径同样会跑到这里。
         _volumeCache = Svc.Settings.PlayerVolume;
-        if (_mpv != null) EngineVolume = _volumeCache;
+        if (_engine != null) EngineVolume = _volumeCache;
         // 滑块的 Value 也必须一起给: XAML 里写死 `Value="80"`, 只改 _volumeCache 与原生音量
         // 会让声音继承但滑块停在 80。必须放在 _mp 就绪之后: 滑块此时已在可视树里,
         // 赋 Value 会触发 OnVolumeChanged, 那条路会再写一次 _volumeCache/原生音量(同值回写, 无副作用)。
