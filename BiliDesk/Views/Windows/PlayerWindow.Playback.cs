@@ -1100,7 +1100,7 @@ public partial class PlayerWindow : FluentWindow
             // 三条自愈(卡顿/画面冻结/音频健康)必须互斥 —— 同时重建两条 input
             // 会互相把对方的 Stop/Play 顶掉, 越修越乱。
             var recoverable = !_stallRecoveryInFlight && !_voutRecoveryInFlight
-                              && !_audioRecoveryInFlight && !_switchingQuality;
+                              && !_audioRecoveryInFlight && !_switchingQuality && !_switchingAudioTrack;
             var action = _stallPolicy.Tick(Environment.TickCount64, frozen: true, recoverable: recoverable);
             HandleStallAction(action, now);
             return;
@@ -1163,7 +1163,7 @@ public partial class PlayerWindow : FluentWindow
         var eligible =
             EngineIsPlaying
             && !_isSeeking && _pendingSeekMs < 0 && !inSeekGrace
-            && !_switchingQuality && !_stallRecoveryInFlight && !_voutRecoveryInFlight
+            && !_switchingQuality && !_switchingAudioTrack && !_stallRecoveryInFlight && !_voutRecoveryInFlight
             && !_audioRecoveryInFlight
             // 拖窗口边缘 / 全屏切换的尺寸重协商期间 vout 本来就可能短暂不出帧, 不算故障。
             && !_modalResizeInProgress && !_placementSettling
@@ -1413,7 +1413,7 @@ public partial class PlayerWindow : FluentWindow
         {
             outageEligible = playing
                              && !_isSeeking && _pendingSeekMs < 0 && !inSeekGrace
-                             && !_switchingQuality && !_stallRecoveryInFlight && !_voutRecoveryInFlight
+                             && !_switchingQuality && !_switchingAudioTrack && !_stallRecoveryInFlight && !_voutRecoveryInFlight
                              && !_audioRecoveryInFlight && !_isFastForwarding
                              && !_ended;
         }

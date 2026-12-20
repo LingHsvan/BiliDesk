@@ -20,6 +20,7 @@ using BiliDesk.Helpers;
 using BiliDesk.Models;
 using BiliDesk.Services;
 using BiliDesk.Services.Playback;
+using BiliDesk.Services.Playback.Audio;
 
 namespace BiliDesk.Views;
 
@@ -1141,10 +1142,28 @@ public partial class PlayerWindow : FluentWindow
                 // 这一下正是"再点一下收起": WPF 已在 MouseDown 阶段收起, 保持收起不重开
                 break;
             default:
+                CloseOtherPlayerPopups(popup);
                 onOpen?.Invoke();
                 popup.IsOpen = true;
                 break;
         }
+    }
+
+    /// <summary>打开某个控制栏弹层前收起其余已展开弹层，避免多个浮层叠在一起。</summary>
+    private void CloseOtherPlayerPopups(Popup opening)
+    {
+        if (opening != QualityPopup && QualityPopup != null && QualityPopup.IsOpen)
+            QualityPopup.IsOpen = false;
+        if (opening != AudioTrackPopup && AudioTrackPopup != null && AudioTrackPopup.IsOpen)
+            AudioTrackPopup.IsOpen = false;
+        if (opening != DanmakuAreaPopup && DanmakuAreaPopup != null && DanmakuAreaPopup.IsOpen)
+            DanmakuAreaPopup.IsOpen = false;
+        if (opening != SpeedPopup && SpeedPopup != null && SpeedPopup.IsOpen)
+            SpeedPopup.IsOpen = false;
+        if (opening != SubtitlePopup && SubtitlePopup != null && SubtitlePopup.IsOpen)
+            SubtitlePopup.IsOpen = false;
+        if (opening != ChapterPopup && ChapterPopup != null && ChapterPopup.IsOpen)
+            ChapterPopup.IsOpen = false;
     }
 
     /// <summary>关窗时摘掉全部 IsOpen 订阅(为什么必须摘, 见 <see cref="_popupToggleHooks"/>)。</summary>
@@ -1217,6 +1236,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool AnyPlayerPopupOpen
         => (QualityPopup != null && QualityPopup.IsOpen)
+        || (AudioTrackPopup != null && AudioTrackPopup.IsOpen)
         || (DanmakuAreaPopup != null && DanmakuAreaPopup.IsOpen)
         || (SpeedPopup != null && SpeedPopup.IsOpen)
         || (SubtitlePopup != null && SubtitlePopup.IsOpen)
@@ -1278,16 +1298,179 @@ public partial class PlayerWindow : FluentWindow
         _ = SwitchQualityAsync(qn);
     }
 
-    // ------------------------------------------------------------ 音质
+    // ------------------------------------------------------------ 音轨
 
-    // 播放器控制栏不提供音质切换, 音轨偏好统一在「设置 → 播放」里选(改完下次取流生效),
-    // 避免出现两个入口各说各话。
+    /// <summary>填充音轨弹层列表并更新控制栏按钮文案与显隐状态。</summary>
+    private void FillAudioTrackMenu(int actualAudioId)
+    {
+        if (actualAudioId > 0) _currentAudioId = actualAudioId;
+        if (AudioTrackList != null)
+        {
+            _fillingAudioTrackMenu = true;
+            try
+            {
+                AudioTrackList.Items.Clear();
+                foreach (var id in _audioIds)
+                {
+                    AudioTrackList.Items.Add(new ListBoxItem
+                    {
+                        Tag = id,
+                        Content = AudioTrackMenuPolicy.MenuLabelOf(id),
+                    });
+                }
+
+                var selected = -1;
+                for (var i = 0; i < AudioTrackList.Items.Count; i++)
+                {
+                    if (AudioTrackList.Items[i] is ListBoxItem li && li.Tag is int id && id == actualAudioId)
+                    {
+                        selected = i;
+                        break;
+                    }
+                }
+                AudioTrackList.SelectedIndex = selected;
+            }
+            finally
+            {
+                _fillingAudioTrackMenu = false;
+            }
+        }
+
+        if (AudioTrackText != null)
+            AudioTrackText.Text = AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId);
+
+        UpdateAudioTrackButtonVisibility();
+        UpdateAudioRouteStatusText();
+    }
+
+    private void UpdateAudioTrackButtonVisibility()
+    {
+        if (BtnAudioTrack == null) return;
+        var show = AudioTrackMenuPolicy.ShouldShowButton(_isLive, _isLocalPlayback, _audioIds.Count, _controlBarCompact);
+        BtnAudioTrack.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show && AudioTrackPopup != null && AudioTrackPopup.IsOpen)
+            AudioTrackPopup.IsOpen = false;
+    }
+
+    private void UpdateAudioRouteStatusText()
+    {
+        if (AudioRouteStatusText == null) return;
+        var snap = EngineSnapshot;
+        AudioRouteStatusText.Text = AudioTrackMenuPolicy.FormatRouteStatus(
+            snap?.ActiveAudioRoute, snap?.AudioRouteBadge, snap?.CurrentAo);
+    }
+
+    private void ApplyAudioRouteStatusText(string statusText, int epoch)
+    {
+        if (_closing || epoch != _mediaEpoch) return;
+        if (AudioRouteStatusText != null)
+            AudioRouteStatusText.Text = statusText;
+    }
+
+    private void OnAudioTrackClick(object sender, RoutedEventArgs e)
+    {
+        TogglePlayerPopup(AudioTrackPopup, UpdateAudioRouteStatusText);
+    }
+
+    private void OnAudioTrackSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (_fillingAudioTrackMenu || AudioTrackPopup == null) return;
+        if (AudioTrackList.SelectedItem is not ListBoxItem li || li.Tag is not int audioId) return;
+        AudioTrackPopup.IsOpen = false;
+        if (_isLive || _isLocalPlayback || audioId <= 0) return;
+        if (audioId == _currentAudioId || _switchingAudioTrack || _switchingQuality) return;
+        _ = SwitchAudioTrackAsync(audioId);
+    }
+
+    /// <summary>切换 DASH 音轨：保留当前清晰度与播放进度，跳过本地合流单文件缓存以确保三路音频路由正常触发。</summary>
+    private async Task SwitchAudioTrackAsync(int audioId)
+    {
+        if (_closing || _switchingAudioTrack || _switchingQuality ||
+            _isLive || _isLocalPlayback || _currentCid <= 0 || audioId <= 0)
+            return;
+
+        _switchingAudioTrack = true;
+        var gen = _loadGen;
+        var bvid = _currentBvid;
+        var cid = _currentCid;
+        var qn = _currentQn;
+        try
+        {
+            var resumeMs = EngineTimeMs;
+            ShowLoading("正在切换音轨…");
+
+            // 切音轨前作废旧的本地合流任务，避免旧单文件缓存与新音轨冲突
+            CancelRemuxPrefetch();
+
+            var (playOk, playErr, main, backups, _, _, _, audioUrl, _,
+                 _, _, audioIds, actualAudioId) =
+                await Svc.Api.GetPlayUrlAsync(bvid, cid, qn,
+                    Svc.Settings.PreferredAudioTier,
+                    preferredAudioId: audioId);
+            if (_closing || gen != _loadGen || _currentCid != cid) return;
+
+            var url = main;
+            if (string.IsNullOrEmpty(url) && backups.Count > 0) url = backups[0];
+            if (!playOk || string.IsNullOrEmpty(url) || string.IsNullOrEmpty(audioUrl))
+            {
+                Svc.Toast.Show(string.IsNullOrEmpty(playErr) ? "该音轨暂时不可用" : playErr);
+                FillAudioTrackMenu(_currentAudioId);
+                HideLoading();
+                return;
+            }
+
+            // 显式切轨始终保持音视频分离源：既避免命中不含音轨 id 的 ShortVideoCache，
+            // 也确保杜比全景声(30250)等外挂音轨能正常进入三路音频路由。
+            _currentAudioId = actualAudioId;
+            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
+            _preferredAudioId = actualAudioId > 0 ? actualAudioId : audioId;
+
+            var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
+            _audioIds.Clear();
+            _audioIds.AddRange(mergedAudioIds);
+            FillAudioTrackMenu(actualAudioId > 0 ? actualAudioId : audioId);
+
+            if (actualAudioId > 0 && actualAudioId != audioId)
+                Svc.Toast.Show($"所选音轨暂不可用，已切换为 {AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId)}");
+
+            // 起播后(Playing/PlaybackRestart 事件)自动恢复到切换前进度
+            _resumeAfterSwitchMs = resumeMs > 2000 ? resumeMs : 0;
+            _resumeByStartTime = false;
+            _eofResumeCount = 0;
+            _lastEofResumeMs = 0;
+            _lastPlayUrl = url;
+            _lastAudioUrl = audioUrl;
+            _listenAudioUrl = audioUrl;
+            RememberPlayUrlFreshness(url, backups);
+
+            try { EngineStop(); } catch { }
+            if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
+                PlayMedia(BuildMedia(_listenAudioUrl!, null));
+            else
+                PlayMedia(BuildMedia(url!, _lastAudioUrl));
+            UpdatePlayButton();
+        }
+        catch (Exception ex)
+        {
+            if (_closing || gen != _loadGen || _currentCid != cid) return;
+            Svc.Toast.Show("切换音轨失败: " + ex.Message);
+            FillAudioTrackMenu(_currentAudioId);
+            HideLoading();
+        }
+        finally
+        {
+            _switchingAudioTrack = false;
+        }
+    }
 
     /// <summary>切换清晰度: 记住播放进度, 换流后自动恢复</summary>
     private async Task SwitchQualityAsync(int qn)
     {
-        if (_closing || _switchingQuality || _currentCid <= 0) return;
+        if (_closing || _switchingQuality || _switchingAudioTrack || _currentCid <= 0) return;
         _switchingQuality = true;
+        var gen = _loadGen;
+        var bvid = _currentBvid;
+        var cid = _currentCid;
         try
         {
             var resumeMs = EngineTimeMs;
@@ -1296,17 +1479,26 @@ public partial class PlayerWindow : FluentWindow
             // 换清晰度 = 换成另一路流: 上一档的合流立刻作废(缓存键里带 qn, 不会互相污染)
             CancelRemuxPrefetch();
 
+            var preferredAudioId = _preferredAudioId > 0 ? _preferredAudioId : (int?)null;
             var (_, playErr, main, backups, _, qualities, actualQn, audioUrl, remux,
-                 _, _, _, actualAudioId) =
-                await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, qn,
-                    Svc.Settings.PreferredAudioTier);
-            if (_closing) return;
+                 _, _, audioIds, actualAudioId) =
+                await Svc.Api.GetPlayUrlAsync(bvid, cid, qn,
+                    Svc.Settings.PreferredAudioTier,
+                    preferredAudioId: preferredAudioId);
+            if (_closing || gen != _loadGen || _currentCid != cid) return;
 
-            // 和首次加载同一套: 这一档已缓存就播本地, 没缓存就下完再播(单文件源: 跳转快、结尾完整)
-            var local = ShortVideoCache.TryGet(_currentBvid, actualQn);
-            if (local == null && ShortVideoCache.WorthCaching(remux))
+            var audioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
+            var isDolbyTrack = AudioSinkRouter.IsDolbyEac3(new AudioRouteRequest
+            {
+                AudioTrackId = actualAudioId,
+                AudioCodecs = audioCodecs,
+            });
+            // 杜比全景声或当前视频已手动锁定音轨时跳过本地合流单文件缓存，保持音视频分离源
+            var skipShortVideoCache = isDolbyTrack || preferredAudioId.HasValue;
+            var local = !skipShortVideoCache ? ShortVideoCache.TryGet(bvid, actualQn) : null;
+            if (local == null && !skipShortVideoCache && ShortVideoCache.WorthCaching(remux))
                 local = await PrepareShortVideoAsync(remux!, actualQn);
-            if (_closing) return;
+            if (_closing || gen != _loadGen || _currentCid != cid) return;
 
             var url = local ?? main;
             if (string.IsNullOrEmpty(url) && backups.Count > 0) url = backups[0];
@@ -1319,7 +1511,11 @@ public partial class PlayerWindow : FluentWindow
                 return;
             }
             _currentAudioId = actualAudioId;
-            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
+            _currentAudioCodecs = audioCodecs;
+            var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
+            _audioIds.Clear();
+            _audioIds.AddRange(mergedAudioIds);
+            FillAudioTrackMenu(actualAudioId);
             // 菜单只增不减: ≤720P 走 durl, 它的 accept_quality 只到 720P。
             // 直接替换会把 1080P/4K 从菜单里抹掉, 切一次低档就再也切不回去。
             // 合并保留本视频已经见过的全部档位, 新列表只做补充。
@@ -1358,7 +1554,7 @@ public partial class PlayerWindow : FluentWindow
         }
         catch (Exception ex)
         {
-            if (_closing) return;
+            if (_closing || gen != _loadGen || _currentCid != cid) return;
             Svc.Toast.Show("切换清晰度失败: " + ex.Message);
             HideLoading();
         }

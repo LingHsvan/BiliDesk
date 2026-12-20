@@ -147,8 +147,8 @@ public partial class PlayerWindow : FluentWindow
         if (_isLive || _isLocalPlayback || _aid <= 0 || _currentCid <= 0) return false;
         if (string.IsNullOrEmpty(_lastPlayUrl) ||
             !_lastPlayUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) return false;
-        // 正在换清晰度: 那边会自己取流并覆盖地址, 这里别插一脚
-        if (_switchingQuality) return false;
+        // 正在换清晰度或换音轨: 那边会自己取流并覆盖地址, 这里别插一脚
+        if (_switchingQuality || _switchingAudioTrack) return false;
 
         if (_playUrlDeadline > 0 &&
             DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= _playUrlDeadline - UrlRefreshLeadSeconds)
@@ -177,7 +177,8 @@ public partial class PlayerWindow : FluentWindow
         try
         {
             var (ok, err, main, backups, _, _, _, audioUrl, _, _, _, _, actualAudioId) =
-                await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier);
+                await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier,
+                    preferredAudioId: _preferredAudioId > 0 ? _preferredAudioId : null);
             // 期间换了片/换了分P: 结果是上一条的, 丢掉
             if (_closing || gen != _loadGen || _currentCid != cid) return;
             if (!ok || string.IsNullOrEmpty(main))

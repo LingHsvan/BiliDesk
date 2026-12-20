@@ -235,8 +235,10 @@ public partial class PlayerWindow : FluentWindow
         var compact = width > 0 && width < CompactControlBarWidth;
         var tiny = width > 0 && width < TinyControlBarWidth;
         var micro = width > 0 && width < MicroControlBarWidth;
+        _controlBarCompact = compact;
 
         BtnDanmakuArea.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        UpdateAudioTrackButtonVisibility();
         VolumeSlider.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
         // 窄窗收起滑杆时, 悬停展开出来的那截宿主宽度也要一起归零 ——
         // 否则滑杆没了, 却留着一块 81px 的空白把后面的按钮顶开。

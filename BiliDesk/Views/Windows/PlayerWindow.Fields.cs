@@ -645,7 +645,16 @@ public partial class PlayerWindow : FluentWindow
     private int _currentQn = QualityPreference.DefaultQn;
     private bool _switchingQuality;
     private bool _fillingQualityMenu;
-    // 切换清晰度后要恢复到的进度(>0 生效, 起播后清零)
+    // --- 音轨 ---
+    /// <summary>本视频已知可用的 DASH 音轨 id 列表（从高到低），音轨弹层的唯一数据源。</summary>
+    private readonly List<int> _audioIds = new();
+    /// <summary>当前视频内用户手动选中的音轨 id（0 表示未手动覆盖，跟随设置页偏好）。换片/换 P 清零。</summary>
+    private int _preferredAudioId;
+    private bool _switchingAudioTrack;
+    private bool _fillingAudioTrackMenu;
+    /// <summary>控制栏是否处于窄窗 compact 档位（&lt;520px），窗口级状态，用于与音轨可用性共同决定 BtnAudioTrack 显隐。</summary>
+    private bool _controlBarCompact;
+    // 切换清晰度/音轨后要恢复到的进度(>0 生效, 起播后清零)
     private long _resumeAfterSwitchMs;
 
     // --- 弹幕显示区域占比(默认 25%, 即弹幕只占画面上方 1/4) ---
