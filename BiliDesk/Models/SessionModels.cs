@@ -92,6 +92,12 @@ public class AppSettings
     /// </summary>
     public AudioTier PreferredAudioTier { get; set; } = AudioTier.Auto;
 
+    /// <summary>启用 WinRT Dolby Atmos 本地解码（路由 B，依赖系统 Dolby Access / 扩展解码器）。</summary>
+    public bool EnableWinRtDolbyAtmos { get; set; } = true;
+
+    /// <summary>启用 WASAPI 独占模式 IEC 61937 E-AC-3 源码直通（路由 C，用于 HDMI/eARC 功放或回音壁）。</summary>
+    public bool EnableDolbyPassthrough { get; set; }
+
     /// <summary>
     /// 下次打开视频时自动跳到此前的观看进度(默认开)。
     /// 与 Services/SettingsStore.cs 的同名属性是读写契约, 两处必须一致。

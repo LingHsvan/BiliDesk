@@ -6,7 +6,8 @@
       ProjectReference 一个 exe 工程时 TFM 家族必须一致。
       测试代码本身不用 WinForms/WPF 类型, 被测对象全是纯逻辑类。
     -->
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
