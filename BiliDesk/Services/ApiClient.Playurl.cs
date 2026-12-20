@@ -260,7 +260,7 @@ public partial class ApiClient
         => !string.IsNullOrEmpty(audioUrl) && _audioCodecByUrl.TryGetValue(audioUrl, out var c) ? c : null;
 
     /// <summary>一条 DASH 音轨候选(普通 AAC / 杜比 / Hi-Res 无损)。</summary>
-    private sealed class AudioCandidate
+    internal sealed class AudioCandidate
     {
         public int Id { get; init; }
         public long Bandwidth { get; init; }
@@ -309,6 +309,76 @@ public partial class ApiClient
         if (level < wantLevel) return 500 + level;
         return 100 + level;
     }
+
+    /// <summary>
+    /// 按精确音轨 id（可选覆盖）与偏好档位打分。
+    /// 传入 <paramref name="preferredAudioId"/>（&gt; 0）时，精确匹配该 id 的候选得分最高（可区分同档位或未知 id）；
+    /// 未精确命中时，若该 id 映射到已知 <see cref="AudioTier"/> 则按该档位降级，否则回退到 <paramref name="wanted"/>。
+    /// </summary>
+    internal static int AudioRank(AudioCandidate a, AudioTier wanted, int? preferredAudioId)
+    {
+        if (preferredAudioId is > 0)
+        {
+            var targetId = preferredAudioId.Value;
+            if (a.Id == targetId)
+                return 2000 + AudioPreference.LevelOf(a.Id);
+
+            var mappedTier = AudioPreference.TierOfId(targetId);
+            var effectiveWanted = mappedTier != AudioTier.Auto ? mappedTier : wanted;
+            return AudioRank(a, effectiveWanted);
+        }
+        return AudioRank(a, wanted);
+    }
+
+    /// <summary>从候选音轨中按精确 id / 档位优先级（同分取更高码率）选出最佳一条。</summary>
+    internal static AudioCandidate? SelectAudioCandidate(
+        IReadOnlyList<AudioCandidate> audioCandidates, AudioTier wanted, int? preferredAudioId = null)
+    {
+        AudioCandidate? bestAudio = null;
+        var bestRank = int.MinValue;
+        foreach (var a in audioCandidates)
+        {
+            var rank = AudioRank(a, wanted, preferredAudioId);
+            if (rank == int.MinValue) continue;      // 这一档被指定档位排除了
+            if (bestAudio == null || rank > bestRank ||
+                (rank == bestRank && a.Bandwidth > bestAudio.Bandwidth))
+            {
+                bestAudio = a;
+                bestRank = rank;
+            }
+        }
+        // 指定档位一个都没命中(比如选了无损但这条视频没有无损): 退回到"最接近"的可用档,
+        // 绝不落到"没有音轨"这条路上。
+        if (bestAudio == null)
+        {
+            foreach (var a in audioCandidates)
+                if (bestAudio == null || a.Bandwidth > bestAudio.Bandwidth)
+                    bestAudio = a;
+        }
+        return bestAudio;
+    }
+
+    /// <summary>判断 DASH 请求是否需要升级 fnval 至 4048 以拉取无损/杜比音轨节点。</summary>
+    internal static bool ShouldRequestHighQualityDashStreams(
+        bool preferHighQualityAudio, int qn, AudioTier? audioTier, int? preferredAudioId = null)
+    {
+        var isAuto = qn == QualityPreference.AutoQn;
+        return preferHighQualityAudio ||
+               qn >= 125 ||
+               isAuto ||
+               ShouldCollectHighQualityAudioNodes(preferHighQualityAudio, audioTier, preferredAudioId);
+    }
+
+    /// <summary>判断是否应跳过 ≤720P 的 durl 合流单流快路径（如显式指定音轨 id 时必须走 DASH）。</summary>
+    internal static bool ShouldBypassMuxedDurl(int qn, bool forceDash, int? preferredAudioId = null)
+        => qn == QualityPreference.AutoQn || qn > 64 || forceDash || preferredAudioId is > 0;
+
+    /// <summary>判断是否应把 dash.dolby.audio / dash.flac.audio 纳入候选音轨列表。</summary>
+    internal static bool ShouldCollectHighQualityAudioNodes(
+        bool preferHighQualityAudio, AudioTier? audioTier, int? preferredAudioId = null)
+        => preferHighQualityAudio ||
+           preferredAudioId is > 0 ||
+           (audioTier != null && AudioPreference.Normalize(audioTier.Value) != AudioTier.Auto);
 
     /// <summary>
     /// 把 dash.audio / dash.dolby.audio / dash.flac.audio 里的一段节点收进候选表。
@@ -432,11 +502,16 @@ public partial class ApiClient
     /// 而 DASH 是 fMP4 分片, 从第一片就能起播, 与时长无关。预览只输出 480×270 软解画面, 360P 分片够用。
     /// 默认 false, 不影响播放器既有的取流策略。
     /// </param>
+    /// <param name="preferredAudioId">
+    /// 播放器内显式选中的精确音轨 id（例如 30250 杜比全景声 / 30251 Hi-Res 无损 / 30280 等）。
+    /// 非 null 且 &gt; 0 时：跳过 durl 单流、将 DASH fnval 升级至 4048 并采集杜比/无损节点，
+    /// 选轨时优先精确命中该 id；未命中时按对应档位降级，不破坏既有 <paramref name="audioTier"/> 调用点。
+    /// </param>
     public async Task<(bool ok, string? err, string? url, List<string> backups, long durationMs,
         List<(int qn, string label)> qualities, int actualQn, string? audioUrl, DashStreams? remux,
         long lastPlayMs, long lastPlayCid, List<int> audioIds, int actualAudioId)>
         GetPlayUrlAsync(string bvid, long cid, int qn = 80, AudioTier? audioTier = null,
-            bool needFullQualityMenu = false, bool forceDash = false)
+            bool needFullQualityMenu = false, bool forceDash = false, int? preferredAudioId = null)
     {
         var qualities = new List<(int qn, string label)>();
         try
@@ -444,11 +519,9 @@ public partial class ApiClient
             await EnsureBuvidAsync();
 
             // DASH 请求始终携带 HDR(64) 与杜比视界(512) 能力位（16|64|512=592），
-            // 高音质/显式音轨或高档位请求升级至 4048 以拉取无损/杜比音轨。
-            var isAuto = qn == QualityPreference.AutoQn;
-            var wantHighQualityStreams = Svc.Settings.PreferHighQualityAudio ||
-                qn >= 125 || isAuto ||
-                (audioTier != null && AudioPreference.Normalize(audioTier ?? AudioTier.Auto) != AudioTier.Auto);
+            // 高音质/显式音轨（含 preferredAudioId）或高档位请求升级至 4048 以拉取无损/杜比音轨。
+            var wantHighQualityStreams = ShouldRequestHighQualityDashStreams(
+                Svc.Settings.PreferHighQualityAudio, qn, audioTier, preferredAudioId);
 
             // durl 合流单流按需优先(仅 ≤720P)。
             //
@@ -464,7 +537,7 @@ public partial class ApiClient
             //      首次加载用 FetchDashQualityCatalogAsync 并行补一份完整目录, 切档靠播放器合并旧列表(QualityMenuPolicy)。
             //   ② AutoQn(=0) 不是最低画质, 而是"自动(最高可用)"(见 QualityPreference)。
             //      判"是否 ≤720P"必须先排除它 —— 直接写 `qn <= 64` 会把 0 也吃进去, 默认就落进 durl 那条路。
-            if (!isAuto && qn <= 64 && !forceDash)
+            if (!ShouldBypassMuxedDurl(qn, forceDash, preferredAudioId))
             {
                 // 目录请求与 durl 并行: 只在首次加载(needFullQualityMenu)时发,
                 // 起播延迟取两者较慢的那个, 而不是两次请求相加。失败返回空表, 下面回退
@@ -654,8 +727,8 @@ public partial class ApiClient
                 // 关闭「优先高音质音轨」时只看 dash.audio。
                 // 但在播放器里明确指定了音质档位时, 必须把高音质节点也收进来 ——
                 // 否则"选无损"永远只能拿到 192K, 按钮点了等于没点。
-                var wantHighQuality = Svc.Settings.PreferHighQualityAudio ||
-                                      (audioTier != null && AudioPreference.Normalize(audioTier ?? AudioTier.Auto) != AudioTier.Auto);
+                var wantHighQuality = ShouldCollectHighQualityAudioNodes(
+                    Svc.Settings.PreferHighQualityAudio, audioTier, preferredAudioId);
                 var audioCandidates = new List<AudioCandidate>();
                 if (dash.TryGetProperty("audio", out var audios))
                     CollectAudioCandidates(audioCandidates, audios, fromFlac: false, fromDolby: false);
@@ -679,34 +752,18 @@ public partial class ApiClient
                     // 可选音轨 id 列表(从高到低, 去重) —— 播放器的音质弹层用它决定哪些档可点。
                     foreach (var a in audioCandidates)
                         if (a.Id > 0 && !audioIds.Contains(a.Id)) audioIds.Add(a.Id);
-                    audioIds.Sort((a, b) => AudioPreference.LevelOf(b).CompareTo(AudioPreference.LevelOf(a)));
+                    audioIds.Sort((a, b) =>
+                    {
+                        var cmp = AudioPreference.LevelOf(b).CompareTo(AudioPreference.LevelOf(a));
+                        return cmp != 0 ? cmp : b.CompareTo(a);
+                    });
 
-                    // 选轨: 指定档位时按"精确命中 → 不高于它的最高可用档 → 最低的更高档"降级;
+                    // 选轨: 指定 preferredAudioId / audioTier 时优先精确命中并按规则降级;
                     // 自动档则按 Hi-Res > 杜比 > 192K > 132K > 64K; 同档再比带宽。
                     // 音轨虽然只有 0.1~1.5Mbps, 但 DASH 是靠 input-slave 挂进来的:
                     // 它拉不动会连累整个 input 的起播与跳转(见 DashRemuxer 里"音轨 EOF 拖垮 input")。
                     var wanted = AudioPreference.Normalize(audioTier ?? AudioTier.Auto);
-                    AudioCandidate? bestAudio = null;
-                    var bestRank = int.MinValue;
-                    foreach (var a in audioCandidates)
-                    {
-                        var rank = AudioRank(a, wanted);
-                        if (rank == int.MinValue) continue;      // 这一档被指定档位排除了
-                        if (bestAudio == null || rank > bestRank ||
-                            (rank == bestRank && a.Bandwidth > bestAudio.Bandwidth))
-                        {
-                            bestAudio = a;
-                            bestRank = rank;
-                        }
-                    }
-                    // 指定档位一个都没命中(比如选了无损但这条视频没有无损): 退回到"最接近"的可用档,
-                    // 绝不落到"没有音轨"这条路上。
-                    if (bestAudio == null)
-                    {
-                        foreach (var a in audioCandidates)
-                            if (bestAudio == null || a.Bandwidth > bestAudio.Bandwidth)
-                                bestAudio = a;
-                    }
+                    var bestAudio = SelectAudioCandidate(audioCandidates, wanted, preferredAudioId);
 
                     if (bestAudio != null && bestAudio.Urls.Count > 0)
                     {
@@ -719,7 +776,7 @@ public partial class ApiClient
                         System.Diagnostics.Trace.WriteLine(
                             $"[AudioPick] id={bestAudio.Id} bw={bestAudio.Bandwidth} " +
                             $"codecs={bestAudio.Codecs} flac={bestAudio.FromFlac} dolby={bestAudio.FromDolby} " +
-                            $"want={wanted}");
+                            $"want={wanted} prefId={preferredAudioId}");
                     }
                 }
 

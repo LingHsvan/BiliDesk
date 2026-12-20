@@ -86,6 +86,7 @@ public partial class PlayerWindow : FluentWindow
         // 同时右缘对齐: Placement=Top 默认左缘对齐, 这几个弹层在控制栏右段, 左对齐偏丑;
         // Opened 时量出宽度差做负偏移, 弹层右缘与按钮右缘平齐。
         QualityPopup.PlacementTarget = BtnQuality;
+        AudioTrackPopup.PlacementTarget = BtnAudioTrack;
         DanmakuAreaPopup.PlacementTarget = BtnDanmakuArea;
         // 倍速弹层: 与清晰度弹层同款, 右缘对齐 SpeedBtn。
         SpeedPopup.PlacementTarget = SpeedBtn;
@@ -97,6 +98,13 @@ public partial class PlayerWindow : FluentWindow
         QualityPopup.Opened += (_, _) => Dispatcher.BeginInvoke(
             System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
                 RightAlignPopup(QualityPopup, BtnQuality)));
+        AudioTrackPopup.Opened += (_, _) =>
+        {
+            UpdateAudioRouteStatusText();
+            Dispatcher.BeginInvoke(
+                System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
+                    RightAlignPopup(AudioTrackPopup, BtnAudioTrack)));
+        };
         DanmakuAreaPopup.Opened += (_, _) => Dispatcher.BeginInvoke(
             System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
                 RightAlignPopup(DanmakuAreaPopup, BtnDanmakuArea)));
@@ -126,6 +134,7 @@ public partial class PlayerWindow : FluentWindow
         // Click 到达时 IsOpen 恒为 false —— 无条件置 true / 取反 IsOpen 都会一律展开。
         // 两层防线的接线见 HookPopupToggle。
         HookPopupToggle(QualityPopup, BtnQuality);
+        HookPopupToggle(AudioTrackPopup, BtnAudioTrack);
         HookPopupToggle(DanmakuAreaPopup, BtnDanmakuArea);
         HookPopupToggle(SpeedPopup, SpeedBtn);
         HookPopupToggle(SubtitlePopup, BtnSubtitle);

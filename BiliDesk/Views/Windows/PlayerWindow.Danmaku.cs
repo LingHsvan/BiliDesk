@@ -773,6 +773,7 @@ public partial class PlayerWindow : FluentWindow
                 return false;
         }
         if (QualityPopup != null && QualityPopup.IsOpen) return false;
+        if (AudioTrackPopup != null && AudioTrackPopup.IsOpen) return false;
         if (DanmakuAreaPopup != null && DanmakuAreaPopup.IsOpen) return false;
         if (SpeedPopup != null && SpeedPopup.IsOpen) return false;
         if (SubtitlePopup != null && SubtitlePopup.IsOpen) return false;   // 字幕弹层开着别藏

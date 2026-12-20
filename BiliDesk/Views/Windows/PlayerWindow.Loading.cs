@@ -21,6 +21,7 @@ using BiliDesk.Helpers;
 using BiliDesk.Models;
 using BiliDesk.Services;
 using BiliDesk.Services.Playback;
+using BiliDesk.Services.Playback.Audio;
 using BiliDesk.Views.Controls;
 
 namespace BiliDesk.Views;
@@ -744,6 +745,8 @@ public partial class PlayerWindow : FluentWindow
             // 否则按钮/弹层里还挂着上一条点播视频的档位。
             _qualities.Clear();
             FillQualityMenu(0);
+            _audioIds.Clear();
+            FillAudioTrackMenu(0);
             // 取流成功后会按 g_qn_desc 填入真实档位; 这一句只是"还没拿到时"的占位。
             if (QualityText != null) QualityText.Text = "直播";
             if (CommentHint != null) CommentHint.Text = "直播没有评论区";
@@ -988,6 +991,10 @@ public partial class PlayerWindow : FluentWindow
         // LabelOf("自动 (最高可用)"), 会把控制栏那个小按钮撑宽。
         _qualities.Clear();
         QualityList?.Items.Clear();
+        _preferredAudioId = 0;
+        _audioIds.Clear();
+        if (AudioTrackPopup != null) AudioTrackPopup.IsOpen = false;
+        FillAudioTrackMenu(0);
         _danmaku.Clear();
         _danmakuRaw.Clear();
         // 本机发出去的弹幕属于"上一条视频": 不清的话, 新片的同一时间点会冒出上一片的"我"弹幕
@@ -1364,7 +1371,7 @@ public partial class PlayerWindow : FluentWindow
         nameof(_listenAudioUrl), nameof(_listenResumeMs), nameof(_listenWaveTick),
         nameof(_listenSeeking), nameof(_listenProgressStartValue), nameof(_listenProgressUpdating), nameof(_listenLyricLastText),
         nameof(_listenCoverGen), nameof(_loadedListenCoverUrl),
-        nameof(_lastPlayUrl), nameof(_lastAudioUrl), nameof(_currentAudioId), nameof(_currentAudioCodecs),   // 出错诊断与音频路由元数据
+        nameof(_lastPlayUrl), nameof(_lastAudioUrl), nameof(_currentAudioId), nameof(_currentAudioCodecs), nameof(_preferredAudioId),   // 出错诊断与音频路由/选轨元数据
         // 字幕: 轨道/时间轴/开关态/延迟/加载标志全部属于"这一片" ——
         // 换片后必须重取, 留着上一条的时间轴会把 A 视频的字幕打在 B 视频画面上。
         // _subtitleLan 与 _subtitleDelayMs 也在清单里: 前者的持久偏好存在
@@ -1456,7 +1463,7 @@ public partial class PlayerWindow : FluentWindow
         // UP 主粉丝/获赞代次: 与头像同一类, 换片源时 +1, 挡掉慢到的 card 响应。
         nameof(_upStatsGen),
         // 界面交互态
-        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_updatingSlider),
+        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
         nameof(_commentsLoaded), nameof(_postingComment), nameof(_longPressFired),
         // 长按快进的状态与 _longPressFired 同类(都是"这一次手势"的瞬时态): 换片必须复位。
         // _rateBeforeFastForward 也登记在这里 —— 它决定"松手恢复到几倍速",
@@ -1565,6 +1572,7 @@ public partial class PlayerWindow : FluentWindow
         // 每次 PlayMedia 会显式复位节流游标, 不随换片清单清。
         nameof(_engineCreationFailed), nameof(_engineCreationError), nameof(_enginePauseObserved), nameof(_enginePlayingObserved),
         nameof(_engineLastTimeDispatchTick), nameof(_engineLastDispatchedMs), nameof(_engineLastDurationMs),
+        nameof(_engineLastAudioRouteStatus),
         // 倍速弹层/窗口几何记忆的窗口级状态
         nameof(_fillingSpeedMenu),   // 填充倍速列表时抑制 SelectionChanged, 纯 UI 瞬时闸
         nameof(_hasNormalPlacement), nameof(_placementSettling), nameof(_hasPlacementSettleSample), // 常规几何快照与稳定期
@@ -1692,6 +1700,7 @@ public partial class PlayerWindow : FluentWindow
         // 控制栏的窄窗形态: 挂在视频区宽度上, 与片源无关, 换片不该把它弹回宽窗形态
         // (否则换一条视频的瞬间胶囊会先撑开再收起, 闪一下)。
         nameof(_chaptersCompact),
+        nameof(_controlBarCompact),
         // 填充章节弹层时抑制 SelectionChanged: 与 _fillingSpeedMenu 同款纯 UI 瞬时闸,
         // 由 FillChapterMenu 的 finally 收尾, 与片源无关。
         nameof(_fillingChapterMenu),
@@ -1806,6 +1815,8 @@ public partial class PlayerWindow : FluentWindow
             // 本地文件没有清晰度可选, 清空菜单避免显示上一条视频的清晰度
             _qualities.Clear();
             FillQualityMenu(0);
+            _audioIds.Clear();
+            FillAudioTrackMenu(0);
             if (QualityText != null) QualityText.Text = "本地";
 
             // 分轨任务: 视频与音频是两个文件, 用 :input-slave 挂起来(与在线 DASH 双流同一条路)。
@@ -2169,7 +2180,7 @@ public partial class PlayerWindow : FluentWindow
             SetLoadingText("正在获取播放地址…");
             // 默认请求 1080P(qn=80), B 站会按登录态/大会员返回实际可用的清晰度
             var (playOk, playErr, main, backups, durMs, qualities, actualQn, audioUrl, remux,
-                 lastPlayMs, lastPlayCid, _, actualAudioId) =
+                 lastPlayMs, lastPlayCid, audioIds, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, _currentQn,
                     Svc.Settings.PreferredAudioTier, needFullQualityMenu: true);
             tPlayUrl = sw.ElapsedMilliseconds;
@@ -2196,8 +2207,10 @@ public partial class PlayerWindow : FluentWindow
             _qualities.Clear();
             _qualities.AddRange(mergedQualities);
             FillQualityMenu(actualQn);
-            // 音质: 播放器不提供切换入口, 音轨偏好只在设置页选;
-            // 取流时仍然把偏好带过去(见 GetPlayUrlAsync 的 PreferredAudioTier 参数)。
+            var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
+            _audioIds.Clear();
+            _audioIds.AddRange(mergedAudioIds);
+            FillAudioTrackMenu(actualAudioId);
 
             // ---- 续播: 本机记录优先, 没有本机记录时用 playurl 返回的 B 站云端进度 ----
             // 进度选择放在"取流成功"之后、起播之前: 这时 durMs 已知道, 可以过滤掉
@@ -2217,8 +2230,14 @@ public partial class PlayerWindow : FluentWindow
             // 用解析后的 _currentCid 判定: 链接 ?p=2 时 cid 形参是 0, 按形参判会把第 2 个 P
             // 误当成首 P 去命中缓存。
             var isFirstPage = _currentCid == detail.Cid;
-            var local = isFirstPage ? ShortVideoCache.TryGet(_currentBvid, actualQn) : null;
-            if (local == null && isFirstPage && ShortVideoCache.WorthCaching(remux))
+            var isDolbyTrack = AudioSinkRouter.IsDolbyEac3(new AudioRouteRequest
+            {
+                AudioTrackId = actualAudioId,
+                AudioCodecs = _currentAudioCodecs,
+            });
+            // 杜比全景声需保持音视频分离源以触发三路音频路由，跳过本地合流单文件缓存
+            var local = isFirstPage && !isDolbyTrack ? ShortVideoCache.TryGet(_currentBvid, actualQn) : null;
+            if (local == null && isFirstPage && !isDolbyTrack && ShortVideoCache.WorthCaching(remux))
                 local = await PrepareShortVideoAsync(remux!, actualQn);
             tRemux = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;

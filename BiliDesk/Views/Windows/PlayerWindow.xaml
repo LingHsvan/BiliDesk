@@ -2680,6 +2680,7 @@
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
 
                                             <!-- 播放/暂停。Content 由代码替换(见 UpdatePlayButton):
@@ -3033,7 +3034,33 @@
                                                 </Border>
                                             </Popup>
 
-                                            <Border x:Name="ControlBarSep2" Grid.Column="10"
+                                            <!-- 音轨: 仅 DASH 点播且返回可用音轨列表时显示(直播/纯本地单文件/无音轨自动隐藏),
+                                                 弹层底部同步展示当前实际音频路由状态。 -->
+                                            <Button Grid.Column="10" x:Name="BtnAudioTrack" Style="{StaticResource PlayerGhostTextBtn}"
+                                                    Margin="2,0,0,0" Visibility="Collapsed"
+                                                    Click="OnAudioTrackClick" ToolTip="切换音轨">
+                                                <TextBlock x:Name="AudioTrackText" Text="音轨" Foreground="{DynamicResource PlayerChromeTextPrimaryBrush}" />
+                                            </Button>
+                                            <Popup x:Name="AudioTrackPopup"
+                                                   Placement="Top" StaysOpen="False" AllowsTransparency="True"
+                                                   PopupAnimation="Fade">
+                                                <Border Style="{StaticResource PlayerGlassPopupStyle}" MinWidth="170">
+                                                    <StackPanel>
+                                                        <ListBox x:Name="AudioTrackList" Background="Transparent"
+                                                                 BorderThickness="0" Foreground="{DynamicResource PlayerChromeTextPrimaryBrush}"
+                                                                 ItemContainerStyle="{StaticResource PlayerPopupItemStyle}"
+                                                                 SelectionChanged="OnAudioTrackSelected">
+                                                        </ListBox>
+                                                        <Border Height="1" Background="{DynamicResource PlayerChromeDividerBrush}" Margin="6,4" />
+                                                        <TextBlock x:Name="AudioRouteStatusText" Text="当前路由：待初始化"
+                                                                   Foreground="{DynamicResource PlayerChromeTextTertiaryBrush}"
+                                                                   FontSize="{DynamicResource Fs110}" LineHeight="{DynamicResource Lh170}"
+                                                                   Margin="8,2,8,4" TextWrapping="Wrap" MaxWidth="220" />
+                                                    </StackPanel>
+                                                </Border>
+                                            </Popup>
+
+                                            <Border x:Name="ControlBarSep2" Grid.Column="11"
                                                     Width="1" Height="16" Background="{DynamicResource PlayerChromeDividerBrush}"
                                                     Margin="7,0,7,0" VerticalAlignment="Center" />
 
@@ -3041,7 +3068,7 @@
                                                  字形与提示由 UpdateFullscreenButton 按 _isFullscreen 切换:
                                                  常规 = E740(向外双箭头, "进入全屏"); 全屏 = E73F(向内双箭头, "退出全屏")。
                                                  同一个按钮点两下是进出, 字形不变的话用户看不出再点会怎样。 -->
-                                            <Button Grid.Column="11" x:Name="BtnFullscreen2" Style="{StaticResource PlayerIconBtn}"
+                                            <Button Grid.Column="12" x:Name="BtnFullscreen2" Style="{StaticResource PlayerIconBtn}"
                                                     Click="OnFullscreenClick" ToolTip="全屏 (F)">
                                                 <TextBlock x:Name="FullscreenGlyph" Text="&#xE740;"
                                                            FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"

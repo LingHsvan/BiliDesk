@@ -325,6 +325,7 @@ public partial class PlayerWindow
     private long _engineLastTimeDispatchTick;
     private long _engineLastDispatchedMs = -1;
     private long _engineLastDurationMs = -1;
+    private string? _engineLastAudioRouteStatus;
     private bool _enginePauseObserved;
     private bool _enginePlayingObserved;
 
@@ -337,6 +338,7 @@ public partial class PlayerWindow
         bool dispatchPlayingChanged = false;
         long dispatchDurationMs = -1;
         long dispatchTimeMs = -1;
+        string? dispatchAudioRouteStatus = null;
         var epoch = _mediaEpoch;
 
         lock (_engineTrackingLock)
@@ -376,6 +378,20 @@ public partial class PlayerWindow
                     dispatchTimeMs = ms;
                 }
             }
+
+            var routeStatus = AudioTrackMenuPolicy.FormatRouteStatus(
+                snap.ActiveAudioRoute, snap.AudioRouteBadge, snap.CurrentAo);
+            if (!string.Equals(routeStatus, _engineLastAudioRouteStatus, StringComparison.Ordinal))
+            {
+                _engineLastAudioRouteStatus = routeStatus;
+                dispatchAudioRouteStatus = routeStatus;
+            }
+        }
+
+        if (dispatchAudioRouteStatus != null)
+        {
+            var statusText = dispatchAudioRouteStatus;
+            try { Dispatcher.BeginInvoke(new Action(() => ApplyAudioRouteStatusText(statusText, epoch))); } catch { }
         }
 
         if (dispatchPaused)
@@ -405,6 +421,7 @@ public partial class PlayerWindow
             _engineLastTimeDispatchTick = 0;
             _engineLastDispatchedMs = -1;
             _engineLastDurationMs = -1;
+            _engineLastAudioRouteStatus = null;
             _enginePauseObserved = false;
             _enginePlayingObserved = false;
         }
