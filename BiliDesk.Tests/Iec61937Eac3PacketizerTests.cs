@@ -167,4 +167,57 @@ public class Iec61937Eac3PacketizerTests
         Assert.False(WaveFormatExtensibleIec61937.TryCreateForEac3(32_000, 6, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos, out _));
         Assert.False(WaveFormatExtensibleIec61937.TryCreateForEac3(96_000, 6, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlus, out _));
     }
+
+    [Theory]
+    [InlineData(8, 0x40)]
+    [InlineData(8, 0x7F)]
+    [InlineData(10, 0x40)]
+    [InlineData(10, 0x7F)]
+    public void StandardAc3_Byte2HighBits01_NotMisreadAsDependentSubstream(int bsid, byte crc1HighByte)
+    {
+        var pkt = new Iec61937Eac3Packetizer();
+        var ac3 = MakeEac3Frame(bsid: bsid, fscod: 0, numblkscod: 0, strmtyp: 0, length: 16);
+        ac3[2] = crc1HighByte; // 标准 AC-3 字节 2 为 crc1，高两位为 01 时严禁误判为 strmtyp == 1
+
+        Assert.True(pkt.PushPacket(ac3, ptsTicks: 1234, out var burst));
+        Assert.Equal(16, burst.PayloadBytes);
+        Assert.Equal(1234, burst.PtsTicks);
+        Assert.Equal(0, pkt.BufferedBytes);
+    }
+
+    [Fact]
+    public void TrailingDependentSubstream_SwitchesToDeferredFlush_WithoutPrependingToNextFrame()
+    {
+        var pkt = new Iec61937Eac3Packetizer();
+        var indep1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x10);
+        var dep1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 1, length: 8, seed: 0x20);
+        var indep2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x30);
+        var dep2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 1, length: 8, seed: 0x40);
+        var indep3 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x50);
+
+        // 首帧独立输出，随后孤立尾随 dep1 触发延迟模式且不得拼入 indep2 头部
+        Assert.True(pkt.PushPacket(indep1, ptsTicks: 100, out var b1));
+        Assert.Equal(12, b1.PayloadBytes);
+
+        Assert.False(pkt.PushPacket(dep1, ptsTicks: 100, out _));
+        Assert.Equal(0, pkt.BufferedBytes);
+
+        // 延迟模式下 indep2 + dep2 须合并为一组，并在 indep3 到达时输出
+        Assert.False(pkt.PushPacket(indep2, ptsTicks: 200, out _));
+        Assert.False(pkt.PushPacket(dep2, ptsTicks: 200, out _));
+        Assert.True(pkt.PushPacket(indep3, ptsTicks: 300, out var b2));
+        Assert.Equal(20, b2.PayloadBytes);
+        Assert.Equal(200, b2.PtsTicks);
+        // 验证 b2 载荷首字节来自 indep2 (0x0B, 0x77 swap -> 0x77, 0x0B)，字节 2/3 来自 indep2 而非 dep1
+        Assert.Equal(indep2[1], b2.Data[8]);
+        Assert.Equal(indep2[0], b2.Data[9]);
+        Assert.Equal(indep2[3], b2.Data[10]);
+        Assert.Equal(indep2[2], b2.Data[11]);
+
+        // 流结束可由 TryFlush 排空尾组 indep3
+        Assert.True(pkt.TryFlush(out var b3));
+        Assert.Equal(12, b3.PayloadBytes);
+        Assert.Equal(300, b3.PtsTicks);
+        Assert.False(pkt.TryFlush(out _));
+    }
 }
