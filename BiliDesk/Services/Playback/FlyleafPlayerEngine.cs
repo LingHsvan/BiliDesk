@@ -255,7 +255,30 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 SafeLog($"[audio-route] {decision.FallbackReason}");
 
             IAudioSinkBackend? activatedBackend = null;
-            if (decision.Route == AudioRouteKind.WinRtDolbyAtmos && source.HasSeparateAudio)
+            if (decision.Route == AudioRouteKind.WasapiExclusivePassthrough)
+            {
+                var wasapi = new WasapiExclusiveDolbyBackend();
+                wasapi.Faulted += OnExternalBackendFaulted;
+                var ok = wasapi.StartAsync(routeRequest, ct).GetAwaiter().GetResult();
+                if (ok && !_disposed && version == Volatile.Read(ref _loadVersion))
+                {
+                    activatedBackend = wasapi;
+                    _externalBackend = wasapi;
+                    _activeRouteKind = AudioRouteKind.WasapiExclusivePassthrough;
+                    SetRawAudioPacketTap(wasapi.OnRawAudioPacket, wasapi.OnRawAudioFlushed);
+                    ExternalAudioClock = wasapi.Clock;
+                    SetAudioRouteState("Dolby Passthrough (WASAPI)", decision.StatusBadge);
+                }
+                else
+                {
+                    wasapi.Faulted -= OnExternalBackendFaulted;
+                    wasapi.Dispose();
+                    SafeLog("[audio-route] WASAPI 独占直通启动失败，尝试降级至路由 B/A");
+                    decision = _audioRouter.Decide(routeRequest with { PassthroughEnabled = false });
+                }
+            }
+
+            if (activatedBackend == null && decision.Route == AudioRouteKind.WinRtDolbyAtmos && source.HasSeparateAudio)
             {
                 var winrt = new WinRtDolbyAudioBackend();
                 winrt.Faulted += OnExternalBackendFaulted;
@@ -283,9 +306,10 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 SetAudioRouteState("XAudio2", decision.StatusBadge == "XAudio2" ? null : decision.StatusBadge);
             }
 
-            bool externalAudio = activatedBackend != null || _externalAudioClock is { IsActive: true };
+            bool isRouteB = _activeRouteKind == AudioRouteKind.WinRtDolbyAtmos;
+            bool needFlyleafAudio = !isRouteB;
 
-            var openDefaultAudio = !source.HasSeparateAudio && !externalAudio;
+            var openDefaultAudio = !source.HasSeparateAudio && needFlyleafAudio;
             var openArgs = _player.Open(
                 source.VideoUrl,
                 defaultPlaylistItem: true,
@@ -307,7 +331,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 return;
             }
 
-            if (source.HasSeparateAudio && !externalAudio)
+            if (source.HasSeparateAudio && needFlyleafAudio)
             {
                 var effRef = string.IsNullOrWhiteSpace(options.Referrer)
                     ? FlyleafOptionsBuilder.DefaultReferrer

@@ -13,8 +13,7 @@ public sealed class SystemAudioRouteProbe : IAudioRouteProbe
 
     public WasapiProbeResult ProbeWasapiExclusive(int sampleRate)
     {
-        // M5 将在此处调用 WasapiExclusiveProbe.Probe(sampleRate)
-        return new WasapiProbeResult(false, Guid.Empty, "WASAPI 独占直通尚未初始化");
+        return WasapiExclusiveProbe.Probe(sampleRate);
     }
 
     public WinRtDolbyProbeResult ProbeWinRtDolbyAtmos()
