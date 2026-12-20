@@ -80,7 +80,9 @@
   <ItemGroup>
     <!-- 原生 FFmpeg 动态库（Flyleaf.FFmpeg.ABI 仅包含托管绑定，不携带原生 DLL）：
          将 DLL 放入 BiliDesk\FFmpeg\win-x64\ 或 BiliDesk\FFmpeg\ 后，构建与发布会自动复制到输出目录。
+         先移除 SDK 默认纳入的 None 项，避免 EnableDefaultNoneItems=true 产生重复项或 NETSDK1152。
          ExcludeFromSingleFile=true 确保单文件便携版仍以独立文件输出到 FFmpeg\ 目录供 FlyleafBootstrap 加载。 -->
+    <None Remove="FFmpeg\**\*.dll" />
     <None Include="FFmpeg\win-x64\*.dll" Condition="Exists('FFmpeg\win-x64')">
       <Link>FFmpeg\win-x64\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
