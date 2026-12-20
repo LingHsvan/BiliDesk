@@ -19,6 +19,9 @@ public partial class PlayerWindow
     /// <summary>引擎创建失败：不再反复重试。</summary>
     private bool _engineCreationFailed;
 
+    /// <summary>引擎创建失败时的异常，用于统一格式化 UI 失败提示。</summary>
+    private Exception? _engineCreationError;
+
     /// <summary>宿主窗口尚未就绪时先挂起的起播请求；窗口 Loaded 后兑现。</summary>
     private PlaybackRequest? _pendingPlay;
 
@@ -233,6 +236,7 @@ public partial class PlayerWindow
         catch (Exception ex)
         {
             _engineCreationFailed = true;
+            _engineCreationError = ex;
             WritePlayerDebug($"[flyleaf] engine init failed: {ex}\n");
             return null;
         }
@@ -267,7 +271,7 @@ public partial class PlayerWindow
         if (_closing) return;
         if (EnsurePlayerEngine() == null)
         {
-            ShowFail("播放器初始化失败");
+            ShowFail(FlyleafBootstrap.FormatEngineInitFailureMessage(_engineCreationError));
             return;
         }
         PlayMedia(pending);

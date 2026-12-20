@@ -382,4 +382,115 @@ public class FlyleafPlaybackContractTests
     {
         Assert.Equal(expectedAction, FlyleafPlayerEngine.ResolveSetAudioTrackAction(routeKind, externalActive, trackId).ToString());
     }
+
+    [Fact]
+    public void FormatEngineInitFailureMessage_ReturnsActionableFFmpegMessage_ForFFmpegErrors()
+    {
+        var direct = new Exception("Loading FFmpeg libraries ':FFmpeg' failed");
+        Assert.Equal(
+            FlyleafBootstrap.FFmpegMissingErrorMessage,
+            FlyleafBootstrap.FormatEngineInitFailureMessage(direct, null));
+
+        var wrapped = new InvalidOperationException(
+            "Flyleaf 引擎初始化失败：初始化中断",
+            new FileNotFoundException("Loading FFmpeg libraries 'C:\\app\\FFmpeg\\win-x64' failed: missing avcodec*.dll"));
+        Assert.Equal(
+            FlyleafBootstrap.FFmpegMissingErrorMessage,
+            FlyleafBootstrap.FormatEngineInitFailureMessage(wrapped, null));
+
+        Assert.Equal(
+            FlyleafBootstrap.FFmpegMissingErrorMessage,
+            FlyleafBootstrap.FormatEngineInitFailureMessage(null, direct));
+
+        var aggregate = new AggregateException(
+            new InvalidOperationException("其它错误"),
+            new Exception("loading ffmpeg libraries 'FFmpeg' failed"));
+        Assert.Equal(
+            FlyleafBootstrap.FFmpegMissingErrorMessage,
+            FlyleafBootstrap.FormatEngineInitFailureMessage(aggregate, null));
+    }
+
+    [Fact]
+    public void FormatEngineInitFailureMessage_ReturnsConciseReason_ForGeneralException()
+    {
+        var plain = new InvalidOperationException("DirectX 设备创建失败");
+        Assert.Equal(
+            "播放器初始化失败：DirectX 设备创建失败",
+            FlyleafBootstrap.FormatEngineInitFailureMessage(plain, null));
+
+        var prefixed = new InvalidOperationException("Flyleaf 引擎初始化失败：SwapChain 初始化失败");
+        Assert.Equal(
+            "播放器初始化失败：SwapChain 初始化失败",
+            FlyleafBootstrap.FormatEngineInitFailureMessage(prefixed, null));
+
+        var multiline = new InvalidOperationException("  第一行原因  \r\n第二行堆栈信息");
+        Assert.Equal(
+            "播放器初始化失败：第一行原因",
+            FlyleafBootstrap.FormatEngineInitFailureMessage(multiline, null));
+
+        var blankOuter = new InvalidOperationException("   ", new Exception("内层根因"));
+        Assert.Equal(
+            "播放器初始化失败：内层根因",
+            FlyleafBootstrap.FormatEngineInitFailureMessage(blankOuter, null));
+
+        var overlyLong = new InvalidOperationException(new string('A', 240));
+        var formattedLong = FlyleafBootstrap.FormatEngineInitFailureMessage(overlyLong, null);
+        Assert.Equal($"播放器初始化失败：{new string('A', 200)}…", formattedLong);
+    }
+
+    [Fact]
+    public void FormatEngineInitFailureMessage_ReturnsDefaultMessage_ForNullException()
+    {
+        Assert.Equal(
+            FlyleafBootstrap.DefaultEngineInitErrorMessage,
+            FlyleafBootstrap.FormatEngineInitFailureMessage(null, null));
+        Assert.Equal(
+            FlyleafBootstrap.DefaultEngineInitErrorMessage,
+            FlyleafBootstrap.FormatEngineInitFailureMessage(null));
+    }
+
+    [Fact]
+    public void ProbeFFmpegRuntime_ReportsMissingDirectoryAndCoreLibraries()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "bilidesk-ffmpeg-probe-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var nestedBase = Path.Combine(tempRoot, "bin", "Release");
+            Directory.CreateDirectory(nestedBase);
+
+            // 1) 无任何 FFmpeg 目录
+            var (missingDir, allMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(":FFmpeg", nestedBase);
+            Assert.Null(missingDir);
+            Assert.Equal(
+                ["avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll"],
+                allMissing);
+
+            // 2) 上级存在空 FFmpeg 目录 -> 命中目录但缺失全部 5 个核心库
+            var parentFfmpeg = Path.Combine(tempRoot, "FFmpeg");
+            Directory.CreateDirectory(parentFfmpeg);
+            var (emptyDir, emptyMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(":FFmpeg", nestedBase);
+            Assert.Equal(parentFfmpeg, emptyDir);
+            Assert.Equal(5, emptyMissing.Length);
+
+            // 3) 仅放部分 DLL -> 仅报告剩余缺失项
+            File.WriteAllBytes(Path.Combine(parentFfmpeg, "avcodec-61.dll"), []);
+            var (partialDir, partialMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(parentFfmpeg, nestedBase);
+            Assert.Equal(parentFfmpeg, partialDir);
+            Assert.Equal(
+                ["avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll"],
+                partialMissing);
+
+            // 4) 补齐全部 5 个核心 DLL -> 探测通过
+            foreach (var name in new[] { "avformat-61.dll", "avutil-59.dll", "swresample-5.dll", "swscale-8.dll" })
+                File.WriteAllBytes(Path.Combine(parentFfmpeg, name), []);
+
+            var (okDir, okMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(":FFmpeg", nestedBase);
+            Assert.Equal(parentFfmpeg, okDir);
+            Assert.Empty(okMissing);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

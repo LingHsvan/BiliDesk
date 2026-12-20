@@ -782,7 +782,8 @@ public partial class PlayerWindow : FluentWindow
             if (!PlayLiveStream(url, roomId))
             {
                 StopLiveDanmaku();
-                ShowFail("直播流播放失败, 可能已经下播");
+                if (!_engineCreationFailed)
+                    ShowFail("直播流播放失败, 可能已经下播");
             }
         }
         catch (Exception ex)
@@ -1562,7 +1563,7 @@ public partial class PlayerWindow : FluentWindow
         nameof(_runtimeRegistered),  // 注册计数, 生命周期是窗口而非片源
         // Flyleaf 引擎的窗口级状态(见 PlayerWindow.Engine.cs): 创建标记/事件节流游标都是窗口生命周期,
         // 每次 PlayMedia 会显式复位节流游标, 不随换片清单清。
-        nameof(_engineCreationFailed), nameof(_enginePauseObserved), nameof(_enginePlayingObserved),
+        nameof(_engineCreationFailed), nameof(_engineCreationError), nameof(_enginePauseObserved), nameof(_enginePlayingObserved),
         nameof(_engineLastTimeDispatchTick), nameof(_engineLastDispatchedMs), nameof(_engineLastDurationMs),
         // 倍速弹层/窗口几何记忆的窗口级状态
         nameof(_fillingSpeedMenu),   // 填充倍速列表时抑制 SelectionChanged, 纯 UI 瞬时闸
@@ -2366,7 +2367,11 @@ public partial class PlayerWindow : FluentWindow
             WritePlayerDebug($"[flyleaf] PlayMedia kind={request.Source.Kind} engine={engine != null} host=0x{(VideoView is FlyleafVideoView fvh ? fvh.HostHandle.ToInt64() : 0):X}\n");
             if (engine == null)
             {
-                if (_engineCreationFailed) return false;
+                if (_engineCreationFailed)
+                {
+                    ShowFail(FlyleafBootstrap.FormatEngineInitFailureMessage(_engineCreationError));
+                    return false;
+                }
                 _pendingPlay = request;
                 return true;
             }
@@ -2395,6 +2400,8 @@ public partial class PlayerWindow : FluentWindow
             {
                 _playWatch = null;
                 WritePlayerDebug($"[Play] flyleaf load 失败 kind={request.Source.Kind}\n");
+                if (!_closing)
+                    ShowFail("播放启动失败，请点击重试");
                 return false;
             }
             return true;
@@ -2403,6 +2410,13 @@ public partial class PlayerWindow : FluentWindow
         {
             _playWatch = null;
             WritePlayerDebug($"[Play] PlayMedia 异常: {ex}\n");
+            if (!_closing)
+            {
+                var msg = _engineCreationFailed || FlyleafBootstrap.IsFFmpegLoadFailure(ex)
+                    ? FlyleafBootstrap.FormatEngineInitFailureMessage(ex)
+                    : (string.IsNullOrWhiteSpace(ex.Message) ? "播放启动失败，请点击重试" : $"播放启动失败：{ex.Message}");
+                ShowFail(msg);
+            }
             return false;
         }
     }

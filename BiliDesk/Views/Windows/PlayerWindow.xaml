@@ -2025,9 +2025,12 @@
                                     <TextBlock Text="&#xE783;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                                FontSize="34" Foreground="{DynamicResource PlayerChromeTextTertiaryBrush}"
                                                HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="FailText" Text="播放器初始化失败" Margin="0,12,0,0"
+                                    <TextBlock x:Name="FailText" Text="播放器初始化失败" Margin="24,12,24,0"
+                                               MaxWidth="560" TextWrapping="Wrap" TextAlignment="Center"
+                                               HorizontalAlignment="Center"
                                                Foreground="{DynamicResource PlayerChromeTextTertiaryBrush}"
-                                               FontSize="{DynamicResource Fs130}" />
+                                               FontSize="{DynamicResource Fs130}"
+                                               LineHeight="{DynamicResource Lh200}" />
                                     <Button Content="重试" Style="{StaticResource AccentButtonStyle}"
                                             HorizontalAlignment="Center" Margin="0,16,0,0" Padding="24,7"
                                             Click="OnRetryClick" />
