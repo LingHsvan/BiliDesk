@@ -110,4 +110,18 @@ public class FlyleafPlaybackContractTests
     {
         Assert.Equal(expectedRebuffer, Player.ShouldRebufferOnLateVideo(vDistanceMs, isExternalClockActive));
     }
+
+    [Fact]
+    public void ExternalAudioSnapshotTracks_DisabledTrackReportsNo()
+    {
+        var (trackIds, audioTrackId) = FlyleafPlayerEngine.ResolveSnapshotAudioTracks(
+            externalActive: true,
+            flyleafTrackIds: Array.Empty<int>(),
+            flyleafAudioEnabled: false,
+            flyleafStreamIndex: -1,
+            externalTrackDisabled: true);
+
+        Assert.Equal([0], trackIds);
+        Assert.Equal("no", audioTrackId);
+    }
 }

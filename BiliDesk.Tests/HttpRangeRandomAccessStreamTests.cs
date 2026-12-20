@@ -182,4 +182,152 @@ public class HttpRangeRandomAccessStreamTests
             ex is OperationCanceledException or TaskCanceledException,
             $"预期取消异常，实际抛出 {ex.GetType().FullName}: {ex.Message}");
     }
+
+    private sealed class CustomResponseHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => responder(request, cancellationToken);
+    }
+
+    [Fact]
+    public async Task ParentDispose_DoesNotBreakActiveCloneStream()
+    {
+        var payload = MakePayload(16_384);
+        var handler = new ControlledRangeHandler(payload);
+
+        var parent = await HttpRangeRandomAccessStream.OpenAsync(
+            new Uri("https://cdn.example/dolby.m4s"),
+            "https://www.bilibili.com/",
+            "TestAgent/1.0",
+            chunkSize: 4096,
+            handler: handler);
+
+        using var clone = parent.CloneStream();
+        parent.Dispose();
+
+        clone.Seek(8192);
+        var buf = new Windows.Storage.Streams.Buffer(1024);
+        var readResult = await clone.ReadAsync(buf, 1024, InputStreamOptions.None).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1024u, readResult.Length);
+        Assert.Equal(payload.AsSpan(8192, 1024).ToArray(), readResult.ToArray());
+    }
+
+    [Fact]
+    public async Task OpenAsync_Rejects206WithWildcardTotalLength()
+    {
+        var handler = new CustomResponseHandler((_, _) =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+            {
+                Content = new ByteArrayContent(new byte[65536]),
+            };
+            resp.Content.Headers.ContentLength = 65536;
+            resp.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+            // Content-Range: bytes 0-65535/*（无总长）
+            resp.Content.Headers.TryAddWithoutValidation("Content-Range", "bytes 0-65535/*");
+            return Task.FromResult(resp);
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            HttpRangeRandomAccessStream.OpenAsync(
+                new Uri("https://cdn.example/dolby.m4s"),
+                "https://www.bilibili.com/",
+                "TestAgent/1.0",
+                handler: handler));
+    }
+
+    [Fact]
+    public async Task OpenAsync_Rejects200OkResponse()
+    {
+        var handler = new CustomResponseHandler((_, _) =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(MakePayload(8192)),
+            };
+            resp.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+            return Task.FromResult(resp);
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            HttpRangeRandomAccessStream.OpenAsync(
+                new Uri("https://cdn.example/dolby.m4s"),
+                "https://www.bilibili.com/",
+                "TestAgent/1.0",
+                handler: handler));
+    }
+
+    [Fact]
+    public async Task FetchChunkAsync_Rejects200OkForNonZeroOffset()
+    {
+        var payload = MakePayload(20_000);
+        int calls = 0;
+        var handler = new CustomResponseHandler((req, _) =>
+        {
+            calls++;
+            if (calls == 1)
+            {
+                var slice = payload[..4096];
+                var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(slice),
+                };
+                resp.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, 4095, payload.Length);
+                resp.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+                return Task.FromResult(resp);
+            }
+
+            // 非首段错误返回 200 OK：必须拒绝而非静默写入错误偏移
+            var bad = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload),
+            };
+            bad.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+            return Task.FromResult(bad);
+        });
+
+        using var stream = await HttpRangeRandomAccessStream.OpenAsync(
+            new Uri("https://cdn.example/dolby.m4s"),
+            "https://www.bilibili.com/",
+            "TestAgent/1.0",
+            chunkSize: 4096,
+            handler: handler);
+
+        stream.Seek(8192);
+        var buf = new Windows.Storage.Streams.Buffer(512);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            stream.ReadAsync(buf, 512, InputStreamOptions.None).AsTask());
+    }
+
+    [Fact]
+    public async Task FetchChunkAsync_Rejects206WithMismatchedFrom()
+    {
+        var payload = MakePayload(20_000);
+        int calls = 0;
+        var handler = new CustomResponseHandler((_, _) =>
+        {
+            calls++;
+            var slice = payload[..4096];
+            var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+            {
+                Content = new ByteArrayContent(slice),
+            };
+            // 第 2 次请求偏移 8192，但服务端错误返回 from=0
+            resp.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, 4095, payload.Length);
+            resp.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+            return Task.FromResult(resp);
+        });
+
+        using var stream = await HttpRangeRandomAccessStream.OpenAsync(
+            new Uri("https://cdn.example/dolby.m4s"),
+            "https://www.bilibili.com/",
+            "TestAgent/1.0",
+            chunkSize: 4096,
+            handler: handler);
+
+        stream.Seek(8192);
+        var buf = new Windows.Storage.Streams.Buffer(512);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            stream.ReadAsync(buf, 512, InputStreamOptions.None).AsTask());
+    }
 }

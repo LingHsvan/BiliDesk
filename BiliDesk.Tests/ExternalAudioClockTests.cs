@@ -272,4 +272,139 @@ public class ExternalAudioClockTests
         provider.Position = TimeSpan.FromSeconds(12);
         Assert.Equal(TimeSpan.FromSeconds(12).Ticks, clock.GetPositionTicks());
     }
+
+    [Fact]
+    public void WinRtClock_NotifySeek_MasksStalePosition_AcrossNotifyPauseResume_UntilConvergedOrTimedOut()
+    {
+        long qpc = 10_000_000;
+        var provider = new FakeWinRtProvider
+        {
+            Position = TimeSpan.FromSeconds(5),
+            PlaybackRate = 1.0,
+            IsPlaying = true,
+        };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+
+        Assert.Equal(TimeSpan.FromSeconds(5).Ticks, clock.GetPositionTicks());
+
+        // Seek 到 60s，但 WinRT Position 仍停留在旧的 5s
+        long target = TimeSpan.FromSeconds(60).Ticks;
+        clock.NotifySeek(target);
+        qpc += TimeSpan.FromMilliseconds(100).Ticks;
+        Assert.Equal(target, clock.GetPositionTicks());
+
+        // OnBufferingCompleted 调用 Play() -> NotifyPauseResume() 不得提前清除 Seek 保护窗口
+        clock.NotifyPauseResume();
+        qpc += TimeSpan.FromMilliseconds(200).Ticks;
+        Assert.Equal(target, clock.GetPositionTicks());
+
+        // Position 收敛到容差内（60.1s）后解除屏蔽
+        provider.Position = TimeSpan.FromMilliseconds(60_100);
+        qpc += TimeSpan.FromMilliseconds(100).Ticks;
+        Assert.Equal(TimeSpan.FromMilliseconds(60_100).Ticks, clock.GetPositionTicks());
+
+        // 再次 Seek 到 90s，超过 2s 超时窗口后允许采信真实 Position
+        long target2 = TimeSpan.FromSeconds(90).Ticks;
+        clock.NotifySeek(target2);
+        provider.Position = TimeSpan.FromSeconds(62);
+        qpc += TimeSpan.FromMilliseconds(2_500).Ticks;
+        Assert.Equal(TimeSpan.FromSeconds(62).Ticks, clock.GetPositionTicks());
+    }
+
+    [Fact]
+    public void WinRtClock_Detach_PreventsReadingDisposedProvider()
+    {
+        var provider = new FakeWinRtProvider
+        {
+            Position = TimeSpan.FromSeconds(15),
+            PlaybackRate = 1.0,
+            IsPlaying = true,
+        };
+        var clock = new WinRtAudioClock(provider, () => 0) { IsActive = true };
+        Assert.Equal(TimeSpan.FromSeconds(15).Ticks, clock.GetPositionTicks());
+
+        clock.Detach();
+        Assert.False(clock.IsActive);
+        Assert.Equal(TimeSpan.FromSeconds(15).Ticks, clock.GetPositionTicks());
+    }
+
+    [Fact]
+    public void WasapiClock_PausedSFalse_DoesNotExtrapolateWithQpc()
+    {
+        long qpc = 10_000_000;
+        bool returnSFalse = false;
+        var fake = new FakeWasapiClockSource
+        {
+            Frequency = 768_000,
+            OnGetPosition = _ => returnSFalse
+                ? (WasapiExclusiveAudioClock.HResultFalse, 0UL, 0UL)
+                : (WasapiExclusiveAudioClock.HResultOk, 768_000UL * 4, (ulong)qpc),
+        };
+        var clock = new WasapiExclusiveAudioClock(fake, () => qpc) { IsActive = true };
+
+        Assert.Equal(TimeSpan.FromSeconds(4).Ticks, clock.GetPositionTicks());
+
+        // 暂停后即使驱动返回 S_FALSE 且 QPC 前进 5 秒，时钟也必须冻结在 4s
+        clock.SetPaused(true);
+        returnSFalse = true;
+        qpc += TimeSpan.FromSeconds(5).Ticks;
+        Assert.Equal(TimeSpan.FromSeconds(4).Ticks, clock.GetPositionTicks());
+    }
+
+    [Fact]
+    public void WasapiClock_DeductsUnderrunSilence_AndResetsOnSeekAnchor()
+    {
+        ulong hwSec = 10;
+        var fake = new FakeWasapiClockSource
+        {
+            Frequency = 768_000,
+            OnGetPosition = _ => (WasapiExclusiveAudioClock.HResultOk, 768_000UL * hwSec, 0UL),
+        };
+        var clock = new WasapiExclusiveAudioClock(fake, () => 0, deferHwOrigin: true) { IsActive = true };
+
+        // 初始 deferHwOrigin=true，首次读取 10s 锁存原点并输出 0
+        Assert.Equal(0L, clock.GetPositionTicks());
+
+        // 硬件推进 2 秒，其中 500ms 为欠载静音 -> 输出 1.5s
+        hwSec = 12;
+        clock.RecordUnderrunSilence(TimeSpan.FromMilliseconds(500).Ticks);
+        Assert.Equal(TimeSpan.FromMilliseconds(1_500).Ticks, clock.GetPositionTicks());
+
+        // Seek 后重置锚点与欠载静音累计
+        clock.ResetAnchor(TimeSpan.FromSeconds(30).Ticks);
+        Assert.Equal(TimeSpan.FromSeconds(30).Ticks, clock.GetPositionTicks());
+        hwSec = 13;
+        Assert.Equal(TimeSpan.FromSeconds(31).Ticks, clock.GetPositionTicks());
+    }
+
+    [Fact]
+    public void WasapiClock_Detach_ReturnsLastTicksWithoutCallingComSource()
+    {
+        var fake = new FakeWasapiClockSource
+        {
+            Frequency = 768_000,
+            OnGetPosition = _ => (WasapiExclusiveAudioClock.HResultOk, 768_000UL * 7, 0UL),
+        };
+        var clock = new WasapiExclusiveAudioClock(fake, () => 0) { IsActive = true };
+        Assert.Equal(TimeSpan.FromSeconds(7).Ticks, clock.GetPositionTicks());
+        int callsBeforeDetach = fake.CallCount;
+
+        clock.Detach();
+        Assert.False(clock.IsActive);
+        Assert.Equal(TimeSpan.FromSeconds(7).Ticks, clock.GetPositionTicks());
+        Assert.Equal(callsBeforeDetach, fake.CallCount);
+    }
+
+    [Theory]
+    [InlineData(2001, true, false)]
+    [InlineData(10000, true, false)]
+    [InlineData(2001, false, true)]
+    [InlineData(2000, false, false)]
+    public void ScreamerVASD_ShouldRebufferOnEarlyVideo_DisablesRebufferLoopForExternalClock(
+        int vDistanceMs,
+        bool isExternalClockActive,
+        bool expectedRebuffer)
+    {
+        Assert.Equal(expectedRebuffer, Player.ShouldRebufferOnEarlyVideo(vDistanceMs, isExternalClockActive));
+    }
 }
