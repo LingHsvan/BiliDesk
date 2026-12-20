@@ -31,6 +31,8 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
     private bool _discontinuous;
     private bool _hasLastValid;
     private long _basePtsTicks;
+    private long _hwOriginTicks;
+    private bool _needHwOrigin;
     private long _lastValidHwTicks;
     private long _lastValidQpc100Ns;
     private long _lastReturnedTicks;
@@ -60,12 +62,23 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
         set { lock (_gate) _discontinuous = value; }
     }
 
-    /// <summary>Seek 或设备重连后重置锚点并允许位置跳回。</summary>
+    /// <summary>暂停或恢复时刷新 QPC 基准，避免长暂停后回退补偿产生时钟跳变。</summary>
+    public void NotifyPauseResume()
+    {
+        lock (_gate)
+        {
+            _lastValidQpc100Ns = _qpc100NsProvider();
+        }
+    }
+
+    /// <summary>Seek 或设备重连后重置锚点并允许位置跳回（保留硬件流连续性，在下次采样时锁存硬件基线）。</summary>
     public void ResetAnchor(long basePtsTicks)
     {
         lock (_gate)
         {
             _basePtsTicks = Math.Max(0, basePtsTicks);
+            _hwOriginTicks = 0;
+            _needHwOrigin = true;
             _hasLastValid = false;
             _lastValidHwTicks = 0;
             _lastValidQpc100Ns = _qpc100NsProvider();
@@ -97,6 +110,11 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
                 {
                     hwTicks = (long)((UInt128)pos * 10_000_000UL / _frequency);
                     qpcNow = qpcPos > 0 ? unchecked((long)qpcPos) : _qpc100NsProvider();
+                    if (_needHwOrigin)
+                    {
+                        _hwOriginTicks = hwTicks;
+                        _needHwOrigin = false;
+                    }
                     _lastValidHwTicks = hwTicks;
                     _lastValidQpc100Ns = qpcNow;
                     _hasLastValid = true;
@@ -117,7 +135,8 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
                 hwTicks = _lastValidHwTicks + deltaQpc;
             }
 
-            long candidate = _basePtsTicks + hwTicks;
+            long elapsedHw = _needHwOrigin ? 0 : Math.Max(0, hwTicks - _hwOriginTicks);
+            long candidate = _basePtsTicks + elapsedHw;
             if (!_discontinuous && candidate < _lastReturnedTicks)
                 candidate = _lastReturnedTicks;
 

@@ -19,6 +19,7 @@ internal static class WasapiConstants
     public const int AUDCLNT_SHAREMODE_EXCLUSIVE = 1;
     public const uint AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000;
     public const int AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED = unchecked((int)0x88890019);
+    public const int AUDCLNT_E_BUFFER_TOO_LARGE = unchecked((int)0x88890006);
 }
 
 [ComImport]
