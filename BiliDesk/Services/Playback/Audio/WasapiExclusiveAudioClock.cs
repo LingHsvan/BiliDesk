@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace BiliDesk.Services.Playback.Audio;
 
@@ -23,11 +24,13 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
     public const int MaxGetPositionRetries = 3;
 
     private readonly object _gate = new();
-    private readonly IWasapiClockSource _source;
+    private IWasapiClockSource? _source;
     private readonly Func<long> _qpc100NsProvider;
 
     private ulong _frequency;
     private bool _active;
+    private bool _detached;
+    private bool _paused;
     private bool _discontinuous;
     private bool _hasLastValid;
     private long _basePtsTicks;
@@ -36,12 +39,14 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
     private long _lastValidHwTicks;
     private long _lastValidQpc100Ns;
     private long _lastReturnedTicks;
+    private long _underrunSilenceTicks;
     private double _playbackRate = 1.0;
 
-    public WasapiExclusiveAudioClock(IWasapiClockSource source, Func<long>? qpc100NsProvider = null)
+    public WasapiExclusiveAudioClock(IWasapiClockSource source, Func<long>? qpc100NsProvider = null, bool deferHwOrigin = false)
     {
         _source = source ?? throw new ArgumentNullException(nameof(source));
         _qpc100NsProvider = qpc100NsProvider ?? DefaultQpc100Ns;
+        _needHwOrigin = deferHwOrigin;
     }
 
     public bool IsActive
@@ -60,6 +65,37 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
     {
         get { lock (_gate) return _discontinuous; }
         set { lock (_gate) _discontinuous = value; }
+    }
+
+    /// <summary>释放底层 COM 时钟源引用前调用，确保并发读取线程安全退出。</summary>
+    public void Detach()
+    {
+        lock (_gate)
+        {
+            _active = false;
+            _detached = true;
+            _source = null;
+        }
+    }
+
+    /// <summary>设置暂停状态；暂停期间禁止按 QPC 增量向外外推硬件时钟。</summary>
+    public void SetPaused(bool paused)
+    {
+        lock (_gate)
+        {
+            _paused = paused;
+            _lastValidQpc100Ns = _qpc100NsProvider();
+        }
+    }
+
+    /// <summary>累计欠载静音帧时长，读取主时钟时予以扣除以防止音画永久超前偏移。</summary>
+    public void RecordUnderrunSilence(long durationTicks)
+    {
+        if (durationTicks <= 0) return;
+        lock (_gate)
+        {
+            _underrunSilenceTicks += durationTicks;
+        }
     }
 
     /// <summary>暂停或恢复时刷新 QPC 基准，避免长暂停后回退补偿产生时钟跳变。</summary>
@@ -83,6 +119,7 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
             _lastValidHwTicks = 0;
             _lastValidQpc100Ns = _qpc100NsProvider();
             _lastReturnedTicks = _basePtsTicks;
+            _underrunSilenceTicks = 0;
             _discontinuous = true;
         }
     }
@@ -91,57 +128,68 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
     {
         lock (_gate)
         {
-            if (_frequency == 0)
-            {
-                if (_source.GetFrequency(out var freq) >= 0 && freq > 0)
-                    _frequency = freq;
-                else
-                    return _lastReturnedTicks;
-            }
+            if (!_active || _detached || _source is not { } source)
+                return _lastReturnedTicks;
 
-            long hwTicks = 0;
-            long qpcNow = _qpc100NsProvider();
-            bool gotValid = false;
-
-            for (int attempt = 0; attempt < MaxGetPositionRetries; attempt++)
+            try
             {
-                int hr = _source.GetPosition(out var pos, out var qpcPos);
-                if (hr == HResultOk)
+                if (_frequency == 0)
                 {
-                    hwTicks = (long)((UInt128)pos * 10_000_000UL / _frequency);
-                    qpcNow = qpcPos > 0 ? unchecked((long)qpcPos) : _qpc100NsProvider();
-                    if (_needHwOrigin)
-                    {
-                        _hwOriginTicks = hwTicks;
-                        _needHwOrigin = false;
-                    }
-                    _lastValidHwTicks = hwTicks;
-                    _lastValidQpc100Ns = qpcNow;
-                    _hasLastValid = true;
-                    gotValid = true;
-                    break;
+                    if (source.GetFrequency(out var freq) >= 0 && freq > 0)
+                        _frequency = freq;
+                    else
+                        return _lastReturnedTicks;
                 }
 
-                if (hr != HResultFalse)
-                    break;
-            }
+                long hwTicks = 0;
+                long qpcNow = _qpc100NsProvider();
+                bool gotValid = false;
 
-            if (!gotValid)
+                for (int attempt = 0; attempt < MaxGetPositionRetries; attempt++)
+                {
+                    int hr = source.GetPosition(out var pos, out var qpcPos);
+                    if (hr == HResultOk)
+                    {
+                        hwTicks = (long)((UInt128)pos * 10_000_000UL / _frequency);
+                        qpcNow = qpcPos > 0 ? unchecked((long)qpcPos) : _qpc100NsProvider();
+                        if (_needHwOrigin)
+                        {
+                            _hwOriginTicks = hwTicks;
+                            _needHwOrigin = false;
+                        }
+                        _lastValidHwTicks = hwTicks;
+                        _lastValidQpc100Ns = qpcNow;
+                        _hasLastValid = true;
+                        gotValid = true;
+                        break;
+                    }
+
+                    if (hr != HResultFalse)
+                        break;
+                }
+
+                if (!gotValid)
+                {
+                    if (!_hasLastValid || _paused)
+                        return _lastReturnedTicks;
+
+                    long deltaQpc = Math.Max(0, qpcNow - _lastValidQpc100Ns);
+                    hwTicks = _lastValidHwTicks + deltaQpc;
+                }
+
+                long elapsedHw = _needHwOrigin ? 0 : Math.Max(0, hwTicks - _hwOriginTicks);
+                long compensatedHw = Math.Max(0, elapsedHw - _underrunSilenceTicks);
+                long candidate = _basePtsTicks + compensatedHw;
+                if (!_discontinuous && candidate < _lastReturnedTicks)
+                    candidate = _lastReturnedTicks;
+
+                _lastReturnedTicks = candidate;
+                return candidate;
+            }
+            catch (Exception ex) when (ex is InvalidComObjectException or COMException or ObjectDisposedException)
             {
-                if (!_hasLastValid)
-                    return _lastReturnedTicks;
-
-                long deltaQpc = Math.Max(0, qpcNow - _lastValidQpc100Ns);
-                hwTicks = _lastValidHwTicks + deltaQpc;
+                return _lastReturnedTicks;
             }
-
-            long elapsedHw = _needHwOrigin ? 0 : Math.Max(0, hwTicks - _hwOriginTicks);
-            long candidate = _basePtsTicks + elapsedHw;
-            if (!_discontinuous && candidate < _lastReturnedTicks)
-                candidate = _lastReturnedTicks;
-
-            _lastReturnedTicks = candidate;
-            return candidate;
         }
     }
 

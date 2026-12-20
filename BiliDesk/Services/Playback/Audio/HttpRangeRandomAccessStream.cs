@@ -21,8 +21,23 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
     private const int DefaultChunkSize = 256 * 1024;
     private const int InitialProbeBytes = 64 * 1024;
 
-    private readonly HttpClient _httpClient;
-    private readonly bool _ownsHttpClient;
+    private sealed class SharedHttpClient(HttpClient client)
+    {
+        public HttpClient Client { get; } = client;
+        private int _refCount = 1;
+
+        public void AddRef() => Interlocked.Increment(ref _refCount);
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+            {
+                try { Client.Dispose(); } catch { }
+            }
+        }
+    }
+
+    private readonly SharedHttpClient _httpClientHolder;
     private readonly Uri _uri;
     private readonly string _referrer;
     private readonly string _userAgent;
@@ -42,8 +57,7 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
     private int _activeOps = 1;
 
     private HttpRangeRandomAccessStream(
-        HttpClient httpClient,
-        bool ownsHttpClient,
+        SharedHttpClient httpClientHolder,
         Uri uri,
         string referrer,
         string userAgent,
@@ -54,8 +68,7 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         byte[]? initialBuffer = null,
         int initialBufferLength = 0)
     {
-        _httpClient = httpClient;
-        _ownsHttpClient = ownsHttpClient;
+        _httpClientHolder = httpClientHolder;
         _uri = uri;
         _referrer = referrer;
         _userAgent = userAgent;
@@ -88,7 +101,6 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         var effChunk = Math.Max(4096, chunkSize);
 
         HttpClient? httpClient = null;
-        bool ownsClient = true;
         try
         {
             if (handler != null)
@@ -111,13 +123,14 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
                 .ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
 
-            ulong totalSize;
-            if (resp.Content.Headers.ContentRange?.Length is long crLen && crLen > 0)
-                totalSize = (ulong)crLen;
-            else if (resp.Content.Headers.ContentLength is long clLen && clLen > 0)
-                totalSize = (ulong)clLen;
-            else
-                throw new InvalidOperationException("无法确定音频流总长度（服务端未返回 Content-Range 或 Content-Length）");
+            if (resp.StatusCode != HttpStatusCode.PartialContent)
+                throw new InvalidOperationException($"服务端不支持 HTTP Range 随机访问（预期 206 Partial Content，实际 {(int)resp.StatusCode} {resp.StatusCode}）");
+
+            var contentRange = resp.Content.Headers.ContentRange;
+            if (contentRange is not { From: 0, Length: > 0 })
+                throw new InvalidOperationException("服务端返回的 Content-Range 无效或缺少总长度（禁止将 206 的 Content-Length 当作总长）");
+
+            ulong totalSize = (ulong)contentRange.Length.Value;
 
             var prefetch = new byte[Math.Min(effChunk, (int)Math.Min(totalSize, (ulong)effChunk))];
             int prefetched = 0;
@@ -132,9 +145,10 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
                 }
             }
 
-            var result = new HttpRangeRandomAccessStream(
-                httpClient,
-                ownsClient,
+            var holder = new SharedHttpClient(httpClient);
+            httpClient = null;
+            return new HttpRangeRandomAccessStream(
+                holder,
                 uri,
                 effRef,
                 effUa,
@@ -144,8 +158,6 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
                 initialPosition: 0,
                 initialBuffer: prefetch,
                 initialBufferLength: prefetched);
-            httpClient = null;
-            return result;
         }
         finally
         {
@@ -181,35 +193,40 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         }
     }
 
-    public IRandomAccessStream CloneStream()
-    {
-        ThrowIfDisposed();
-        return new HttpRangeRandomAccessStream(
-            _httpClient,
-            ownsHttpClient: false,
-            _uri,
-            _referrer,
-            _userAgent,
-            _contentType,
-            _size,
-            _chunkSize,
-            initialPosition: 0);
-    }
+    public IRandomAccessStream CloneStream() => CreateClone(0);
 
-    public IInputStream GetInputStreamAt(ulong position)
+    public IInputStream GetInputStreamAt(ulong position) => CreateClone(Math.Min(position, _size));
+
+    private HttpRangeRandomAccessStream CreateClone(ulong initialPosition)
     {
-        ThrowIfDisposed();
-        var clone = new HttpRangeRandomAccessStream(
-            _httpClient,
-            ownsHttpClient: false,
-            _uri,
-            _referrer,
-            _userAgent,
-            _contentType,
-            _size,
-            _chunkSize,
-            initialPosition: Math.Min(position, _size));
-        return clone;
+        if (!TryBeginOperation())
+            throw new ObjectDisposedException(nameof(HttpRangeRandomAccessStream));
+
+        try
+        {
+            _httpClientHolder.AddRef();
+            try
+            {
+                return new HttpRangeRandomAccessStream(
+                    _httpClientHolder,
+                    _uri,
+                    _referrer,
+                    _userAgent,
+                    _contentType,
+                    _size,
+                    _chunkSize,
+                    initialPosition);
+            }
+            catch
+            {
+                _httpClientHolder.Release();
+                throw;
+            }
+        }
+        finally
+        {
+            EndOperation();
+        }
     }
 
     public IOutputStream GetOutputStreamAt(ulong position)
@@ -337,9 +354,24 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         long from = checked((long)start);
         long to = checked((long)Math.Min(_size - 1, start + (ulong)_chunkSize - 1));
         using var req = CreateRequest(_uri, _referrer, _userAgent, from, to);
-        using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+        using var resp = await _httpClientHolder.Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
+
+        if (resp.StatusCode == HttpStatusCode.PartialContent)
+        {
+            var cr = resp.Content.Headers.ContentRange;
+            if (cr == null || cr.From != from)
+                throw new InvalidOperationException($"Range 响应 Content-Range 起始偏移不匹配（预期 {from}，实际 {cr?.From?.ToString() ?? "null"}）");
+        }
+        else if (start == 0 && resp.StatusCode == HttpStatusCode.OK)
+        {
+            // 仅允许起始偏移为 0 的请求接受 200 OK
+        }
+        else
+        {
+            throw new InvalidOperationException($"Range 回源返回非 206 状态码（start={start}，status={(int)resp.StatusCode} {resp.StatusCode}）");
+        }
 
         int expected = checked((int)(to - from + 1));
         if (_cacheBuffer.Length < expected)
@@ -395,6 +427,7 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         {
             try { _disposeCts.Dispose(); } catch { }
             try { _ioGate.Dispose(); } catch { }
+            _httpClientHolder.Release();
         }
     }
 
@@ -407,10 +440,6 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
     {
         if (Interlocked.Exchange(ref _state, 1) != 0) return;
         try { _disposeCts.Cancel(); } catch { }
-        if (_ownsHttpClient)
-        {
-            try { _httpClient.Dispose(); } catch { }
-        }
         EndOperation();
     }
 }
