@@ -31,16 +31,16 @@ public sealed class AudioSinkRouter
             || c.Contains("dolby", StringComparison.Ordinal);
     }
 
-    /// <summary>决定路由 B 的音频流供给方式：默认直接复用 PlaybackCacheService 回环 URL，仅在 BILIDESK_PLAY_CACHE=0 时回退 AdaptiveMediaSource。</summary>
+    /// <summary>决定路由 B 的音频流供给方式：默认直接复用 PlaybackCacheService 回环 URL，仅在 BILIDESK_PLAY_CACHE=0 时回退 HTTP Range 随机访问流。</summary>
     public static WinRtAudioSourceMode ResolveWinRtSourceMode(AudioRouteRequest request)
     {
         if (request == null) return WinRtAudioSourceMode.None;
         if (!request.PlayCacheDisabled && !string.IsNullOrWhiteSpace(request.ProxyAudioUrl))
             return WinRtAudioSourceMode.LoopbackProxy;
         if (!string.IsNullOrWhiteSpace(request.OriginalAudioUrl))
-            return WinRtAudioSourceMode.AdaptiveMediaSource;
+            return WinRtAudioSourceMode.HttpRangeStream;
         if (!string.IsNullOrWhiteSpace(request.ProxyAudioUrl))
-            return WinRtAudioSourceMode.AdaptiveMediaSource;
+            return WinRtAudioSourceMode.HttpRangeStream;
         return WinRtAudioSourceMode.None;
     }
 
@@ -56,7 +56,11 @@ public sealed class AudioSinkRouter
         // 1) 若启用直通，优先探测路由 C（WASAPI Exclusive IEC 61937）
         if (request.PassthroughEnabled)
         {
-            if (request.SampleRate == 32_000 || (request.SampleRate > 0 && request.SampleRate != 48_000 && request.SampleRate != 44_100))
+            if (double.IsFinite(request.PlaybackRate) && Math.Abs(request.PlaybackRate - 1.0) > 0.01)
+            {
+                fallbackReason = $"当前倍速 {request.PlaybackRate:0.##}x 不支持 HDMI IEC 61937 源码直通，已回退";
+            }
+            else if (request.SampleRate == 32_000 || (request.SampleRate > 0 && request.SampleRate != 48_000 && request.SampleRate != 44_100))
             {
                 fallbackReason = $"采样率 {request.SampleRate}Hz 不支持 HDMI IEC 61937 E-AC-3 直通，已回退";
             }
