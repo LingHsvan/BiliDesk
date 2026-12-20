@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using BiliDesk.Services.Playback.Audio;
+using Flyleaf.FFmpeg;
 using FlyleafLib;
 using FlyleafLib.Controls.WPF;
 using FlyleafLib.MediaFramework.MediaDecoder;
@@ -33,7 +34,34 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private PlaybackLoadOptions? _currentOptions;
     private AudioRouteRequest? _currentRouteRequest;
     private int _hotDowngradeInProgress;
+    private volatile bool _userPaused;
+    private volatile bool _resumeExternalOnBufferingComplete;
+    private double _desiredSpeed = 1.0;
     private CancellationTokenSource? _loadCts;
+    private static readonly int[] ExternalAudioTrackIds = [0];
+
+    internal static (int[] AudioTrackIds, string AudioTrackId) ResolveSnapshotAudioTracks(
+        bool externalActive,
+        int[] flyleafTrackIds,
+        bool flyleafAudioEnabled,
+        int flyleafStreamIndex)
+    {
+        if (externalActive)
+            return (ExternalAudioTrackIds, "0");
+
+        var aid = flyleafAudioEnabled && flyleafStreamIndex >= 0
+            ? flyleafStreamIndex.ToString(CultureInfo.InvariantCulture)
+            : "no";
+        return (flyleafTrackIds, aid);
+    }
+
+    internal static string? ResolveFallbackAudioRouteBadge(AudioRouteDecision decision)
+    {
+        if (decision.Route == AudioRouteKind.NativeXAudio2
+            && !string.Equals(decision.StatusBadge, "XAudio2", StringComparison.Ordinal))
+            return decision.StatusBadge;
+        return null;
+    }
 
     private IAudioClock? _externalAudioClock;
     private bool _fileLoaded;
@@ -70,9 +98,13 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         }
     }
 
-    internal void SetRawAudioPacketTap(RawAudioPacketTap? tap, Action? onFlushed = null)
+    internal void SetRawAudioPacketTap(
+        RawAudioPacketTap? tap,
+        Action? onFlushed = null,
+        Func<CancellationToken, bool>? backpressureWait = null)
     {
         _player.AudioDecoder.RawPacketTap = tap;
+        _player.AudioDecoder.RawPacketBackpressureWait = backpressureWait;
         if (_rawPacketFlushedHandler != null)
         {
             _player.AudioDecoder.RawPacketFlushed -= _rawPacketFlushedHandler;
@@ -235,15 +267,21 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         }
 
         // 在后台线程执行打开，避免 FFmpeg 探测/网络握手阻塞 UI 线程
-        var prevCts = Interlocked.Exchange(ref _loadCts, new CancellationTokenSource());
-        try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
-        var ct = _loadCts!.Token;
-        _ = Task.Run(() => OpenCore(source, options, version, ct), ct);
+        // 不在此处 Dispose prevCts，由对应 OpenCore 任务的 finally 安全释放
+        var nextCts = new CancellationTokenSource();
+        var prevCts = Interlocked.Exchange(ref _loadCts, nextCts);
+        try { prevCts?.Cancel(); } catch { }
+        _ = Task.Run(() => OpenCore(source, options, version, nextCts));
         return true;
     }
 
     private void StopExternalBackend()
     {
+        _resumeExternalOnBufferingComplete = false;
+        SetRawAudioPacketTap(null, null, null);
+        ExternalAudioClock = null;
+        _activeRouteKind = AudioRouteKind.NativeXAudio2;
+
         var backend = Interlocked.Exchange(ref _externalBackend, null);
         var faultHandler = Interlocked.Exchange(ref _externalFaultHandler, null);
         if (backend != null)
@@ -253,9 +291,29 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             try { backend.Stop(); } catch { }
             try { backend.Dispose(); } catch { }
         }
-        SetRawAudioPacketTap(null, null);
-        ExternalAudioClock = null;
-        _activeRouteKind = AudioRouteKind.NativeXAudio2;
+    }
+
+    private double ReadDesiredSpeed(double? fallback)
+    {
+        lock (_gate)
+        {
+            if (double.IsFinite(_desiredSpeed) && _desiredSpeed > 0)
+                return _desiredSpeed;
+        }
+        if (fallback.HasValue && double.IsFinite(fallback.Value) && fallback.Value > 0)
+            return fallback.Value;
+        return _player.Speed > 0 ? _player.Speed : 1.0;
+    }
+
+    private void SyncFlyleafAudioEnabled(bool enabled)
+    {
+        if (_player.Audio.Enabled == enabled)
+            return;
+        if (_player.Status != Status.Stopped)
+        {
+            try { _player.Stop(); } catch { }
+        }
+        _player.Audio.Enabled = enabled;
     }
 
     private void OnExternalBackendFaulted(IAudioSinkBackend backend, int version, string reason)
@@ -296,6 +354,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             return;
 
         bool entered = false;
+        double appliedRate = ReadDesiredSpeed(targetRate);
         try
         {
             while (!entered)
@@ -323,11 +382,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 return;
 
             var prevRoute = _activeRouteKind;
-            var effRate = targetRate ?? (_player.Speed > 0 ? _player.Speed : 1.0);
+            var effRate = ReadDesiredSpeed(targetRate);
+            appliedRate = effRate;
             if (prevRoute == AudioRouteKind.NativeXAudio2)
             {
-                if (targetRate.HasValue)
-                    _player.Speed = effRate;
+                _player.Speed = effRate;
                 EmitSnapshot();
                 return;
             }
@@ -344,10 +403,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             if (_disposed || version != Volatile.Read(ref _loadVersion))
                 return;
 
-            if (targetRate.HasValue)
-                _player.Speed = effRate;
+            effRate = ReadDesiredSpeed(targetRate);
+            appliedRate = effRate;
+            _player.Speed = effRate;
 
-            if (allowRouteB && source.HasSeparateAudio && routeReq != null)
+            if (allowRouteB && source.HasSeparateAudio && !source.IsLive && routeReq != null)
             {
                 var decision = _audioRouter.Decide(routeReq with { PassthroughEnabled = false, PlaybackRate = effRate });
                 if (decision.Route == AudioRouteKind.WinRtDolbyAtmos)
@@ -360,6 +420,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
                     if (ok && !_disposed && version == Volatile.Read(ref _loadVersion))
                     {
+                        effRate = ReadDesiredSpeed(targetRate);
+                        appliedRate = effRate;
+                        _player.Speed = effRate;
                         _player.Audio.Enabled = false;
                         Action<string> runtimeFault = msg => OnExternalBackendFaulted(winrt, version, msg);
                         _externalFaultHandler = runtimeFault;
@@ -367,6 +430,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                         _externalBackend = winrt;
                         _activeRouteKind = AudioRouteKind.WinRtDolbyAtmos;
                         ExternalAudioClock = winrt.Clock;
+                        winrt.Pause();
                         winrt.SetVolume(_volume);
                         winrt.SetMute(_mute);
                         winrt.SetPlaybackRate(effRate);
@@ -374,9 +438,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                             winrt.Seek(curSeconds);
                         SetAudioRouteState("Dolby Atmos (WinRT)", "Dolby Atmos (倍速降级)");
                         SafeLog($"[audio-route] 已热降级至路由 B (WinRT Dolby Atmos): {reason}");
-                        if (wasPlaying)
+                        if (wasPlaying && !_userPaused)
                         {
-                            winrt.Play();
+                            _resumeExternalOnBufferingComplete = true;
                             _player.Play();
                         }
                         EmitSnapshot();
@@ -415,6 +479,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             if (!source.IsLive && curMs > 0)
                 _player.SeekAccurate(curMs);
 
+            effRate = ReadDesiredSpeed(targetRate);
+            appliedRate = effRate;
+            _player.Speed = effRate;
             _player.Audio.Volume = (int)Math.Clamp(Math.Round(_volume), 0, 100);
             _player.Audio.Mute = _mute;
             RefreshAudioTrackIds();
@@ -423,7 +490,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             SetAudioRouteState("XAudio2", badge);
             SafeLog($"[audio-route] 已热降级至路由 A (XAudio2): {reason}");
 
-            if (wasPlaying && !_disposed && version == Volatile.Read(ref _loadVersion))
+            if (wasPlaying && !_userPaused && !_disposed && version == Volatile.Read(ref _loadVersion))
                 _player.Play();
 
             EmitSnapshot();
@@ -439,11 +506,27 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 try { _routeGate.Release(); } catch (ObjectDisposedException) { }
             }
             Interlocked.Exchange(ref _hotDowngradeInProgress, 0);
+
+            if (!_disposed && version == Volatile.Read(ref _loadVersion))
+            {
+                var latestRate = ReadDesiredSpeed(null);
+                if (Math.Abs(latestRate - appliedRate) > 0.001)
+                {
+                    try
+                    {
+                        _player.Speed = latestRate;
+                        Volatile.Read(ref _externalBackend)?.SetPlaybackRate(latestRate);
+                        EmitSnapshot();
+                    }
+                    catch { }
+                }
+            }
         }
     }
 
-    private void OpenCore(PlaybackMediaSource source, PlaybackLoadOptions options, int version, CancellationToken ct)
+    private void OpenCore(PlaybackMediaSource source, PlaybackLoadOptions options, int version, CancellationTokenSource loadCts)
     {
+        var ct = loadCts.Token;
         bool entered = false;
         try
         {
@@ -458,17 +541,20 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 return;
 
             StopExternalBackend();
+            _userPaused = false;
 
-            // 1) 通过 AudioSinkRouter 决定三路音频路由（仅点播杜比音轨尝试 B/C）
+            bool allowExternalRoutes = source.HasSeparateAudio && !source.IsLive;
+
+            // 1) 通过 AudioSinkRouter 决定三路音频路由（仅点播分离流杜比音轨尝试 B/C）
             var routeRequest = new AudioRouteRequest
             {
                 AudioTrackId = source.AudioTrackId,
                 AudioCodecs = source.AudioCodecs,
-                SampleRate = 48_000,
-                PlaybackRate = _player.Speed > 0 ? _player.Speed : 1.0,
+                SampleRate = source.AudioSampleRate > 0 ? source.AudioSampleRate : 48_000,
+                PlaybackRate = ReadDesiredSpeed(null),
                 IsLive = source.IsLive,
-                PassthroughEnabled = Svc.Settings.EnableDolbyPassthrough,
-                WinRtAtmosEnabled = Svc.Settings.EnableWinRtDolbyAtmos,
+                PassthroughEnabled = allowExternalRoutes && Svc.Settings.EnableDolbyPassthrough,
+                WinRtAtmosEnabled = allowExternalRoutes && Svc.Settings.EnableWinRtDolbyAtmos,
                 ProxyAudioUrl = source.HasSeparateAudio ? source.AudioUrl : null,
                 OriginalAudioUrl = source.HasSeparateAudio ? source.OriginalAudioUrl : null,
                 Referrer = options.Referrer ?? FlyleafOptionsBuilder.DefaultReferrer,
@@ -477,96 +563,215 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             };
             lock (_gate) _currentRouteRequest = routeRequest;
 
-            var decision = _audioRouter.Decide(routeRequest);
-            if (!string.IsNullOrEmpty(decision.FallbackReason))
-                SafeLog($"[audio-route] {decision.FallbackReason}");
-
             IAudioSinkBackend? activatedBackend = null;
-            if (decision.Route == AudioRouteKind.WasapiExclusivePassthrough)
+            bool mediaOpened = false;
+            bool flyleafAudioOpened = false;
+            AudioRouteDecision decision;
+
+            if (allowExternalRoutes && routeRequest.PassthroughEnabled && AudioSinkRouter.IsDolbyEac3(routeRequest))
             {
-                var wasapi = new WasapiExclusiveDolbyBackend();
-                Action<string> startupLog = msg => SafeLog("[audio-route] WASAPI 启动提示: " + msg);
-                wasapi.Faulted += startupLog;
-                var ok = wasapi.StartAsync(routeRequest, ct).GetAwaiter().GetResult();
-                wasapi.Faulted -= startupLog;
-                if (ok && !_disposed && version == Volatile.Read(ref _loadVersion))
+                // 路由 C 前先用 Flyleaf 探测外挂音轨的真实采样率/声道数/编码，避免写死 48kHz 误协商
+                SyncFlyleafAudioEnabled(true);
+                var openArgs = _player.Open(
+                    source.VideoUrl,
+                    defaultPlaylistItem: true,
+                    defaultVideo: true,
+                    defaultAudio: false,
+                    defaultSubtitles: false,
+                    forceSubtitles: false);
+
+                if (_disposed || version != Volatile.Read(ref _loadVersion))
                 {
-                    Action<string> runtimeFault = msg => OnExternalBackendFaulted(wasapi, version, msg);
-                    _externalFaultHandler = runtimeFault;
-                    wasapi.Faulted += runtimeFault;
-                    activatedBackend = wasapi;
-                    _externalBackend = wasapi;
-                    _activeRouteKind = AudioRouteKind.WasapiExclusivePassthrough;
-                    SetRawAudioPacketTap(wasapi.OnRawAudioPacket, wasapi.OnRawAudioFlushed);
-                    ExternalAudioClock = wasapi.Clock;
-                    SetAudioRouteState("Dolby Passthrough (WASAPI)", decision.StatusBadge);
+                    StopExternalBackend();
+                    return;
+                }
+
+                if (!openArgs.Success)
+                {
+                    StopExternalBackend();
+                    FailLoad(openArgs.Error ?? "打开媒体源失败");
+                    return;
+                }
+                mediaOpened = true;
+
+                var extAudio = BuildExternalAudioStream(source, options);
+                var audioArgs = _player.Open(extAudio, resync: false, defaultAudio: true);
+                if (audioArgs.Success)
+                {
+                    flyleafAudioOpened = true;
+                    var probedStream = _player.Audio.Stream;
+                    int probedSampleRate = probedStream?.SampleRate > 0 ? probedStream.SampleRate : _player.Audio.SampleRate;
+                    int probedChannels = probedStream?.Channels > 0 ? probedStream.Channels : _player.Audio.Channels;
+                    string? probedCodec = !string.IsNullOrWhiteSpace(probedStream?.Codec) ? probedStream.Codec : _player.Audio.Codec;
+                    var probedCodecId = probedStream?.CodecID ?? AVCodecID.None;
+
+                    if (probedCodecId != AVCodecID.None && probedCodecId != AVCodecID.Eac3)
+                    {
+                        SafeLog($"[audio-route] 实测音频编码 {probedCodecId} 非 E-AC-3，禁用 WASAPI 直通");
+                        routeRequest = routeRequest with
+                        {
+                            PassthroughEnabled = false,
+                            SampleRate = probedSampleRate > 0 ? probedSampleRate : routeRequest.SampleRate,
+                            Channels = probedChannels > 0 ? probedChannels : routeRequest.Channels,
+                            AudioCodecs = probedCodec ?? routeRequest.AudioCodecs,
+                        };
+                    }
+                    else
+                    {
+                        routeRequest = routeRequest with
+                        {
+                            SampleRate = probedSampleRate > 0 ? probedSampleRate : routeRequest.SampleRate,
+                            Channels = probedChannels > 0 ? probedChannels : routeRequest.Channels,
+                            AudioCodecs = probedCodec ?? routeRequest.AudioCodecs,
+                        };
+                    }
+                    lock (_gate) _currentRouteRequest = routeRequest;
                 }
                 else
                 {
-                    wasapi.Dispose();
-                    SafeLog("[audio-route] WASAPI 独占直通启动失败，尝试降级至路由 B/A");
-                    decision = _audioRouter.Decide(routeRequest with { PassthroughEnabled = false });
+                    lock (_gate) _optionFailures.Add("ExternalAudio: " + (audioArgs.Error ?? "打开音轨失败"));
+                    SafeLog("[flyleaf] 外挂音轨打开失败，跳过 WASAPI 直通: " + audioArgs.Error);
+                    routeRequest = routeRequest with { PassthroughEnabled = false };
+                    lock (_gate) _currentRouteRequest = routeRequest;
+                }
+
+                decision = _audioRouter.Decide(routeRequest);
+                if (!string.IsNullOrEmpty(decision.FallbackReason))
+                    SafeLog($"[audio-route] {decision.FallbackReason}");
+
+                if (decision.Route == AudioRouteKind.WasapiExclusivePassthrough && flyleafAudioOpened)
+                {
+                    var wasapi = new WasapiExclusiveDolbyBackend();
+                    Action<string> startupLog = msg => SafeLog("[audio-route] WASAPI 启动提示: " + msg);
+                    wasapi.Faulted += startupLog;
+                    var ok = wasapi.StartAsync(routeRequest, ct).GetAwaiter().GetResult();
+                    wasapi.Faulted -= startupLog;
+                    if (ok && !_disposed && version == Volatile.Read(ref _loadVersion))
+                    {
+                        Action<string> runtimeFault = msg => OnExternalBackendFaulted(wasapi, version, msg);
+                        _externalFaultHandler = runtimeFault;
+                        wasapi.Faulted += runtimeFault;
+                        activatedBackend = wasapi;
+                        _externalBackend = wasapi;
+                        _activeRouteKind = AudioRouteKind.WasapiExclusivePassthrough;
+                        SetRawAudioPacketTap(wasapi.OnRawAudioPacket, wasapi.OnRawAudioFlushed, wasapi.WaitForQueueCapacity);
+                        ExternalAudioClock = wasapi.Clock;
+                        SetAudioRouteState("Dolby Passthrough (WASAPI)", decision.StatusBadge);
+                    }
+                    else
+                    {
+                        wasapi.Dispose();
+                        SafeLog("[audio-route] WASAPI 独占直通启动失败，尝试降级至路由 B/A");
+                        decision = _audioRouter.Decide(routeRequest with { PassthroughEnabled = false });
+                    }
+                }
+
+                if (activatedBackend == null && decision.Route == AudioRouteKind.WinRtDolbyAtmos)
+                {
+                    var winrt = new WinRtDolbyAudioBackend();
+                    Action<string> startupLog = msg => SafeLog("[audio-route] WinRT 启动提示: " + msg);
+                    winrt.Faulted += startupLog;
+                    var ok = winrt.StartAsync(routeRequest, ct).GetAwaiter().GetResult();
+                    winrt.Faulted -= startupLog;
+                    if (ok && !_disposed && version == Volatile.Read(ref _loadVersion))
+                    {
+                        _player.Audio.Enabled = false;
+                        flyleafAudioOpened = false;
+                        Action<string> runtimeFault = msg => OnExternalBackendFaulted(winrt, version, msg);
+                        _externalFaultHandler = runtimeFault;
+                        winrt.Faulted += runtimeFault;
+                        activatedBackend = winrt;
+                        _externalBackend = winrt;
+                        _activeRouteKind = AudioRouteKind.WinRtDolbyAtmos;
+                        ExternalAudioClock = winrt.Clock;
+                        SetAudioRouteState("Dolby Atmos (WinRT)", decision.StatusBadge);
+                    }
+                    else
+                    {
+                        winrt.Dispose();
+                        decision = new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2 (降级)", "WinRT Dolby Atmos 启动未通过，已自动回退至原生解码");
+                        SafeLog("[audio-route] " + decision.FallbackReason);
+                    }
+                }
+
+                if (activatedBackend == null)
+                {
+                    _activeRouteKind = AudioRouteKind.NativeXAudio2;
+                    SetAudioRouteState("XAudio2", ResolveFallbackAudioRouteBadge(decision));
                 }
             }
-
-            if (activatedBackend == null && decision.Route == AudioRouteKind.WinRtDolbyAtmos && source.HasSeparateAudio)
+            else
             {
-                var winrt = new WinRtDolbyAudioBackend();
-                Action<string> startupLog = msg => SafeLog("[audio-route] WinRT 启动提示: " + msg);
-                winrt.Faulted += startupLog;
-                var ok = winrt.StartAsync(routeRequest, ct).GetAwaiter().GetResult();
-                winrt.Faulted -= startupLog;
-                if (ok && !_disposed && version == Volatile.Read(ref _loadVersion))
-                {
-                    Action<string> runtimeFault = msg => OnExternalBackendFaulted(winrt, version, msg);
-                    _externalFaultHandler = runtimeFault;
-                    winrt.Faulted += runtimeFault;
-                    activatedBackend = winrt;
-                    _externalBackend = winrt;
-                    _activeRouteKind = AudioRouteKind.WinRtDolbyAtmos;
-                    ExternalAudioClock = winrt.Clock;
-                    SetAudioRouteState("Dolby Atmos (WinRT)", decision.StatusBadge);
-                }
-                else
-                {
-                    winrt.Dispose();
-                    decision = new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2 (降级)", "WinRT Dolby Atmos 启动未通过，已自动回退至原生解码");
-                    SafeLog("[audio-route] " + decision.FallbackReason);
-                }
-            }
+                decision = !allowExternalRoutes
+                    ? new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2")
+                    : _audioRouter.Decide(routeRequest);
+                if (!string.IsNullOrEmpty(decision.FallbackReason))
+                    SafeLog($"[audio-route] {decision.FallbackReason}");
 
-            if (activatedBackend == null)
-            {
-                _activeRouteKind = AudioRouteKind.NativeXAudio2;
-                SetAudioRouteState("XAudio2", decision.StatusBadge == "XAudio2" ? null : decision.StatusBadge);
+                if (allowExternalRoutes && decision.Route == AudioRouteKind.WinRtDolbyAtmos)
+                {
+                    var winrt = new WinRtDolbyAudioBackend();
+                    Action<string> startupLog = msg => SafeLog("[audio-route] WinRT 启动提示: " + msg);
+                    winrt.Faulted += startupLog;
+                    var ok = winrt.StartAsync(routeRequest, ct).GetAwaiter().GetResult();
+                    winrt.Faulted -= startupLog;
+                    if (ok && !_disposed && version == Volatile.Read(ref _loadVersion))
+                    {
+                        Action<string> runtimeFault = msg => OnExternalBackendFaulted(winrt, version, msg);
+                        _externalFaultHandler = runtimeFault;
+                        winrt.Faulted += runtimeFault;
+                        activatedBackend = winrt;
+                        _externalBackend = winrt;
+                        _activeRouteKind = AudioRouteKind.WinRtDolbyAtmos;
+                        ExternalAudioClock = winrt.Clock;
+                        SetAudioRouteState("Dolby Atmos (WinRT)", decision.StatusBadge);
+                    }
+                    else
+                    {
+                        winrt.Dispose();
+                        decision = new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2 (降级)", "WinRT Dolby Atmos 启动未通过，已自动回退至原生解码");
+                        SafeLog("[audio-route] " + decision.FallbackReason);
+                    }
+                }
+
+                if (activatedBackend == null)
+                {
+                    _activeRouteKind = AudioRouteKind.NativeXAudio2;
+                    SetAudioRouteState("XAudio2", ResolveFallbackAudioRouteBadge(decision));
+                }
             }
 
             bool isRouteB = _activeRouteKind == AudioRouteKind.WinRtDolbyAtmos;
             bool needFlyleafAudio = !isRouteB;
 
-            var openDefaultAudio = !source.HasSeparateAudio && needFlyleafAudio;
-            var openArgs = _player.Open(
-                source.VideoUrl,
-                defaultPlaylistItem: true,
-                defaultVideo: true,
-                defaultAudio: openDefaultAudio,
-                defaultSubtitles: false,
-                forceSubtitles: false);
-
-            if (_disposed || version != Volatile.Read(ref _loadVersion))
+            if (!mediaOpened)
             {
-                StopExternalBackend();
-                return;
+                SyncFlyleafAudioEnabled(needFlyleafAudio);
+
+                var openDefaultAudio = !source.HasSeparateAudio && needFlyleafAudio;
+                var openArgs = _player.Open(
+                    source.VideoUrl,
+                    defaultPlaylistItem: true,
+                    defaultVideo: true,
+                    defaultAudio: openDefaultAudio,
+                    defaultSubtitles: false,
+                    forceSubtitles: false);
+
+                if (_disposed || version != Volatile.Read(ref _loadVersion))
+                {
+                    StopExternalBackend();
+                    return;
+                }
+
+                if (!openArgs.Success)
+                {
+                    StopExternalBackend();
+                    FailLoad(openArgs.Error ?? "打开媒体源失败");
+                    return;
+                }
             }
 
-            if (!openArgs.Success)
-            {
-                StopExternalBackend();
-                FailLoad(openArgs.Error ?? "打开媒体源失败");
-                return;
-            }
-
-            if (source.HasSeparateAudio && needFlyleafAudio)
+            if (source.HasSeparateAudio && needFlyleafAudio && !flyleafAudioOpened)
             {
                 var extAudio = BuildExternalAudioStream(source, options);
                 var audioArgs = _player.Open(extAudio, resync: false, defaultAudio: true);
@@ -594,25 +799,27 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             SafeInvoke(() => FileLoaded?.Invoke());
             SafeInvoke(() => VideoReconfig?.Invoke());
 
-            if (FlyleafOptionsBuilder.ShouldApplyStartSeconds(options.StartSeconds) && !source.IsLive)
-            {
-                var startMs = (int)Math.Round(options.StartSeconds * 1000.0);
-                if (startMs > 0)
-                {
-                    _player.SeekAccurate(startMs);
-                    activatedBackend?.Seek(options.StartSeconds);
-                }
-            }
+            var startMs = FlyleafOptionsBuilder.ShouldApplyStartSeconds(options.StartSeconds) && !source.IsLive
+                ? (int)Math.Round(options.StartSeconds * 1000.0)
+                : 0;
 
             _player.Audio.Volume = (int)Math.Clamp(Math.Round(_volume), 0, 100);
             _player.Audio.Mute = _mute;
             if (activatedBackend != null)
             {
+                // 起播阶段先保持外部音频暂停，待视频首帧缓冲完成后在 OnBufferingCompleted 同步恢复
+                activatedBackend.Pause();
+                if (startMs > 0)
+                    activatedBackend.Seek(options.StartSeconds);
                 activatedBackend.SetVolume(_volume);
                 activatedBackend.SetMute(_mute);
                 activatedBackend.SetPlaybackRate(_player.Speed > 0 ? _player.Speed : 1.0);
-                activatedBackend.Play();
+                _resumeExternalOnBufferingComplete = true;
             }
+
+            if (startMs > 0)
+                _player.SeekAccurate(startMs);
+
             _player.Play();
 
             SafeInvoke(() => PlaybackRestart?.Invoke());
@@ -634,6 +841,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             {
                 try { _routeGate.Release(); } catch (ObjectDisposedException) { }
             }
+            Interlocked.CompareExchange(ref _loadCts, null, loadCts);
+            try { loadCts.Dispose(); } catch { }
         }
     }
 
@@ -665,12 +874,24 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         {
             if (paused)
             {
-                _externalBackend?.Pause();
+                _userPaused = true;
+                _resumeExternalOnBufferingComplete = false;
+                Volatile.Read(ref _externalBackend)?.Pause();
                 _player.Pause();
             }
             else
             {
-                _externalBackend?.Play();
+                _userPaused = false;
+                var ext = Volatile.Read(ref _externalBackend);
+                if (ext != null)
+                {
+                    bool buffering;
+                    lock (_gate) buffering = _buffering;
+                    if (_player.Status != Status.Playing || buffering)
+                        _resumeExternalOnBufferingComplete = true;
+                    else
+                        ext.Play();
+                }
                 _player.Play();
             }
             EmitSnapshot();
@@ -687,7 +908,14 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         var ms = (int)Math.Clamp(Math.Round(seconds * 1000.0), 0, int.MaxValue);
         try
         {
-            _externalBackend?.Seek(seconds);
+            var ext = Volatile.Read(ref _externalBackend);
+            if (ext != null)
+            {
+                bool shouldResume = !_userPaused && (_player.Status == Status.Playing || _resumeExternalOnBufferingComplete);
+                ext.Pause();
+                ext.Seek(seconds);
+                _resumeExternalOnBufferingComplete = shouldResume;
+            }
             if (exact && !_player.IsLive) _player.SeekAccurate(ms);
             else _player.Seek(ms);
         }
@@ -702,6 +930,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         if (_disposed || !double.IsFinite(rate) || rate <= 0) return;
         try
         {
+            lock (_gate) _desiredSpeed = rate;
+
             // 路由 C（WASAPI IEC 61937 源码直通）压缩比特流不支持变速，切至非 1.0x 时自动热降级至路由 B/A
             if (_activeRouteKind == AudioRouteKind.WasapiExclusivePassthrough && Math.Abs(rate - 1.0) > 0.01)
             {
@@ -715,8 +945,14 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 return;
             }
 
+            if (Volatile.Read(ref _hotDowngradeInProgress) != 0)
+            {
+                EmitSnapshot();
+                return;
+            }
+
             _player.Speed = rate;
-            _externalBackend?.SetPlaybackRate(rate);
+            Volatile.Read(ref _externalBackend)?.SetPlaybackRate(rate);
             EmitSnapshot();
         }
         catch (Exception ex)
@@ -763,6 +999,25 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         if (_disposed) return false;
         try
         {
+            if (_activeRouteKind == AudioRouteKind.WinRtDolbyAtmos && _externalAudioClock is { IsActive: true })
+            {
+                var ext = Volatile.Read(ref _externalBackend);
+                if (trackId < 0)
+                {
+                    ext?.Pause();
+                    EmitSnapshot();
+                    return true;
+                }
+                if (trackId == 0)
+                {
+                    if (!_userPaused && _player.Status == Status.Playing)
+                        ext?.Play();
+                    EmitSnapshot();
+                    return true;
+                }
+                return false;
+            }
+
             if (trackId < 0)
             {
                 _player.Audio.Enabled = false;
@@ -770,19 +1025,53 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 return true;
             }
 
-            var streams = _player.Audio.Streams;
-            if (streams == null) return false;
-            foreach (var s in streams)
+            AudioStream? target = null;
+            if (_player.Audio.Streams is { } embedded)
             {
-                if (s.StreamIndex == trackId)
-                {
-                    _player.Audio.Enabled = true;
-                    _player.Open(s, resync: true);
-                    RefreshAudioTrackIds();
-                    EmitSnapshot();
-                    return true;
-                }
+                foreach (var s in embedded)
+                    if (s.StreamIndex == trackId) { target = s; break; }
             }
+            if (target == null && !_player.AudioDemuxer.Disposed && _player.AudioDemuxer.AudioStreams is { } externalStreams)
+            {
+                foreach (var s in externalStreams)
+                    if (s.StreamIndex == trackId) { target = s; break; }
+            }
+
+            if (target != null)
+            {
+                bool wasPlaying = _player.Status == Status.Playing;
+                bool needRestart = !_player.Audio.IsOpened && wasPlaying;
+                if (needRestart) _player.Pause();
+                _player.Audio.Enabled = true;
+                var res = _player.Open(target, resync: true);
+                if (needRestart && !_userPaused) _player.Play();
+                RefreshAudioTrackIds();
+                EmitSnapshot();
+                return res.Success || _player.Audio.IsOpened;
+            }
+
+            // 外挂 DASH 音轨在 SetAudioTrack(-1) 后可能已被 CloseAudio() 释放 AudioDemuxer，从当前源重开
+            PlaybackMediaSource? source;
+            PlaybackLoadOptions? options;
+            lock (_gate)
+            {
+                source = _currentSource;
+                options = _currentOptions;
+            }
+            if (source is { HasSeparateAudio: true } && options != null)
+            {
+                bool wasPlaying = _player.Status == Status.Playing;
+                if (wasPlaying) _player.Pause();
+                var extAudio = BuildExternalAudioStream(source, options);
+                var res = _player.Open(extAudio, resync: true, defaultAudio: true, streamIndex: trackId);
+                if (!res.Success)
+                    _player.Open(BuildExternalAudioStream(source, options), resync: true, defaultAudio: true);
+                if (wasPlaying && !_userPaused) _player.Play();
+                RefreshAudioTrackIds();
+                EmitSnapshot();
+                return _player.Audio.IsOpened;
+            }
+
             return false;
         }
         catch
@@ -794,11 +1083,13 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     public void Stop()
     {
         Interlocked.Increment(ref _loadVersion);
+        // 不在此处 Dispose cts，避免在途 OpenCore 任务读取 Token 时抛出 ObjectDisposedException
         var cts = Interlocked.Exchange(ref _loadCts, null);
-        try { cts?.Cancel(); cts?.Dispose(); } catch { }
+        try { cts?.Cancel(); } catch { }
         if (_disposed) return;
         try
         {
+            _userPaused = false;
             StopExternalBackend();
             _player.Stop();
             lock (_gate)
@@ -824,7 +1115,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     public long ReadEstimatedFrameNumber()
     {
         if (_disposed) return -1;
-        try { return _player.Video.FramesDisplayed; }
+        try { return _player.Video.FramesPresented; }
         catch { return -1; }
     }
 
@@ -834,11 +1125,13 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         var list = new List<PlaybackTrackInfo>();
         try
         {
+            var seenAudio = new HashSet<int>();
             var currentAudioIdx = _player.Audio.StreamIndex;
             if (_player.Audio.Streams is { } audioStreams)
             {
                 foreach (var s in audioStreams)
                 {
+                    if (!seenAudio.Add(s.StreamIndex)) continue;
                     list.Add(new PlaybackTrackInfo(
                         s.StreamIndex,
                         "audio",
@@ -846,6 +1139,23 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                         s.Language?.ToString(),
                         _player.Audio.Enabled && s.StreamIndex == currentAudioIdx));
                 }
+            }
+            if (!_player.AudioDemuxer.Disposed && _player.AudioDemuxer.AudioStreams is { } extAudioStreams)
+            {
+                foreach (var s in extAudioStreams)
+                {
+                    if (!seenAudio.Add(s.StreamIndex)) continue;
+                    list.Add(new PlaybackTrackInfo(
+                        s.StreamIndex,
+                        "audio",
+                        s.Title,
+                        s.Language?.ToString(),
+                        _player.Audio.Enabled && s.StreamIndex == currentAudioIdx));
+                }
+            }
+            if (seenAudio.Count == 0 && _activeRouteKind == AudioRouteKind.WinRtDolbyAtmos && _externalAudioClock is { IsActive: true })
+            {
+                list.Add(new PlaybackTrackInfo(0, "audio", _activeAudioRoute, null, true));
             }
 
             var currentVideoIdx = _player.Video.StreamIndex;
@@ -916,16 +1226,20 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         else
             reason = PlaybackEndReason.Stop;
 
+        if (reason is PlaybackEndReason.Eof or PlaybackEndReason.Error)
+            StopExternalBackend();
+
+        int endError = reason == PlaybackEndReason.Error ? -1 : 0;
         lock (_gate)
         {
             _fileEnded = true;
             _buffering = false;
             _endReason = reason;
-            _endError = reason == PlaybackEndReason.Error ? -1 : 0;
+            _endError = endError;
             _lastError = e.Error;
         }
 
-        var info = new PlaybackEndInfo(reason, _endError, PlaybackEndReasonText.Describe(reason), e.Error);
+        var info = new PlaybackEndInfo(reason, endError, PlaybackEndReasonText.Describe(reason), e.Error);
         SafeInvoke(() => EndFile?.Invoke(info));
         EmitSnapshot();
     }
@@ -934,6 +1248,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     {
         if (_disposed) return;
         lock (_gate) _buffering = true;
+        if (Volatile.Read(ref _externalBackend) is { } ext && !_userPaused && _player.Status == Status.Playing)
+        {
+            _resumeExternalOnBufferingComplete = true;
+            try { ext.Pause(); } catch { }
+        }
         EmitSnapshot();
     }
 
@@ -942,7 +1261,14 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         if (_disposed) return;
         lock (_gate) _buffering = false;
         if (e.Success)
+        {
+            if (_resumeExternalOnBufferingComplete && !_userPaused && _player.Status == Status.Playing)
+            {
+                _resumeExternalOnBufferingComplete = false;
+                try { Volatile.Read(ref _externalBackend)?.Play(); } catch { }
+            }
             SafeInvoke(() => PlaybackRestart?.Invoke());
+        }
         EmitSnapshot();
     }
 
@@ -984,13 +1310,19 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     {
         try
         {
+            var seen = new HashSet<int>();
             var ids = new List<int>();
             if (_player.Audio.Streams is { } streams)
             {
                 foreach (var s in streams)
-                    if (s.StreamIndex >= 0) ids.Add(s.StreamIndex);
+                    if (s.StreamIndex >= 0 && seen.Add(s.StreamIndex)) ids.Add(s.StreamIndex);
             }
-            // 外挂音轨可能不在 VideoDemuxer.AudioStreams 中
+            // 外挂 DASH 音轨挂载在 AudioDemuxer 上，不在 VideoDemuxer.AudioStreams 中
+            if (!_player.AudioDemuxer.Disposed && _player.AudioDemuxer.AudioStreams is { } extStreams)
+            {
+                foreach (var s in extStreams)
+                    if (s.StreamIndex >= 0 && seen.Add(s.StreamIndex)) ids.Add(s.StreamIndex);
+            }
             if (ids.Count == 0 && _player.Audio.IsOpened && _player.Audio.StreamIndex >= 0)
                 ids.Add(_player.Audio.StreamIndex);
 
@@ -1006,11 +1338,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         var status = _player.Status;
         var audioOpened = _player.Audio.IsOpened;
         var externalActive = _externalAudioClock is { IsActive: true };
-        var audioTrackId = externalActive
-            ? "0"
-            : (_player.Audio.Enabled && _player.Audio.StreamIndex >= 0
-                ? _player.Audio.StreamIndex.ToString(CultureInfo.InvariantCulture)
-                : "no");
+        var (effectiveAudioTrackIds, audioTrackId) = ResolveSnapshotAudioTracks(
+            externalActive,
+            _audioTrackIds,
+            _player.Audio.Enabled,
+            _player.Audio.StreamIndex);
 
         bool superResActive = false;
         bool trueHdrActive = false;
@@ -1032,9 +1364,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             Speed = _player.Speed > 0 ? _player.Speed : 1.0,
             Volume = _volume,
             Mute = _mute,
-            EstimatedFrameNumber = _player.Video.FramesDisplayed,
-            TrackCount = _audioTrackIds.Length + (_player.Video.IsOpened ? 1 : 0),
-            AudioTrackIds = _audioTrackIds,
+            EstimatedFrameNumber = _player.Video.FramesPresented,
+            TrackCount = effectiveAudioTrackIds.Length + (_player.Video.IsOpened ? 1 : 0),
+            AudioTrackIds = effectiveAudioTrackIds,
             ContainerFps = _player.Video.FPS > 0 ? _player.Video.FPS : double.NaN,
             EstimatedVfFps = _player.Video.FPSCurrent > 0 ? _player.Video.FPSCurrent : double.NaN,
             CurrentAo = externalActive ? _activeAudioRoute : (audioOpened ? "xaudio2" : null),
@@ -1089,7 +1421,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             _currentRouteRequest = null;
         }
         var cts = Interlocked.Exchange(ref _loadCts, null);
-        try { cts?.Cancel(); cts?.Dispose(); } catch { }
+        try { cts?.Cancel(); } catch { }
 
         try { StopExternalBackend(); } catch { }
         try { UnhookPlayerEvents(); } catch { }

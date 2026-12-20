@@ -8,8 +8,8 @@ namespace BiliDesk.Services.Playback;
 /// 进程级 FlyleafLib Engine 一次性初始化器。
 /// 按以下顺序解析 FFmpeg 动态库目录：
 ///   1. 环境变量 BILIDESK_FFMPEG_PATH
-///   2. &lt;AppBaseDir&gt;\FFmpeg
-///   3. &lt;AppBaseDir&gt;\FFmpeg\win-x64
+///   2. &lt;AppBaseDir&gt;\FFmpeg\win-x64
+///   3. &lt;AppBaseDir&gt;\FFmpeg
 ///   4. ":FFmpeg"（由 Flyleaf 自动从程序目录向上搜索）
 /// </summary>
 public static class FlyleafBootstrap
@@ -59,19 +59,20 @@ public static class FlyleafBootstrap
     }
 
     public static string ResolveFFmpegPath()
-    {
-        var env = Environment.GetEnvironmentVariable("BILIDESK_FFMPEG_PATH");
-        if (!string.IsNullOrWhiteSpace(env) && Directory.Exists(env))
-            return env.Trim();
+        => ResolveFFmpegPath(AppContext.BaseDirectory, Environment.GetEnvironmentVariable("BILIDESK_FFMPEG_PATH"));
 
-        var baseDir = AppContext.BaseDirectory;
-        var direct = Path.Combine(baseDir, "FFmpeg");
-        if (Directory.Exists(direct))
-            return direct;
+    internal static string ResolveFFmpegPath(string baseDir, string? envPath)
+    {
+        if (!string.IsNullOrWhiteSpace(envPath) && Directory.Exists(envPath.Trim()))
+            return envPath.Trim();
 
         var winX64 = Path.Combine(baseDir, "FFmpeg", "win-x64");
         if (Directory.Exists(winX64))
             return winX64;
+
+        var direct = Path.Combine(baseDir, "FFmpeg");
+        if (Directory.Exists(direct))
+            return direct;
 
         return ":FFmpeg";
     }

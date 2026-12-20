@@ -333,6 +333,7 @@ public sealed class VideoPreviewService
 
             var config = new Config();
             config.Playback.AutoPlay = true;
+            config.Playback.SnapshotAlways = true;
             config.Video.HWAcceleration = false;
             config.Video.AllowHDRSwapchain = false;
             config.Subtitles.SearchLocal = false;
