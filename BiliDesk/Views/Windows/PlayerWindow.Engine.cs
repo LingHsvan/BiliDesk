@@ -405,8 +405,8 @@ public partial class PlayerWindow
             WritePlayerDebug($"[Timing] first-frame={_playWatch.ElapsedMilliseconds}ms\n");
             _playWatch = null;
         }
-        EngineVolume = _volumeCache;
-        EngineMute = false;
+        if (_seekMuteSavedVolume < 0 && !EngineMute)
+            EngineVolume = _volumeCache;
         if (EngineVolume >= 0) _audioOutagePolicy.NoteAoutReady();
         LogAudioStateOnce();
 
