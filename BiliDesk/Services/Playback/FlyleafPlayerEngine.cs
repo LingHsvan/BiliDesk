@@ -74,15 +74,25 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             int stopVersion,
             TimeSpan timeout,
             Func<bool> isDisposed,
+            Func<int> readCurrentLoadVersion,
             Action stopCleanup,
+            Action disposeCleanup,
             Action drainRetiredCts,
-            Action<string> log)
+            Action<string> log,
+            Action? afterPendingStopMarked = null)
         {
             bool entered = _gate.Wait(timeout);
             if (!entered)
             {
-                // 超时绝不无锁穿透清理：仅标记待收尾版本，由当前持锁方退出时在锁内完成收尾
+                // 超时绝不无锁穿透清理：仅标记待收尾版本，并与 ReleaseGateAndFinalize 做 Dekker 非阻塞复检配对
                 Volatile.Write(ref _stopPendingVersion, stopVersion);
+                afterPendingStopMarked?.Invoke();
+                if (_gate.Wait(0))
+                {
+                    ReleaseGateAndFinalize(isDisposed, readCurrentLoadVersion, stopCleanup, disposeCleanup, drainRetiredCts);
+                    return true;
+                }
+
                 log("[flyleaf] Stop 等锁超时，已取消当前加载并延迟至持锁方退出时收尾");
                 return false;
             }
@@ -95,7 +105,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             }
             finally
             {
-                ReleaseGateAndFinalize(isDisposed, () => -1, stopCleanup, () => { }, drainRetiredCts);
+                ReleaseGateAndFinalize(isDisposed, readCurrentLoadVersion, stopCleanup, disposeCleanup, drainRetiredCts);
             }
             return true;
         }
@@ -1495,7 +1505,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 stopVersion,
                 TimeSpan.FromSeconds(5),
                 () => _disposed,
+                () => Volatile.Read(ref _loadVersion),
                 PerformStopUnderGate,
+                PerformDisposeUnderGate,
                 DrainRetiredLoadCts,
                 SafeLog);
         }

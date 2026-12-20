@@ -137,7 +137,9 @@ public class FlyleafPlaybackContractTests
             stopVersion: 3,
             timeout: TimeSpan.FromMilliseconds(20),
             isDisposed: () => false,
+            readCurrentLoadVersion: () => 3,
             stopCleanup: () => stopCalls++,
+            disposeCleanup: () => { },
             drainRetiredCts: () => drainCalls++,
             log: _ => { });
 
@@ -167,7 +169,9 @@ public class FlyleafPlaybackContractTests
             stopVersion: 3,
             timeout: TimeSpan.FromMilliseconds(20),
             isDisposed: () => false,
+            readCurrentLoadVersion: () => 4,
             stopCleanup: () => stopCalls++,
+            disposeCleanup: () => { },
             drainRetiredCts: () => { },
             log: _ => { });
         Assert.False(entered);
@@ -247,7 +251,9 @@ public class FlyleafPlaybackContractTests
             stopVersion: 2,
             timeout: TimeSpan.FromMilliseconds(20),
             isDisposed: () => false,
+            readCurrentLoadVersion: () => 3,
             stopCleanup: () => stopCalls++,
+            disposeCleanup: () => disposeCalls++,
             drainRetiredCts: () => drainCalls++,
             log: _ => { }));
 
@@ -269,6 +275,93 @@ public class FlyleafPlaybackContractTests
 
         Assert.Equal(0, stopCalls);
         Assert.Equal(1, disposeCalls);
+        Assert.Equal(1, drainCalls);
+    }
+
+    [Fact]
+    public void RouteGateLifecycle_StopWithGate_RunsRealDisposeCleanupWhenDisposeTimesOutDuringStop()
+    {
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        int disposed = 0;
+        int stopCalls = 0;
+        int disposeCalls = 0;
+        int drainCalls = 0;
+
+        Assert.True(lifecycle.StopWithGate(
+            stopVersion: 7,
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => Volatile.Read(ref disposed) != 0,
+            readCurrentLoadVersion: () => 8,
+            stopCleanup: () =>
+            {
+                stopCalls++;
+                // 模拟 Stop 持锁期间并发触发 Dispose 并因等锁超时置位 _disposePending
+                Volatile.Write(ref disposed, 1);
+                Assert.True(lifecycle.TryRequestDispose());
+                bool disposeEntered = lifecycle.DisposeWithGate(
+                    timeout: TimeSpan.FromMilliseconds(20),
+                    isDisposed: () => true,
+                    readCurrentLoadVersion: () => 8,
+                    stopCleanup: () => stopCalls++,
+                    disposeCleanup: () => disposeCalls++,
+                    drainRetiredCts: () => drainCalls++,
+                    log: _ => { });
+                Assert.False(disposeEntered);
+                Assert.True(lifecycle.IsDisposePending);
+            },
+            disposeCleanup: () => disposeCalls++,
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { }));
+
+        Assert.Equal(1, stopCalls);
+        Assert.Equal(1, disposeCalls);
+        Assert.Equal(1, drainCalls);
+        Assert.False(lifecycle.IsDisposePending);
+        Assert.True(lifecycle.IsFinalCleanupCompleted);
+
+        // 再次调用 DisposeWithGate 必须严格幂等，不再重复执行 disposeCleanup
+        Assert.True(lifecycle.DisposeWithGate(
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => true,
+            readCurrentLoadVersion: () => 8,
+            stopCleanup: () => stopCalls++,
+            disposeCleanup: () => disposeCalls++,
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { }));
+        Assert.Equal(1, disposeCalls);
+        Assert.Equal(1, drainCalls);
+    }
+
+    [Fact]
+    public void RouteGateLifecycle_StopWithGate_TimeoutDekkerRecheck_CompletesStopImmediatelyWhenGateReleased()
+    {
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        Assert.True(lifecycle.WaitForGate(0));
+
+        int stopCalls = 0;
+        int drainCalls = 0;
+        bool completed = lifecycle.StopWithGate(
+            stopVersion: 9,
+            timeout: TimeSpan.FromMilliseconds(20),
+            isDisposed: () => false,
+            readCurrentLoadVersion: () => 9,
+            stopCleanup: () => stopCalls++,
+            disposeCleanup: () => { },
+            drainRetiredCts: () => drainCalls++,
+            log: _ => { },
+            afterPendingStopMarked: () =>
+            {
+                // 模拟持锁方恰好在超时返回与写入 _stopPendingVersion 之间完成退出释放锁
+                lifecycle.ReleaseGateAndFinalize(
+                    isDisposed: () => false,
+                    readCurrentLoadVersion: () => 8,
+                    stopCleanup: () => stopCalls++,
+                    disposeCleanup: () => { },
+                    drainRetiredCts: () => { });
+            });
+
+        Assert.True(completed);
+        Assert.Equal(1, stopCalls);
         Assert.Equal(1, drainCalls);
     }
 
