@@ -42,6 +42,7 @@ public partial class PlayerWindow : FluentWindow
         _videoOverlayIntegrated = false;
         try { VideoView.Content = null; } catch { }
         try { _overlayKeyboardWindow?.Hide(); } catch { }
+        UnhookVideoHostInputWindows();
     }
 
     // ------------------------------------------------------------ 把浮层变成主窗口的子 HWND
@@ -460,58 +461,128 @@ public partial class PlayerWindow : FluentWindow
     private void OnVideoOverlayDpiChanged(object? sender, DpiChangedEventArgs e) => SyncVideoOverlayWithVideoView();
 
     /// <summary>
-    /// 把键盘与鼠标侧键处理也挂到 VideoView 的那个浮动覆盖层窗口上。
-    ///
-    /// 为什么必须这么做: 弹幕层 + 播放控制栏渲染在 ForegroundWindow 里(见上面 airspace 的说明)。
-    /// 它现在是主窗口的子 HWND, 但仍是独立的 HwndSource; 鼠标点视频区/控制栏会把焦点
-    /// 交给它, 于是按键全部由它接收, PlayerWindow 的 PreviewKeyDown 一次都不会触发 ——
-    /// 快捷键(空格/方向键/F/D)全哑。点一下右侧信息栏焦点回到 PlayerWindow 才恢复正常。
-    ///
-    /// 鼠标侧键是同一个道理: 指针在视频区上时, 事件属于那个浮动窗口, 根本不会路由到
-    /// PlayerWindow —— 所以两个事件都要在这儿补一份。
-    ///
-    /// 与其在每次点击后抢回焦点(更容易和 Slider 拖动打架), 不如两个窗口共用一套处理:
-    /// 谁拿到焦点都一样。属性是库的 private 成员, 拿不到就静默跳过。
+    /// 早期订阅 FlyleafHost 的 OverlayCreated / SurfaceCreated 事件，
+    /// 确保无论两个子窗口在 OnLoaded 之前还是之后创建都能第一时间挂载快捷键与滚轮处理。
     /// </summary>
-    private void HookOverlayKeyboard()
+    private void HookVideoHostWindowEvents()
+    {
+        if (VideoView is not FlyleafVideoView fv) return;
+        fv.OverlayCreated -= OnVideoHostChildWindowCreated;
+        fv.OverlayCreated += OnVideoHostChildWindowCreated;
+        fv.SurfaceCreated -= OnVideoHostChildWindowCreated;
+        fv.SurfaceCreated += OnVideoHostChildWindowCreated;
+        HookVideoHostInputWindows();
+    }
+
+    private void UnhookVideoHostWindowEvents()
+    {
+        if (VideoView is not FlyleafVideoView fv) return;
+        fv.OverlayCreated -= OnVideoHostChildWindowCreated;
+        fv.SurfaceCreated -= OnVideoHostChildWindowCreated;
+    }
+
+    private void OnVideoHostChildWindowCreated(object? sender, EventArgs e)
+    {
+        if (_closing) return;
+        HookVideoHostInputWindows();
+    }
+
+    /// <summary>焦点是否仍处于播放器主窗口、Overlay 或 Surface 任意一个子窗口内。</summary>
+    private bool IsPlayerWindowFamilyActive
+        => IsActive
+           || _overlayKeyboardWindow?.IsActive == true
+           || _surfaceKeyboardWindow?.IsActive == true;
+
+    /// <summary>兼容既有调用点：同时挂载 Overlay 与 Surface 两个子窗口的键盘/滚轮/激活事件。</summary>
+    private void HookOverlayKeyboard() => HookVideoHostInputWindows();
+
+    /// <summary>
+    /// 把键盘与鼠标侧键/滚轮处理同时挂到 FlyleafHost 的 Overlay 与 Surface 两个子窗口上。
+    ///
+    /// 根因：FlyleafHost 的 Surface 与 Overlay 都是主窗口的独立 WS_CHILD HwndSource，
+    /// 点击视频区时焦点可能落在 Overlay 或 Surface 任一窗口上；漏挂 Surface 会导致
+    /// 方向键、空格、音量键等快捷键全部失效，或误触发失焦收尾。
+    /// </summary>
+    private void HookVideoHostInputWindows()
     {
         if (_closing) return;
         try
         {
-            if (VideoView.ForegroundWindow is not Window fw) return;
-            if (ReferenceEquals(fw, _overlayKeyboardWindow)) return;
-            _overlayKeyboardWindow = fw;
+            if (VideoView.ForegroundWindow is Window fw)
+                HookInputWindow(fw, ref _overlayKeyboardWindow, isOverlay: true);
+
+            if (VideoView is FlyleafVideoView fv && fv.SurfaceWindow is Window sw &&
+                !ReferenceEquals(sw, _overlayKeyboardWindow))
+                HookInputWindow(sw, ref _surfaceKeyboardWindow, isOverlay: false);
+        }
+        catch { /* 拿不到就算了, 键盘至少在主窗口里是可用的 */ }
+    }
+
+    private void HookInputWindow(Window win, ref Window? cached, bool isOverlay)
+    {
+        if (ReferenceEquals(win, cached)) return;
+        if (cached != null)
+            UnhookInputWindow(cached);
+        cached = win;
+
+        if (isOverlay)
+        {
             // FlyleafHost 内部已将 Overlay SetParent 为 Surface 子窗口（Surface 再为 Owner 子窗口），
             // 绝不可再把 Overlay 重新 SetParent 回主窗口（会落到 Surface 后方被遮挡）。
             if (VideoView is not FlyleafVideoView)
-                IntegrateVideoOverlayIntoWindow(fw);
+                IntegrateVideoOverlayIntoWindow(win);
             // 覆盖层窗口不是 FluentWindow, 不会自动跟随 UiFont:
             //   控制栏与它里面的弹层(Popup)都被搬进这层覆盖窗口, 字体继承也跟着改到它身上 ——
             //   它的 FontFamily 是系统默认的 "Segoe UI" 栈, 既没有用户选的字体, 也没有
             //   UiFont.ScriptFallback(Tahoma)。阿拉伯/希伯来等脚本在 WPF 里不会自动回退,
             //   于是 lan_doc 为「العربية」的轨道只剩拼在后面的「 · AI」, 看着就是一个空白项。
-            fw.FontFamily = UiFont.Current;
-            fw.PreviewKeyDown += OnPreviewKeyDown;
-            // 长按 → 的"松开"也挂上来: 键盘焦点压在视频区时, KeyDown/KeyUp 都属于这层
-            //   浮动窗口(WPF 跨 HWND 不会把 KeyUp 送到播放器主窗口)。漏了这条, 长按会一直
-            //   停在 3 倍速上。
-            fw.PreviewKeyUp += OnPreviewKeyUp;
-            fw.PreviewMouseDown += OnPreviewMouseDown;
-            // 滚轮也要挂上来: 鼠标压在视频画面上时事件属于这层浮动窗口(见 OnVideoAreaMouseWheel)
-            fw.PreviewMouseWheel += OnVideoAreaMouseWheel;
-            // 激活点击补偿: 这层窗口不是激活窗口时, 点视频区的第一次点击只会把它激活,
-            //   WPF 不会把这次点击报成鼠标事件 —— 表现就是"点一下只是把播放器叫到前面,
-            //   再点一下才暂停"。见 OnOverlayActivated。
-            fw.Activated += OnOverlayActivated;
-            // 失焦兜底也必须挂上来: 点过视频区之后焦点就归这层覆盖窗口,
-            //   这时切走整个程序, 主窗口早已是失活状态, 不会再收到 Deactivated ——
-            //   只挂主窗口的话, 长按倍速的临时速率与浮层都不会被收掉。
-            //   处理函数里有"是否还在播放器体系内"的延迟判定, 焦点在两层之间来回切不会误收。
-            fw.Deactivated += OnPlayerDeactivated;
-            // 这个窗口不该出现在任务栏里(它是跟随主窗口的装饰层)
-            fw.ShowInTaskbar = false;
+            win.FontFamily = UiFont.Current;
         }
-        catch { /* 拿不到就算了, 键盘至少在主窗口里是可用的 */ }
+
+        win.PreviewKeyDown -= OnPreviewKeyDown;
+        win.PreviewKeyDown += OnPreviewKeyDown;
+        // 长按 → 的"松开"也挂上来: 键盘焦点压在视频区时, KeyDown/KeyUp 都属于该子窗口
+        //   (WPF 跨 HWND 不会把 KeyUp 送到播放器主窗口)。漏了这条, 长按会一直停在 3 倍速上。
+        win.PreviewKeyUp -= OnPreviewKeyUp;
+        win.PreviewKeyUp += OnPreviewKeyUp;
+        win.PreviewMouseDown -= OnPreviewMouseDown;
+        win.PreviewMouseDown += OnPreviewMouseDown;
+        // 滚轮也要挂上来: 鼠标压在视频画面上时事件属于该子窗口(见 OnVideoAreaMouseWheel)
+        win.PreviewMouseWheel -= OnVideoAreaMouseWheel;
+        win.PreviewMouseWheel += OnVideoAreaMouseWheel;
+        // 激活点击补偿: 子窗口不是激活窗口时, 点视频区的第一次点击只会把它激活,
+        //   WPF 不会把这次点击报成鼠标事件。见 OnOverlayActivated。
+        win.Activated -= OnOverlayActivated;
+        win.Activated += OnOverlayActivated;
+        // 失焦兜底也必须挂上来: 处理函数里有"是否还在播放器体系内"的延迟判定,
+        //   焦点在主窗口/Overlay/Surface 之间切换不会误收。
+        win.Deactivated -= OnPlayerDeactivated;
+        win.Deactivated += OnPlayerDeactivated;
+        // 这个窗口不该出现在任务栏里(它是跟随主窗口的装饰层)
+        win.ShowInTaskbar = false;
+    }
+
+    private void UnhookVideoHostInputWindows()
+    {
+        UnhookInputWindow(_overlayKeyboardWindow);
+        _overlayKeyboardWindow = null;
+        UnhookInputWindow(_surfaceKeyboardWindow);
+        _surfaceKeyboardWindow = null;
+    }
+
+    private void UnhookInputWindow(Window? win)
+    {
+        if (win == null) return;
+        try
+        {
+            win.PreviewKeyDown -= OnPreviewKeyDown;
+            win.PreviewKeyUp -= OnPreviewKeyUp;
+            win.PreviewMouseDown -= OnPreviewMouseDown;
+            win.PreviewMouseWheel -= OnVideoAreaMouseWheel;
+            win.Activated -= OnOverlayActivated;
+            win.Deactivated -= OnPlayerDeactivated;
+        }
+        catch { /* 窗口可能已销毁 */ }
     }
 
     /// <summary>
@@ -936,4 +1007,7 @@ public partial class PlayerWindow : FluentWindow
 
     /// <summary>已经挂过键盘处理的覆盖层窗口(避免重复订阅)</summary>
     private Window? _overlayKeyboardWindow;
+
+    /// <summary>已经挂过键盘处理的底层 Surface 窗口(避免重复订阅)</summary>
+    private Window? _surfaceKeyboardWindow;
 }

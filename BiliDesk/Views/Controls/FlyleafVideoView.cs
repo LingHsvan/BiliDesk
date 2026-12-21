@@ -20,6 +20,9 @@ public sealed class FlyleafVideoView : FlyleafHost
     /// <summary>承载弹幕/控制栏/遮罩的透明浮层窗口（FlyleafHost.Overlay）。</summary>
     public Window? ForegroundWindow => Overlay;
 
+    /// <summary>底层视频渲染窗口（FlyleafHost.Surface）。</summary>
+    public Window? SurfaceWindow => Surface;
+
     /// <summary>标明浮层几何与 Z 序由 FlyleafHost 自身管理，无需外部重新 SetParent。</summary>
     public bool UsesManagedOverlay => true;
 

@@ -59,7 +59,7 @@ public partial class PlayerWindow
         }
     }
 
-    /// <summary>播放位置(毫秒)：不可用返回 -1。赋值为绝对跳转（精确到帧）。</summary>
+    /// <summary>播放位置(毫秒)：不可用返回 -1。常规赋值走关键帧快跳（exact: false）。</summary>
     private long EngineTimeMs
     {
         get
@@ -72,7 +72,7 @@ public partial class PlayerWindow
         {
             var e = _engine;
             if (e == null || value < 0) return;
-            try { e.Seek(value / 1000.0, exact: true); } catch { }
+            try { e.Seek(value / 1000.0, exact: false); } catch { }
         }
     }
 

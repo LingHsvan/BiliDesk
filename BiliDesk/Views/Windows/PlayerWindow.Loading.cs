@@ -2322,11 +2322,17 @@ public partial class PlayerWindow : FluentWindow
                     $"[Resume] plan pos={resumeMs}ms source={resumePlan.Source} dur={durMs}ms " +
                     $"valid={resumeValid}\n");
             var started = false;
+            var startMs = ResumePolicy.ResolveStartSeekMs(
+                _resumeAfterSwitchMs,
+                durMs,
+                _resumeIsSeekTarget,
+                isLocalPlayback: _isListenMode ? false : local != null);
+            _resumeByStartTime = startMs > 0;
             if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
             {
                 _listenResumeMs = 0;
                 ShowLoading("正在切换到听视频…");
-                started = PlayMedia(BuildMedia(_listenAudioUrl!, null));
+                started = PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs));
             }
             else
             {
@@ -2337,7 +2343,7 @@ public partial class PlayerWindow : FluentWindow
                     _isListenMode = false;
                     ApplyListenMode(false);
                 }
-                started = PlayMedia(BuildMedia(url, playAudio));
+                started = PlayMedia(BuildMedia(url, playAudio, startMs));
             }
             if (started && resumeValid)
             {
