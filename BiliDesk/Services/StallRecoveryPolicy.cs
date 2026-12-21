@@ -37,7 +37,11 @@ public enum StallRecoveryAction
 ///   之后      按 8s / 15s / 25s 退避再试, 最多 3 次
 ///   仍失败    收手(GiveUp), 让 UI 给出「重试」入口, 不再无限转圈
 ///
-/// 位置一旦推进就 <see cref="OnAdvance"/> 全部归零: 卡顿结束了, 重建预算也该还回去。
+/// 重建后不再因为"位置往前动了一点点"就立刻 <see cref="Reset"/>:
+/// 关键帧吸附回弹(如 57533ms → 55016ms → 57683ms)只算短距离反复播放, 必须持续稳定推进
+/// 超过阈值(连续推进 ≥12s 且媒体进度前进 ≥10s, 或越过上次重建点 +5s 并稳定播放 ≥3s)才归还预算。
+/// 同一关键帧区间内再次重建时, <see cref="LastRebuildUseExactSeek"/> 置为 true 以引导精确跳转,
+/// 并继续计入 <see cref="MaxRebuilds"/> 耗尽保护。
 /// </summary>
 public sealed class StallRecoveryPolicy
 {
@@ -49,6 +53,21 @@ public sealed class StallRecoveryPolicy
 
     /// <summary>整段卡顿最多重建几次(每次都是一次完整重新拉流)</summary>
     public const int MaxRebuilds = 3;
+
+    /// <summary>重建后需持续稳定推进多久(毫秒)才重置重建计数。</summary>
+    public const long StableAdvanceDurationMs = 12_000;
+
+    /// <summary>连续稳定推进期间至少前进多少媒体时间(毫秒)才重置重建计数。</summary>
+    public const long StableAdvanceMinDeltaMs = 10_000;
+
+    /// <summary>位置越过上次重建点多少毫秒后开始计入"稳定越过"观察窗。</summary>
+    public const long StableAdvanceDistanceMs = 5_000;
+
+    /// <summary>越过上次重建点 + <see cref="StableAdvanceDistanceMs"/> 后需再稳定播放多久(毫秒)才重置计数。</summary>
+    public const long StableAdvanceAfterPassMs = 3_000;
+
+    /// <summary>判断两次卡顿是否落在同一关键帧区间的窗口(毫秒, 覆盖常见 5s GOP)。</summary>
+    public const long SameKeyframeWindowMs = 6_000;
 
     /// <summary>两次重建之间的退避(第 1/2/3 次之后)。给新 input 留出起播时间。</summary>
     private static readonly long[] BackoffMs = { 8_000, 15_000, 25_000 };
@@ -64,6 +83,24 @@ public sealed class StallRecoveryPolicy
 
     /// <summary>已经放弃(等待用户手动重试)</summary>
     private bool _gaveUp;
+
+    /// <summary>上一次触发自愈重建时的播放位置(毫秒, -1 = 未知或尚未重建)。</summary>
+    private long _lastRebuildPosMs = -1;
+
+    /// <summary>重建后持续推进开始的墙钟时刻(毫秒, -1 = 未在推进)。</summary>
+    private long _advanceSinceMs = -1;
+
+    /// <summary>重建后持续推进起点处的媒体位置(毫秒, -1 = 未知)。</summary>
+    private long _advanceStartPosMs = -1;
+
+    /// <summary>最近一次推进上报的媒体位置(用于检测关键帧回弹/倒退)。</summary>
+    private long _lastAdvancePosMs = -1;
+
+    /// <summary>位置越过 _lastRebuildPosMs + StableAdvanceDistanceMs 的墙钟起点(-1 = 尚未越过)。</summary>
+    private long _passedRebuildSinceMs = -1;
+
+    /// <summary>最近一次 <see cref="StallRecoveryAction.Rebuild"/> 是否建议改用精确跳转(命中同关键帧区间)。</summary>
+    public bool LastRebuildUseExactSeek { get; private set; }
 
     /// <summary>本段卡顿里已经重建过几次(写诊断日志用)</summary>
     public int Rebuilds => _rebuilds;
@@ -81,26 +118,105 @@ public sealed class StallRecoveryPolicy
         _nextAttemptAt = long.MaxValue;
         _rebuilds = 0;
         _gaveUp = false;
+        _lastRebuildPosMs = -1;
+        LastRebuildUseExactSeek = false;
+        ClearAdvanceTracking();
     }
 
-    /// <summary>位置推进了: 卡顿结束, 重建预算一并作废(下次卡顿重新拥有 3 次机会)</summary>
-    public void OnAdvance() => Reset();
+    private void ClearAdvanceTracking()
+    {
+        _advanceSinceMs = -1;
+        _advanceStartPosMs = -1;
+        _lastAdvancePosMs = -1;
+        _passedRebuildSinceMs = -1;
+    }
 
-    /// <summary>位置不再冻结(暂停 / seek / 播完等): 只清"冻结起点", 保留重建预算与退避。</summary>
+    /// <summary>
+    /// 位置推进了一拍: 立即解除冻结态; 仅在持续稳定推进超过阈值时才归还重建预算,
+    /// 防止关键帧吸附回弹(例如 57533ms → 55016ms → 57683ms)反复清零造成无限第 1 次重建。
+    /// </summary>
+    public void OnAdvance(long nowMs, long posMs)
+    {
+        _frozenSince = -1;
+
+        if (_rebuilds == 0)
+        {
+            Reset();
+            return;
+        }
+
+        if (_gaveUp) return;
+
+        if (posMs >= 0)
+        {
+            // 若发生关键帧吸附回弹/明显倒退, 重新计算稳定推进窗口
+            if (_lastAdvancePosMs >= 0 && posMs < _lastAdvancePosMs - 1_000)
+            {
+                _advanceSinceMs = nowMs;
+                _advanceStartPosMs = posMs;
+                _passedRebuildSinceMs = -1;
+            }
+            else if (_advanceSinceMs < 0)
+            {
+                _advanceSinceMs = nowMs;
+                _advanceStartPosMs = posMs;
+            }
+            _lastAdvancePosMs = posMs;
+
+            // 条件 1: 位置越过上次重建点 + 5s 后, 再稳定推进 ≥3s
+            if (_lastRebuildPosMs >= 0 && posMs >= _lastRebuildPosMs + StableAdvanceDistanceMs)
+            {
+                if (_passedRebuildSinceMs < 0) _passedRebuildSinceMs = nowMs;
+                if (nowMs - _passedRebuildSinceMs >= StableAdvanceAfterPassMs)
+                {
+                    Reset();
+                    return;
+                }
+            }
+            else
+            {
+                _passedRebuildSinceMs = -1;
+            }
+
+            // 条件 2: 连续推进墙钟 ≥12s 且媒体位置真实前进 ≥10s(无回弹/无卡顿)
+            if (_advanceSinceMs >= 0 && nowMs - _advanceSinceMs >= StableAdvanceDurationMs &&
+                _advanceStartPosMs >= 0 && posMs - _advanceStartPosMs >= StableAdvanceMinDeltaMs)
+            {
+                Reset();
+            }
+            return;
+        }
+
+        // 无位置上下文时, 退化为要求连续推进 ≥12s 才清零
+        if (_advanceSinceMs < 0)
+        {
+            _advanceSinceMs = nowMs;
+            return;
+        }
+        if (nowMs - _advanceSinceMs >= StableAdvanceDurationMs)
+            Reset();
+    }
+
+    /// <summary>位置不再冻结(暂停 / seek / 播完等): 只清"冻结起点"与稳定推进计时, 保留重建预算与退避。</summary>
     /// <remarks>
-    /// 为什么不能顺手 <see cref="Reset"/>: 重建后 LibVLC 会先进入 Opening/Buffering,
+    /// 为什么不能顺手 <see cref="Reset"/>: 重建后播放器会先进入 Opening/Buffering,
     /// 那几秒位置本来就不动, 调用方会走这个分支。如果这里把预算也清了, 就会
     /// "重建 → 归零 → 再重建"无限循环 —— 正是 _seekRebuildTried 那条注释里踩过的坑。
     /// </remarks>
-    public void OnUnfrozen() => _frozenSince = -1;
+    public void OnUnfrozen()
+    {
+        _frozenSince = -1;
+        ClearAdvanceTracking();
+    }
 
     /// <summary>
     /// 心跳调用一次。返回此刻该执行的动作。
     /// </summary>
     /// <param name="nowMs">当前时刻(Environment.TickCount64)</param>
-    /// <param name="frozen">播放位置是否已经停住(由调用方按 _mp.Time 判定)</param>
+    /// <param name="frozen">播放位置是否已经停住</param>
     /// <param name="recoverable">此刻是否**允许**动播放器(不在拖动/seek 等待/重建途中, 且播放器确实在播)</param>
-    public StallRecoveryAction Tick(long nowMs, bool frozen, bool recoverable)
+    /// <param name="posMs">当前卡顿点的媒体位置(毫秒, -1 = 未知)</param>
+    public StallRecoveryAction Tick(long nowMs, bool frozen, bool recoverable, long posMs = -1)
     {
         if (_gaveUp) return StallRecoveryAction.None;
 
@@ -110,6 +226,7 @@ public sealed class StallRecoveryPolicy
             return StallRecoveryAction.None;
         }
 
+        ClearAdvanceTracking();
         if (_frozenSince < 0) _frozenSince = nowMs;
         var age = nowMs - _frozenSince;
 
@@ -126,6 +243,9 @@ public sealed class StallRecoveryPolicy
                 return StallRecoveryAction.GiveUp;
             }
 
+            LastRebuildUseExactSeek = posMs >= 0 && _lastRebuildPosMs >= 0
+                && Math.Abs(posMs - _lastRebuildPosMs) <= SameKeyframeWindowMs;
+            if (posMs >= 0) _lastRebuildPosMs = posMs;
             _rebuilds++;
             _frozenSince = nowMs;
             _nextAttemptAt = nowMs + BackoffMs[Math.Min(_rebuilds - 1, BackoffMs.Length - 1)];
@@ -137,6 +257,8 @@ public sealed class StallRecoveryPolicy
         if (!recoverable) return StallRecoveryAction.ShowHint;
         if (age < RebuildAfterMs) return StallRecoveryAction.ShowHint;
 
+        LastRebuildUseExactSeek = false;
+        _lastRebuildPosMs = posMs >= 0 ? posMs : -1;
         _rebuilds = 1;
         // 冻结起点前移: 新 input 需要一段起播时间, 别在它还没起来时又判"还在卡"。
         _frozenSince = nowMs;
