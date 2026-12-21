@@ -1,0 +1,327 @@
+using System;
+using BiliDesk.Services.Playback;
+using BiliDesk.Services.Playback.Audio;
+using FlyleafLib.MediaPlayer;
+using Windows.Media.Playback;
+using Xunit;
+
+namespace BiliDesk.Tests;
+
+/// <summary>
+/// 覆盖路由 B（WinRT Dolby Atmos）播放态状态机、Seek 合并、缓冲完成音画对齐及 ScreamerVASD 大偏差再同步保护。
+/// </summary>
+public class WinRtDolbyPlaybackSyncTests
+{
+    private sealed class FakeWinRtProvider : IWinRtPositionProvider
+    {
+        public TimeSpan Position { get; set; }
+        public double PlaybackRate { get; set; } = 1.0;
+        public bool IsPlaying { get; set; }
+    }
+
+    [Fact]
+    public void Pause_Seek_PlayBeforeSeekCompleted_RetriesPlayWhenStillPaused()
+    {
+        long qpc = 10_000_000;
+        var provider = new FakeWinRtProvider { Position = TimeSpan.FromSeconds(10), IsPlaying = false };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+
+        // 1) Pause
+        Assert.True(sm.RequestPause());
+        Assert.False(sm.DesiredPlaying);
+        clock.NotifyPauseResume();
+
+        // 2) Seek(72.2)
+        long targetTicks = TimeSpan.FromSeconds(72.2).Ticks;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(targetTicks));
+        Assert.True(sm.SeekInFlight);
+        clock.NotifySeek(targetTicks);
+
+        // 3) Play() 在 SeekCompleted 前调用：置期望播放态，并标记当前仍在 Seek 中
+        Assert.True(sm.RequestPlay(out bool isSeeking));
+        Assert.True(isSeeking);
+        Assert.True(sm.DesiredPlaying);
+        clock.NotifyPauseResume();
+
+        // 4) SeekCompleted 返回时底层仍处于 Paused -> 必须解除屏蔽并自动补发一次 Play()
+        provider.Position = TimeSpan.FromSeconds(72.2);
+        var completed = sm.OnSeekCompleted(MediaPlaybackState.Paused);
+        Assert.Null(completed.CoalescedTargetTicks);
+        Assert.True(completed.NotifyClockSeekCompleted);
+        Assert.True(completed.ShouldRetryPlay);
+        Assert.Equal(1, completed.RetryAttempt);
+        Assert.False(completed.LogRetryExhausted);
+        Assert.False(sm.SeekInFlight);
+
+        clock.NotifySeekCompleted();
+        Assert.Equal(targetTicks, clock.GetPositionTicks());
+    }
+
+    [Fact]
+    public void RapidConsecutiveSeeks_CoalesceToLatestTarget_AndConvergeClock()
+    {
+        long qpc = 0;
+        var provider = new FakeWinRtProvider { Position = TimeSpan.FromSeconds(10), IsPlaying = true };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+        sm.RequestPlay(out _);
+
+        long target1 = TimeSpan.FromSeconds(52.3).Ticks;
+        long target2 = TimeSpan.FromSeconds(28.2).Ticks;
+
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(target1));
+        clock.NotifySeek(target1);
+
+        qpc += TimeSpan.FromMilliseconds(80).Ticks;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Coalesce, sm.RequestSeek(target2));
+        clock.NotifySeek(target2);
+        Assert.Equal(target2, sm.PendingSeekTargetTicks);
+
+        // 第一次 SeekCompleted（对应 52.3s）返回时必须立即补发最新目标 28.2s，且暂不解除时钟屏蔽
+        provider.Position = TimeSpan.FromSeconds(52.3);
+        var first = sm.OnSeekCompleted(MediaPlaybackState.Playing);
+        Assert.Equal(target2, first.CoalescedTargetTicks);
+        Assert.False(first.NotifyClockSeekCompleted);
+        Assert.False(first.ShouldRetryPlay);
+        Assert.True(sm.SeekInFlight);
+
+        clock.NotifySeek(target2);
+        Assert.Equal(target2, clock.GetPositionTicks());
+
+        // 第二次 SeekCompleted（对应 28.2s）返回后才清除在途 Seek 并收敛到 28.2s
+        provider.Position = TimeSpan.FromSeconds(28.2);
+        var second = sm.OnSeekCompleted(MediaPlaybackState.Playing);
+        Assert.Null(second.CoalescedTargetTicks);
+        Assert.True(second.NotifyClockSeekCompleted);
+        Assert.False(second.ShouldRetryPlay);
+        Assert.False(sm.SeekInFlight);
+
+        clock.NotifySeekCompleted();
+        Assert.Equal(target2, clock.GetPositionTicks());
+    }
+
+    [Fact]
+    public void CoalescedSeekWithinThreshold_DoesNotDispatchRedundantSeek()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+
+        long target = TimeSpan.FromSeconds(52.3).Ticks;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(target));
+        Assert.Equal(
+            WinRtDolbyAudioBackend.SeekRequestAction.Coalesce,
+            sm.RequestSeek(target + TimeSpan.FromMilliseconds(30).Ticks));
+
+        var decision = sm.OnSeekCompleted(MediaPlaybackState.Paused);
+        Assert.Null(decision.CoalescedTargetTicks);
+        Assert.True(decision.NotifyClockSeekCompleted);
+        Assert.False(sm.SeekInFlight);
+    }
+
+    [Fact]
+    public void SeekInFlightPastTimeout_AllowsTimeoutDispatchWithoutDeadlock()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+
+        Assert.Equal(
+            WinRtDolbyAudioBackend.SeekRequestAction.Dispatch,
+            sm.RequestSeek(TimeSpan.FromSeconds(10).Ticks));
+
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks + 1;
+        Assert.Equal(
+            WinRtDolbyAudioBackend.SeekRequestAction.TimeoutDispatch,
+            sm.RequestSeek(TimeSpan.FromSeconds(45).Ticks));
+        Assert.True(sm.SeekInFlight);
+    }
+
+    [Fact]
+    public void UserPaused_NeverTriggersRetryPlayOnSeekCompletedOrStateCallbacks()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+
+        sm.RequestPause();
+        sm.RequestSeek(TimeSpan.FromSeconds(30).Ticks);
+
+        var seekDone = sm.OnSeekCompleted(MediaPlaybackState.Paused);
+        Assert.True(seekDone.NotifyClockSeekCompleted);
+        Assert.False(seekDone.ShouldRetryPlay);
+
+        var stateChanged = sm.OnPlaybackStateChanged(MediaPlaybackState.Paused);
+        Assert.False(stateChanged.ShouldRetryPlay);
+
+        var bufferingEnded = sm.OnBufferingEnded(MediaPlaybackState.Paused);
+        Assert.False(bufferingEnded.ShouldRetryPlay);
+        Assert.Equal(0, sm.PlayRetryCount);
+    }
+
+    [Fact]
+    public void RetryLimit_StopsInfiniteLoop_WhenSessionStaysPausedOrFlapsRapidly()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+        sm.RequestPlay(out _);
+
+        // 连续返回 Paused（含快速 Playing -> Paused 抖动）：最多补发 MaxPlayRetries 次
+        var r1 = sm.OnPlaybackStateChanged(MediaPlaybackState.Paused);
+        Assert.True(r1.ShouldRetryPlay);
+        Assert.Equal(1, r1.RetryAttempt);
+
+        // 100ms 内短暂 Playing 再跌回 Paused 不应重置重试预算
+        qpc += TimeSpan.FromMilliseconds(100).Ticks;
+        Assert.False(sm.OnPlaybackStateChanged(MediaPlaybackState.Playing).ShouldRetryPlay);
+        var r2 = sm.OnBufferingEnded(MediaPlaybackState.Paused);
+        Assert.True(r2.ShouldRetryPlay);
+        Assert.Equal(2, r2.RetryAttempt);
+
+        qpc += TimeSpan.FromMilliseconds(100).Ticks;
+        sm.RequestSeek(TimeSpan.FromSeconds(15).Ticks);
+        var r3 = sm.OnSeekCompleted(MediaPlaybackState.Paused);
+        Assert.True(r3.ShouldRetryPlay);
+        Assert.Equal(3, r3.RetryAttempt);
+
+        // 第 4 次起拒绝补发，且仅在首次触顶时请求日志告警
+        var r4 = sm.OnPlaybackStateChanged(MediaPlaybackState.Paused);
+        Assert.False(r4.ShouldRetryPlay);
+        Assert.True(r4.LogRetryExhausted);
+
+        var r5 = sm.OnBufferingEnded(MediaPlaybackState.Paused);
+        Assert.False(r5.ShouldRetryPlay);
+        Assert.False(r5.LogRetryExhausted);
+
+        // 稳定播放超过 1 秒后重置重试预算
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.StablePlayingResetTicks + 1;
+        Assert.False(sm.OnPlaybackStateChanged(MediaPlaybackState.Playing).ShouldRetryPlay);
+        Assert.Equal(0, sm.PlayRetryCount);
+
+        var rAfterStable = sm.OnPlaybackStateChanged(MediaPlaybackState.Paused);
+        Assert.True(rAfterStable.ShouldRetryPlay);
+        Assert.Equal(1, rAfterStable.RetryAttempt);
+    }
+
+    [Fact]
+    public void ExternalSeekBufferingCoordinator_IgnoresStaleBufferingCompleted_AcrossConsecutiveSeeks()
+    {
+        var coord = new FlyleafPlayerEngine.ExternalSeekBufferingCoordinator();
+
+        var (seq1, pause1) = coord.OnSeekRequested(
+            hasExternalBackend: true,
+            isPlayerPlaying: true,
+            trackPendingSeek: true,
+            targetMs: 52_300);
+        Assert.True(pause1);
+        Assert.True(coord.ResumeExternalPending);
+        coord.OnSeekStarted(52_300);
+
+        // 在 52.3s 缓冲结束前再次发起 Seek(28.2)
+        var (seq2, pause2) = coord.OnSeekRequested(
+            hasExternalBackend: true,
+            isPlayerPlaying: true,
+            trackPendingSeek: true,
+            targetMs: 28_200);
+        Assert.True(seq2 > seq1);
+        Assert.True(pause2);
+        Assert.True(coord.HasPendingSeekStart);
+
+        // 52.3s 的旧 OnBufferingCompleted 晚到：不得清掉恢复标志，也不得提前恢复外置音轨
+        var (resumeOld, isStale) = coord.OnBufferingCompleted(success: true, isPlayerPlaying: true);
+        Assert.False(resumeOld);
+        Assert.True(isStale);
+        Assert.True(coord.ResumeExternalPending);
+
+        // 28.2s 的 Seek 真正启动并完成缓冲后才允许恢复
+        coord.OnSeekStarted(28_200);
+        Assert.False(coord.HasPendingSeekStart);
+        var (resumeNew, isStaleNew) = coord.OnBufferingCompleted(success: true, isPlayerPlaying: true);
+        Assert.True(resumeNew);
+        Assert.False(isStaleNew);
+        Assert.False(coord.ResumeExternalPending);
+    }
+
+    [Fact]
+    public void ExternalSeekBufferingCoordinator_DefersResumeOnPlayDuringPendingSeek_AndRespectsPause()
+    {
+        var coord = new FlyleafPlayerEngine.ExternalSeekBufferingCoordinator();
+        coord.OnUserPaused();
+        coord.OnSeekRequested(hasExternalBackend: true, isPlayerPlaying: false, trackPendingSeek: true, targetMs: 72_200);
+        Assert.False(coord.ResumeExternalPending);
+
+        // Seek 尚未启动时用户点 Play：应推迟到 OnBufferingCompleted 再恢复外置音轨
+        Assert.False(coord.OnUserResumed(isPlayerPlaying: true, isBuffering: false));
+        Assert.True(coord.ResumeExternalPending);
+
+        // 若用户随后再次 Pause，即便缓冲完成也绝不恢复
+        coord.OnUserPaused();
+        coord.OnSeekStarted(72_200);
+        var (resume, isStale) = coord.OnBufferingCompleted(success: true, isPlayerPlaying: true);
+        Assert.False(resume);
+        Assert.False(isStale);
+    }
+
+    [Theory]
+    [InlineData(true, false, 28_200, 52_300, true, -24_100)]
+    [InlineData(true, false, 52_300, 28_200, true, 24_100)]
+    [InlineData(true, false, 28_501, 28_000, true, 501)]
+    [InlineData(true, false, 28_500, 28_000, false, 500)]
+    [InlineData(true, false, 28_200, 28_500, false, -300)]
+    [InlineData(false, false, 28_200, 52_300, false, 0)]
+    [InlineData(true, true, 28_200, 52_300, false, 0)]
+    public void ShouldAlignExternalAudioOnBufferingCompleted_ChecksThresholdAndCapability(
+        bool canSeekExternal,
+        bool isLive,
+        long videoMs,
+        long audioMs,
+        bool expectedAlign,
+        long expectedDiffMs)
+    {
+        bool actual = FlyleafPlayerEngine.ShouldAlignExternalAudioOnBufferingCompleted(
+            canSeekExternal,
+            isLive,
+            videoMs * 10_000L,
+            audioMs * 10_000L,
+            out var diffMs);
+
+        Assert.Equal(expectedAlign, actual);
+        Assert.Equal(expectedDiffMs, diffMs);
+    }
+
+    [Fact]
+    public void ScreamerVASD_ExternalClockResyncGuard_RateLimitsCapsAndResetsOnConvergence()
+    {
+        Player.ExternalClockResyncGuard guard = default;
+        long t = 0;
+
+        // 小于等于 2500ms 不触发
+        Assert.Equal(Player.ExternalClockResyncAction.None, guard.Evaluate(2_500, t, handlerAvailable: true));
+        Assert.Equal(Player.ExternalClockResyncAction.None, guard.Evaluate(-2_500, t, handlerAvailable: true));
+        // 无处理器时立刻返回 None
+        Assert.Equal(Player.ExternalClockResyncAction.None, guard.Evaluate(5_000, t, handlerAvailable: false));
+
+        // 超过阈值触发第 1 次再同步，冷却期内等待
+        Assert.Equal(Player.ExternalClockResyncAction.RequestResync, guard.Evaluate(5_000, t, handlerAvailable: true));
+        Assert.Equal(1, guard.Attempts);
+        Assert.Equal(Player.ExternalClockResyncAction.WaitForResync, guard.Evaluate(5_000, t + 500L * 10_000, handlerAvailable: true));
+
+        // 第 1 次被临时拒绝时不消耗预算，但仍保持冷却避免高频空转
+        guard.DeferPendingAttempt(t + 500L * 10_000);
+        Assert.Equal(0, guard.Attempts);
+        Assert.Equal(Player.ExternalClockResyncAction.WaitForResync, guard.Evaluate(5_000, t + 600L * 10_000, handlerAvailable: true));
+
+        // 冷却过后最多允许 3 次尝试，超出后放行兜底
+        t += 500L * 10_000 + Player.ExternalClockResyncGuard.CooldownTicks;
+        Assert.Equal(Player.ExternalClockResyncAction.RequestResync, guard.Evaluate(-6_000, t, handlerAvailable: true));
+        t += Player.ExternalClockResyncGuard.CooldownTicks;
+        Assert.Equal(Player.ExternalClockResyncAction.RequestResync, guard.Evaluate(-6_000, t, handlerAvailable: true));
+        t += Player.ExternalClockResyncGuard.CooldownTicks;
+        Assert.Equal(Player.ExternalClockResyncAction.RequestResync, guard.Evaluate(-6_000, t, handlerAvailable: true));
+        t += Player.ExternalClockResyncGuard.CooldownTicks;
+        Assert.Equal(Player.ExternalClockResyncAction.None, guard.Evaluate(-6_000, t, handlerAvailable: true));
+        Assert.Equal(Player.ExternalClockResyncGuard.MaxAttempts, guard.Attempts);
+
+        // 收敛至 500ms 内后清零预算
+        Assert.Equal(Player.ExternalClockResyncAction.None, guard.Evaluate(120, t, handlerAvailable: true));
+        Assert.Equal(0, guard.Attempts);
+    }
+}

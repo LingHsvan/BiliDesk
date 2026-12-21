@@ -205,12 +205,183 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         }
     }
 
+    internal const long ExternalAudioAlignThresholdTicks = 500L * 10_000; // 500ms
+
+    internal static bool ShouldAlignExternalAudioOnBufferingCompleted(
+        bool canSeekExternal,
+        bool isLive,
+        long videoPositionTicks,
+        long audioPositionTicks,
+        out long diffMs)
+    {
+        diffMs = 0;
+        if (!canSeekExternal || isLive || videoPositionTicks < 0 || audioPositionTicks < 0)
+            return false;
+
+        long diffTicks = videoPositionTicks - audioPositionTicks;
+        diffMs = diffTicks / 10_000L;
+        return Math.Abs(diffTicks) > ExternalAudioAlignThresholdTicks;
+    }
+
+    /// <summary>
+    /// 协调外置音频后端在连续 Seek 与缓冲完成间的恢复时机，防止旧缓冲完成回调过早清除恢复标志。
+    /// </summary>
+    internal sealed class ExternalSeekBufferingCoordinator
+    {
+        private readonly object _gate = new();
+        private long _seekSeq;
+        private int? _pendingSeekMs;
+        private bool _pendingSeekStarted = true;
+        private bool _userPaused;
+        private bool _resumeExternalOnBufferingComplete;
+
+        public long SeekSeq { get { lock (_gate) return _seekSeq; } }
+        public bool UserPaused { get { lock (_gate) return _userPaused; } }
+        public bool HasPendingSeekStart { get { lock (_gate) return _pendingSeekMs.HasValue && !_pendingSeekStarted; } }
+        public bool ResumeExternalPending { get { lock (_gate) return _resumeExternalOnBufferingComplete; } }
+
+        public void Reset()
+        {
+            lock (_gate)
+            {
+                _pendingSeekMs = null;
+                _pendingSeekStarted = true;
+                _resumeExternalOnBufferingComplete = false;
+            }
+        }
+
+        public void ClearUserPaused()
+        {
+            lock (_gate) _userPaused = false;
+        }
+
+        public void OnUserPaused()
+        {
+            lock (_gate)
+            {
+                _userPaused = true;
+                _resumeExternalOnBufferingComplete = false;
+            }
+        }
+
+        public bool OnUserResumed(bool isPlayerPlaying, bool isBuffering)
+        {
+            lock (_gate)
+            {
+                _userPaused = false;
+                if (!isPlayerPlaying || isBuffering || (_pendingSeekMs.HasValue && !_pendingSeekStarted))
+                {
+                    _resumeExternalOnBufferingComplete = true;
+                    return false;
+                }
+                _resumeExternalOnBufferingComplete = false;
+                return true;
+            }
+        }
+
+        public void SetResumeExternalOnBufferingComplete(bool value)
+        {
+            lock (_gate) _resumeExternalOnBufferingComplete = value;
+        }
+
+        public long OnOpenStartSeek(bool hasExternalBackend, int startMs)
+        {
+            lock (_gate)
+            {
+                if (hasExternalBackend)
+                    _resumeExternalOnBufferingComplete = true;
+                if (startMs > 0)
+                {
+                    _seekSeq++;
+                    _pendingSeekMs = startMs;
+                    _pendingSeekStarted = false;
+                }
+                else
+                {
+                    _pendingSeekMs = null;
+                    _pendingSeekStarted = true;
+                }
+                return _seekSeq;
+            }
+        }
+
+        public (long SeekSeq, bool PauseExternal) OnSeekRequested(
+            bool hasExternalBackend,
+            bool isPlayerPlaying,
+            bool trackPendingSeek,
+            int targetMs)
+        {
+            lock (_gate)
+            {
+                _seekSeq++;
+                if (trackPendingSeek)
+                {
+                    _pendingSeekMs = targetMs;
+                    _pendingSeekStarted = false;
+                }
+                if (hasExternalBackend)
+                {
+                    bool shouldResume = !_userPaused && (isPlayerPlaying || _resumeExternalOnBufferingComplete);
+                    _resumeExternalOnBufferingComplete = shouldResume;
+                    return (_seekSeq, true);
+                }
+                return (_seekSeq, false);
+            }
+        }
+
+        public void OnSeekStarted(int startedMs)
+        {
+            lock (_gate)
+            {
+                if (_pendingSeekMs.HasValue && _pendingSeekMs.Value == startedMs)
+                    _pendingSeekStarted = true;
+            }
+        }
+
+        public bool OnBufferingStarted(bool hasExternalBackend, bool isPlayerPlaying)
+        {
+            lock (_gate)
+            {
+                if (hasExternalBackend && !_userPaused && isPlayerPlaying)
+                {
+                    _resumeExternalOnBufferingComplete = true;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        public (bool ShouldResumeExternal, bool IsStaleSeekCompletion) OnBufferingCompleted(
+            bool success,
+            bool isPlayerPlaying)
+        {
+            lock (_gate)
+            {
+                if (!success)
+                    return (false, false);
+
+                if (_pendingSeekMs.HasValue && !_pendingSeekStarted)
+                    return (false, true);
+
+                _pendingSeekMs = null;
+                _pendingSeekStarted = true;
+                if (_resumeExternalOnBufferingComplete && !_userPaused && isPlayerPlaying)
+                {
+                    _resumeExternalOnBufferingComplete = false;
+                    return (true, false);
+                }
+                return (false, false);
+            }
+        }
+    }
+
     private readonly object _gate = new();
     private readonly List<string> _optionFailures = new();
     private readonly Config _config;
     private readonly Player _player;
     private readonly AudioSinkRouter _audioRouter;
     private readonly RouteGateLifecycle _routeLifecycle = new();
+    private readonly ExternalSeekBufferingCoordinator _seekCoordinator = new();
     private readonly SemaphoreSlim _vsrGate = new(1, 1);
     private readonly List<CancellationTokenSource> _retiredLoadCts = new();
     private IAudioSinkBackend? _externalBackend;
@@ -220,13 +391,12 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private PlaybackLoadOptions? _currentOptions;
     private AudioRouteRequest? _currentRouteRequest;
     private int _hotDowngradeInProgress;
+    private int _externalResyncInFlight;
     private int _rtxVsrRequestSeq;
     private int _activeMediaLoadVersion;
     private Status _lastPlayerStatus = Status.Stopped;
     private bool _pendingPlaybackRestart;
     private bool _externalAudioTrackDisabled;
-    private volatile bool _userPaused;
-    private volatile bool _resumeExternalOnBufferingComplete;
     private double _desiredSpeed = 1.0;
     private CancellationTokenSource? _loadCts;
     private static readonly int[] ExternalAudioTrackIds = [0];
@@ -506,7 +676,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
     private void StopExternalBackend(bool stopPlayerFirst = true)
     {
-        _resumeExternalOnBufferingComplete = false;
+        _seekCoordinator.Reset();
         if (stopPlayerFirst)
         {
             try
@@ -517,6 +687,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             catch { }
         }
         SetRawAudioPacketTap(null, null, null);
+        _player.ExternalClockResyncHandler = null;
         ExternalAudioClock = null;
 
         IAudioSinkBackend? backend;
@@ -565,6 +736,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
         if (attachRawTap && backend is WasapiExclusiveDolbyBackend wasapi)
             SetRawAudioPacketTap(wasapi.OnRawAudioPacket, wasapi.OnRawAudioFlushed, wasapi.WaitForQueueCapacity);
+        _player.ExternalClockResyncHandler = routeKind == AudioRouteKind.WinRtDolbyAtmos
+            ? HandleExternalClockResyncRequest
+            : null;
         _player.ExternalAudioClock = new ExternalAudioClockAdapter(backend.Clock);
         return true;
     }
@@ -718,9 +892,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                             winrt.Seek(curSeconds);
                         SetAudioRouteState("Dolby Atmos (WinRT)", "Dolby Atmos (倍速降级)");
                         SafeLog($"[audio-route] 已热降级至路由 B (WinRT Dolby Atmos): {reason}");
-                        if (wasPlaying && !_userPaused)
+                        if (wasPlaying && !_seekCoordinator.UserPaused)
                         {
-                            _resumeExternalOnBufferingComplete = true;
+                            _seekCoordinator.SetResumeExternalOnBufferingComplete(true);
                             _player.Play();
                         }
                         EmitSnapshot();
@@ -772,7 +946,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             SetAudioRouteState("XAudio2", badge);
             SafeLog($"[audio-route] 已热降级至路由 A (XAudio2): {reason}");
 
-            if (wasPlaying && !_userPaused && !_disposed && version == Volatile.Read(ref _loadVersion))
+            if (wasPlaying && !_seekCoordinator.UserPaused && !_disposed && version == Volatile.Read(ref _loadVersion))
                 _player.Play();
 
             EmitSnapshot();
@@ -823,7 +997,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
             StopExternalBackend(stopPlayerFirst: true);
             Volatile.Write(ref _activeMediaLoadVersion, version);
-            _userPaused = false;
+            _seekCoordinator.ClearUserPaused();
 
             try
             {
@@ -1135,7 +1309,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 activatedBackend.SetVolume(commitVolume);
                 activatedBackend.SetMute(commitMute);
                 activatedBackend.SetPlaybackRate(_player.Speed > 0 ? _player.Speed : 1.0);
-                _resumeExternalOnBufferingComplete = true;
+                _seekCoordinator.OnOpenStartSeek(hasExternalBackend: true, startMs);
+            }
+            else if (startMs > 0)
+            {
+                _seekCoordinator.OnOpenStartSeek(hasExternalBackend: false, startMs);
             }
 
             if (startMs > 0)
@@ -1173,7 +1351,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
     private void PerformStopUnderGate()
     {
-        _userPaused = false;
+        _seekCoordinator.ClearUserPaused();
         StopExternalBackend(stopPlayerFirst: true);
         lock (_gate)
         {
@@ -1227,24 +1405,18 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         {
             if (paused)
             {
-                _userPaused = true;
-                _resumeExternalOnBufferingComplete = false;
+                _seekCoordinator.OnUserPaused();
                 Volatile.Read(ref _externalBackend)?.Pause();
                 _player.Pause();
             }
             else
             {
-                _userPaused = false;
                 var ext = Volatile.Read(ref _externalBackend);
-                if (ext != null)
-                {
-                    bool buffering;
-                    lock (_gate) buffering = _buffering;
-                    if (_player.Status != Status.Playing || buffering)
-                        _resumeExternalOnBufferingComplete = true;
-                    else
-                        ext.Play();
-                }
+                bool buffering;
+                lock (_gate) buffering = _buffering;
+                bool resumeExtNow = _seekCoordinator.OnUserResumed(_player.Status == Status.Playing, buffering);
+                if (ext != null && resumeExtNow)
+                    ext.Play();
                 _player.Play();
             }
             EmitSnapshot();
@@ -1262,12 +1434,16 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         try
         {
             var ext = Volatile.Read(ref _externalBackend);
-            if (ext != null)
+            var status = _player.Status;
+            var (_, pauseExternal) = _seekCoordinator.OnSeekRequested(
+                hasExternalBackend: ext != null,
+                isPlayerPlaying: status == Status.Playing,
+                trackPendingSeek: status != Status.Stopped,
+                targetMs: ms);
+            if (ext != null && pauseExternal)
             {
-                bool shouldResume = !_userPaused && (_player.Status == Status.Playing || _resumeExternalOnBufferingComplete);
                 ext.Pause();
                 ext.Seek(seconds);
-                _resumeExternalOnBufferingComplete = shouldResume;
             }
             if (exact && !_player.IsLive) _player.SeekAccurate(ms);
             else _player.Seek(ms);
@@ -1395,7 +1571,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 var ext = Volatile.Read(ref _externalBackend);
                 lock (_gate) _externalAudioTrackDisabled = false;
                 ext?.SetMute(userMute);
-                if (!_userPaused && _player.Status == Status.Playing)
+                if (!_seekCoordinator.UserPaused && _player.Status == Status.Playing)
                     ext?.Play();
                 EmitSnapshot();
                 return true;
@@ -1416,7 +1592,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                     _audioRouteBadge = null;
                 }
                 _player.Audio.Enabled = false;
-                if (wasPlaying && !_userPaused)
+                if (wasPlaying && !_seekCoordinator.UserPaused)
                     try { _player.Play(); } catch { }
                 EmitSnapshot();
                 return true;
@@ -1453,7 +1629,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 lock (_gate) _externalAudioTrackDisabled = false;
                 _player.Audio.Enabled = true;
                 var res = _player.Open(target, resync: true);
-                if (needRestart && !_userPaused) _player.Play();
+                if (needRestart && !_seekCoordinator.UserPaused) _player.Play();
                 RefreshAudioTrackIds();
                 EmitSnapshot();
                 return res.Success || _player.Audio.IsOpened;
@@ -1477,7 +1653,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 var res = _player.Open(extAudio, resync: true, defaultAudio: true, streamIndex: trackId);
                 if (!res.Success)
                     _player.Open(BuildExternalAudioStream(source, options), resync: true, defaultAudio: true);
-                if (wasPlaying && !_userPaused) _player.Play();
+                if (wasPlaying && !_seekCoordinator.UserPaused) _player.Play();
                 RefreshAudioTrackIds();
                 EmitSnapshot();
                 return _player.Audio.IsOpened;
@@ -1596,6 +1772,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private void HookPlayerEvents()
     {
         _player.PlaybackStopped += OnPlaybackStopped;
+        _player.SeekStarted += OnSeekStarted;
         _player.BufferingStarted += OnBufferingStarted;
         _player.BufferingCompleted += OnBufferingCompleted;
         _player.PropertyChanged += OnPlayerPropertyChanged;
@@ -1605,12 +1782,55 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
     private void UnhookPlayerEvents()
     {
+        _player.ExternalClockResyncHandler = null;
         _player.PlaybackStopped -= OnPlaybackStopped;
+        _player.SeekStarted -= OnSeekStarted;
         _player.BufferingStarted -= OnBufferingStarted;
         _player.BufferingCompleted -= OnBufferingCompleted;
         _player.PropertyChanged -= OnPlayerPropertyChanged;
         _player.Audio.PropertyChanged -= OnAudioPropertyChanged;
         _player.Video.PropertyChanged -= OnVideoPropertyChanged;
+    }
+
+    private void OnSeekStarted(object? sender, int ms)
+    {
+        if (_disposed) return;
+        _seekCoordinator.OnSeekStarted(ms);
+    }
+
+    private bool HandleExternalClockResyncRequest(long videoPositionTicks)
+    {
+        if (_disposed || videoPositionTicks < 0 || _player.IsLive) return false;
+        if (_seekCoordinator.UserPaused || _seekCoordinator.HasPendingSeekStart) return false;
+        if (_player.Status != Status.Playing) return false;
+        if (Volatile.Read(ref _externalBackend) is not WinRtDolbyAudioBackend winrt) return false;
+        if (Interlocked.CompareExchange(ref _externalResyncInFlight, 1, 0) != 0) return true;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (_disposed || _seekCoordinator.UserPaused || _player.Status != Status.Playing)
+                    return;
+                if (!ReferenceEquals(Volatile.Read(ref _externalBackend), winrt))
+                    return;
+                long audioTicks = winrt.Clock.GetPositionTicks();
+                long diffMs = (videoPositionTicks - audioTicks) / 10_000L;
+                double targetSec = Math.Max(0, videoPositionTicks) / 10_000_000.0;
+                SafeLog($"[audio-route] 运行中音画偏差过大触发再同步: videoMs={videoPositionTicks / 10_000L}, audioMs={audioTicks / 10_000L}, diffMs={diffMs}");
+                winrt.Seek(targetSec);
+                winrt.Play();
+            }
+            catch (Exception ex)
+            {
+                SafeLog("[audio-route] 运行中再同步异常: " + ex.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _externalResyncInFlight, 0);
+            }
+        });
+        return true;
     }
 
     private void OnPlaybackStopped(object? sender, PlaybackStoppedArgs e)
@@ -1663,9 +1883,9 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             _buffering = true;
             _pendingPlaybackRestart = true;
         }
-        if (Volatile.Read(ref _externalBackend) is { } ext && !_userPaused && _player.Status == Status.Playing)
+        var ext = Volatile.Read(ref _externalBackend);
+        if (_seekCoordinator.OnBufferingStarted(ext != null, _player.Status == Status.Playing) && ext != null)
         {
-            _resumeExternalOnBufferingComplete = true;
             try { ext.Pause(); } catch { }
         }
         EmitSnapshot();
@@ -1674,22 +1894,44 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private void OnBufferingCompleted(object? sender, BufferingCompletedArgs e)
     {
         if (_disposed) return;
+        bool isPlaying = _player.Status == Status.Playing;
+        var (shouldResumeExternal, isStaleSeekCompletion) = _seekCoordinator.OnBufferingCompleted(e.Success, isPlaying);
+
         bool emitRestart = false;
         lock (_gate)
         {
-            _buffering = false;
-            if (e.Success)
+            _buffering = isStaleSeekCompletion;
+            if (e.Success && !isStaleSeekCompletion)
             {
                 emitRestart = _pendingPlaybackRestart;
                 _pendingPlaybackRestart = false;
             }
         }
-        if (e.Success)
+        if (e.Success && !isStaleSeekCompletion)
         {
-            if (_resumeExternalOnBufferingComplete && !_userPaused && _player.Status == Status.Playing)
+            if (shouldResumeExternal)
             {
-                _resumeExternalOnBufferingComplete = false;
-                try { Volatile.Read(ref _externalBackend)?.Play(); } catch { }
+                var ext = Volatile.Read(ref _externalBackend);
+                if (ext != null)
+                {
+                    if (ext is WinRtDolbyAudioBackend winrt)
+                    {
+                        long videoTicks = _player.CurTime;
+                        long audioTicks = winrt.Clock.GetPositionTicks();
+                        if (ShouldAlignExternalAudioOnBufferingCompleted(
+                            canSeekExternal: true,
+                            isLive: _player.IsLive,
+                            videoPositionTicks: videoTicks,
+                            audioPositionTicks: audioTicks,
+                            out var diffMs))
+                        {
+                            double videoSeconds = Math.Max(0, videoTicks) / 10_000_000.0;
+                            SafeLog($"[audio-route] 缓冲完成音画偏差对齐: videoMs={videoTicks / 10_000L}, audioMs={audioTicks / 10_000L}, diffMs={diffMs}");
+                            try { winrt.Seek(videoSeconds); } catch { }
+                        }
+                    }
+                    try { ext.Play(); } catch { }
+                }
             }
             if (emitRestart)
                 SafeInvoke(() => PlaybackRestart?.Invoke());
