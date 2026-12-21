@@ -106,8 +106,12 @@ public partial class PlayerWindow : FluentWindow
             if (_stallPolicy.Rebuilds >= 2) UseBackupUrlIfAny();
 
             // ③ 起新 input, 位置接回来。聆听态由 RebuildMediaAndSeek 自己挑音轨地址。
+            // 若命中同关键帧区间回弹, 改用精确帧跳转避免反复吸附回同一旧 GOP。
             var resume = _lastKnownMs > 0 ? _lastKnownMs : 0;
-            await RebuildMediaAndSeek(resume, stallRecovery: true);
+            var exactStartSeek = _stallPolicy.LastRebuildUseExactSeek;
+            if (exactStartSeek)
+                WritePlayerDebug($"[Stall] 卡顿点位于同一关键帧区间(第{_stallPolicy.Rebuilds}次) → 重建改用精确跳转 pos={resume}ms\n");
+            await RebuildMediaAndSeek(resume, stallRecovery: true, exactStartSeek: exactStartSeek);
 
             // 旧的位置基线作废: 新 input 从 Opening 开始, 下一跳重新取参照。
             _stallLastMs = -1;

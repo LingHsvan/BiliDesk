@@ -39,12 +39,13 @@ public partial class PlayerWindow
         Error,
     }
 
-    /// <summary>一次起播请求：媒体源 + 起始秒（仅远端流）+ 可选 Referer + 缓冲选项。</summary>
+    /// <summary>一次起播请求：媒体源 + 起始秒（仅远端流）+ 可选 Referer + 缓冲选项 + 是否精确起播定位。</summary>
     private sealed record PlaybackRequest(
         PlaybackMediaSource Source,
         double StartSeconds = 0,
         string? Referrer = null,
-        BufferPolicy.PlaybackBufferOptions? BufferOptions = null);
+        BufferPolicy.PlaybackBufferOptions? BufferOptions = null,
+        bool StartSeekExact = false);
 
     // ---------- 快照读取器（供各 partial 的播放逻辑使用；全部基于 IPlayerEngine.Snapshot）
 
@@ -500,7 +501,10 @@ public partial class PlayerWindow
             }
         }
 
-        var willResumeSeek = resumeTarget > 0;
+        // Flyleaf 的 OpenCore 已在 Play() 前直接应用 StartSeconds，且 OnBufferingCompleted
+        // 等待首帧就绪后才发射 PlaybackRestart，此处无需再重复 ShowLoading + MarkSeekIssued 造成遮罩闪烁。
+        var skipPostOpenSeek = resumeByStartTime && _engine is FlyleafPlayerEngine;
+        var willResumeSeek = resumeTarget > 0 && !skipPostOpenSeek;
         if (!willResumeSeek) HideLoading();
         RestoreVideoAreaBackground();
         WritePlayerDebug(
@@ -516,7 +520,7 @@ public partial class PlayerWindow
             UpdateListenLabel();
             StartListenWave();
         }
-        if (resumeTarget > 0)
+        if (willResumeSeek)
         {
             if (!resumeByStartTime) { EngineTimeMs = resumeTarget; }
             ShowLoading(BufferingText);

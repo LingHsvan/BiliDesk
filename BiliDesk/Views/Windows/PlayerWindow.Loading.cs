@@ -1075,6 +1075,9 @@ public partial class PlayerWindow : FluentWindow
         // 遮罩安全网的"上次位置"同理要归零: 留着上一片的进度会让新片的第一次 TimeChanged
         // 被当成"在推进", 把刚弹出的加载遮罩误收掉。
         _lastLoadingRevealMs = -1;
+        _loadingRevealFrameBaseline = -1;
+        _audioTrackSwitchGraceUntil = 0;
+        CancelPendingBufferingOverlay();
         UpdateCommentSortUi(visible: false);
         UpdateCommentMoreUi();
         // 换片时把评论详情也收掉(tab 文案与返回链接一并还原),
@@ -1209,6 +1212,7 @@ public partial class PlayerWindow : FluentWindow
         // _loadGen 作废旧结果; 但闸门留着会让新片的第一次卡顿永远等不到重建。
         _stallPolicy.Reset();
         _stallRecoveryInFlight = false;
+        _audioTrackSwitchGraceUntil = 0;
         // 重建闸门(issue #185)同理: 上一片可能正卡在 async 重建里,
         // 闸门留着会让新片的第一次重建被静默丢弃(表现为"换片后拖进度条没反应")。
         _rebuildInFlight = false;
@@ -1413,11 +1417,14 @@ public partial class PlayerWindow : FluentWindow
         nameof(_audioHealCheckAt),
         nameof(_volumeRestoreDeadline), nameof(_volumeRestoreTries),
         nameof(_lastLoadingRevealMs),
+        nameof(_loadingRevealFrameBaseline),
+        nameof(_bufferingOverlayPending),
         // 卡顿检测
         nameof(_stallLastMs), nameof(_stallTicks),
         // 卡顿自愈与播放地址保鲜(issue #81): 都属于"这一片" ——
         // 换片后重建预算、地址到期时间、在途闸全部要重来。
         nameof(_stallRecoveryInFlight),
+        nameof(_audioTrackSwitchGraceUntil),
         // 重建闸门(issue #185): 重建改成 async 后的"只放一条进来"标记,
         // 与 _stallRecoveryInFlight 同属"这一片"的在途闸 —— 换片必须复位。
         nameof(_rebuildInFlight),
@@ -2403,6 +2410,7 @@ public partial class PlayerWindow : FluentWindow
             _mediaEpoch++;
             _queuedSeekMs = -1;
             _queuedSeekQuietUntil = 0;
+            _loadingRevealFrameBaseline = -1;
             ResetEngineTimeTrackingForLoad();
             _playWatch = Stopwatch.StartNew();
 
@@ -2411,14 +2419,15 @@ public partial class PlayerWindow : FluentWindow
             var loadOptions = new PlaybackLoadOptions
             {
                 StartSeconds = request.StartSeconds,
+                StartSeekExact = request.StartSeekExact,
                 Referrer = request.Referrer ?? FlyleafOptionsBuilder.DefaultReferrer,
                 UserAgent = FlyleafOptionsBuilder.DefaultUserAgent,
                 HardwareDecoding = !software,
                 SoftwareDecodeThreads = software ? SoftwareDecodePolicy.ThreadCount(Environment.ProcessorCount) : 0,
                 ReadaheadMs = buf?.ReadaheadMs ?? 1000,
-                MaxBufferBytes = buf?.MaxBytes ?? 16L * 1024 * 1024,
-                MinBufferTicks = buf?.MinBufferTicks ?? 500L * 10_000,
-                MaxBufferTicks = buf?.MaxBufferTicks ?? 3_000L * 10_000,
+                MaxBufferBytes = buf?.MaxBytes ?? BufferPolicy.MaxBufferBytes,
+                MinBufferTicks = buf?.MinBufferTicks ?? 1_000L * 10_000,
+                MaxBufferTicks = buf?.MaxBufferTicks ?? BufferPolicy.VodDefaultMaxBufferMs * 10_000L,
             };
 
             if (!engine.Load(request.Source, loadOptions))
@@ -2458,7 +2467,7 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>构造媒体源（保留 PlaybackCacheService 127.0.0.1 代理 URL 及原始 URL/音轨元数据）。</summary>
-    private PlaybackRequest BuildMedia(string url, string? audioUrl, long startMs = 0)
+    private PlaybackRequest BuildMedia(string url, string? audioUrl, long startMs = 0, bool startSeekExact = false)
     {
         var mediaUrl = url;
         var mediaAudio = audioUrl;
@@ -2485,14 +2494,15 @@ public partial class PlayerWindow : FluentWindow
             Svc.Settings.NetworkCachingMs, Svc.Settings.AutoBufferPolicy);
         WritePlayerDebug(
             $"[BufferPolicy] kind={kind} short={isShortVideo} flyleaf " +
-            $"readahead={bufferOptions.ReadaheadMs}ms max-bytes={bufferOptions.MaxBytes} " +
+            $"readahead={bufferOptions.ReadaheadMs}ms min={bufferOptions.MinBufferTicks / 10_000}ms " +
+            $"max={bufferOptions.MaxBufferTicks / 10_000}ms max-bytes={bufferOptions.MaxBytes} " +
             $"auto={Svc.Settings.AutoBufferPolicy}\n");
 
         PlaybackMediaSource source = !string.IsNullOrEmpty(audioUrl)
             ? PlaybackMediaSource.VodDash(mediaUrl, mediaAudio!, url, audioUrl, _currentAudioId, _currentAudioCodecs)
             : PlaybackMediaSource.Progressive(mediaUrl, url, _currentAudioId, _currentAudioCodecs);
         var startSeconds = startMs > 0 ? startMs / 1000.0 : 0;
-        return new PlaybackRequest(source, startSeconds, BufferOptions: bufferOptions);
+        return new PlaybackRequest(source, startSeconds, BufferOptions: bufferOptions, StartSeekExact: startSeekExact);
     }
 
     /// <summary>
@@ -2823,8 +2833,55 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>遮罩淡出时长。比淡入稍长: 收起时慢一点, 画面过渡更自然。</summary>
     private const int LoadingFadeOutMs = 170;
 
+    /// <summary>瞬时缓冲遮罩的防抖延迟(毫秒): 短于此窗口的瞬时缓冲不弹出遮罩, 避免快跳时反复淡入淡出。</summary>
+    private const int BufferingOverlayDelayMs = 280;
+
+    private DispatcherTimer? _bufferingDelayTimer;
+    private bool _bufferingOverlayPending;
+    private long _loadingRevealFrameBaseline = -1;
+
+    private void CancelPendingBufferingOverlay()
+    {
+        _bufferingOverlayPending = false;
+        if (_bufferingDelayTimer != null)
+        {
+            _bufferingDelayTimer.Stop();
+            _bufferingDelayTimer = null;
+        }
+    }
+
     /// <summary>显示加载遮罩(顺带启动颜文字轮换)。加载遮罩统一从这里走, 不要直接碰 Visibility</summary>
     private void ShowLoading(string message)
+    {
+        if (_closing || LoadingOverlay == null) return;
+
+        // 对播放中瞬时缓冲(BufferingText)增加防抖延迟：若遮罩当前未显示，持续超过 280ms 才真正淡入。
+        if (message == BufferingText && LoadingOverlay.Visibility != Visibility.Visible)
+        {
+            if (_bufferingOverlayPending) return;
+            _bufferingOverlayPending = true;
+            var gen = ++_loadingGen;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(BufferingOverlayDelayMs) };
+            _bufferingDelayTimer = timer;
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                if (ReferenceEquals(_bufferingDelayTimer, timer))
+                    _bufferingDelayTimer = null;
+                if (!_bufferingOverlayPending) return;
+                _bufferingOverlayPending = false;
+                if (_closing || gen != _loadingGen || LoadingOverlay == null) return;
+                ShowLoadingImmediate(BufferingText);
+            };
+            timer.Start();
+            return;
+        }
+
+        CancelPendingBufferingOverlay();
+        ShowLoadingImmediate(message);
+    }
+
+    private void ShowLoadingImmediate(string message)
     {
         if (_closing || LoadingOverlay == null) return;
         _loadingGen++;
@@ -2832,6 +2889,9 @@ public partial class PlayerWindow : FluentWindow
 
         if (LoadingOverlay.Visibility != Visibility.Visible)
         {
+            // 记录遮罩弹起时的已送显帧计数，避免 OnEngineTimeChanged 在新帧真正送显前提前收起遮罩。
+            try { _loadingRevealFrameBaseline = _engine?.ReadEstimatedFrameNumber() ?? -1; }
+            catch { _loadingRevealFrameBaseline = -1; }
             // 首次显示: 基准值设 0, 再淡到 1 —— 别"啪"地糊一层黑上来
             LoadingOverlay.Opacity = 0;
             LoadingOverlay.Visibility = Visibility.Visible;
@@ -2866,6 +2926,7 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>收起加载遮罩(淡出)。所有收起路径都必须走这里</summary>
     private void HideLoading()
     {
+        CancelPendingBufferingOverlay();
         _kaomojiTimer?.Stop();
         _kaomojiTimer = null;
         // 作废正在进行中的颜文字切换动画(它完成时若还挂在旧代次上, 不能把新遮罩的颜文字改掉)

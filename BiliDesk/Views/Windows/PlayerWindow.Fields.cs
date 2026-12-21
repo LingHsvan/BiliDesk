@@ -399,6 +399,9 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>一次自愈重建(含可能的重取地址)是否正在进行 —— 防同一段卡顿叠出两条重建</summary>
     private bool _stallRecoveryInFlight;
 
+    /// <summary>热切换音轨完成后的短时卡顿检测宽限期(TickCount64), 避免外部时钟衔接瞬间误报 [Stall]</summary>
+    private long _audioTrackSwitchGraceUntil;
+
     // ------------------------------------------------------------ 画面输出冻结的自愈
     //
     // issue #119「鼠标点画面暂停时随机卡死」: 点画面与空格都走同一个 `EnginePause()`, 不是暂停逻辑
