@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Media.Core;
@@ -16,11 +18,310 @@ namespace BiliDesk.Services.Playback.Audio;
 /// </summary>
 public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 {
+    internal enum SeekRequestAction
+    {
+        Ignored,
+        Dispatch,
+        Coalesce,
+        TimeoutDispatch,
+    }
+
+    internal readonly record struct SeekCompletedDecision(
+        long? CoalescedTargetTicks,
+        bool NotifyClockSeekCompleted,
+        bool ShouldRetryPlay,
+        int RetryAttempt,
+        bool LogRetryExhausted);
+
+    internal readonly record struct StateRetryDecision(
+        MediaPlaybackState OldState,
+        MediaPlaybackState NewState,
+        bool ShouldRetryPlay,
+        int RetryAttempt,
+        bool LogRetryExhausted);
+
+    /// <summary>
+    /// 维护 WinRT 后端期望播放态、在途 Seek 合并与有限重试 Play 补发策略（纯状态机，便于单元测试）。
+    /// </summary>
+    internal sealed class PlaybackStateMachine
+    {
+        internal const int MaxPlayRetries = 3;
+        internal const long SeekCoalesceThresholdTicks = 50L * 10_000;      // 50ms
+        internal const long SeekInFlightTimeoutTicks = 4_000L * 10_000;     // 4s
+        internal const long StablePlayingResetTicks = 1_000L * 10_000;      // 1s
+
+        private readonly object _gate = new();
+        private readonly Func<long> _qpcTicksProvider;
+
+        private bool _desiredPlaying;
+        private bool _seekInFlight;
+        private long? _activeSeekTargetTicks;
+        private long? _pendingSeekTargetTicks;
+        private long _seekDeadlineQpcTicks;
+        private int _playRetryCount;
+        private bool _retryExhaustedLogged;
+        private long _lastPlayRetryQpcTicks;
+        private bool _hasPlayRetryQpc;
+        private MediaPlaybackState _lastState = MediaPlaybackState.None;
+        private bool _disposed;
+
+        public PlaybackStateMachine(Func<long>? qpcTicksProvider = null)
+        {
+            _qpcTicksProvider = qpcTicksProvider ?? DefaultQpcTicks;
+        }
+
+        public bool DesiredPlaying
+        {
+            get { lock (_gate) return _desiredPlaying; }
+        }
+
+        public bool SeekInFlight
+        {
+            get { lock (_gate) return _seekInFlight; }
+        }
+
+        public int PlayRetryCount
+        {
+            get { lock (_gate) return _playRetryCount; }
+        }
+
+        public long? PendingSeekTargetTicks
+        {
+            get { lock (_gate) return _pendingSeekTargetTicks; }
+        }
+
+        public bool RequestPlay(out bool isSeeking)
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    isSeeking = false;
+                    return false;
+                }
+                _desiredPlaying = true;
+                _playRetryCount = 0;
+                _retryExhaustedLogged = false;
+                _hasPlayRetryQpc = false;
+                isSeeking = _seekInFlight;
+                return true;
+            }
+        }
+
+        public bool RequestPause()
+        {
+            lock (_gate)
+            {
+                if (_disposed) return false;
+                _desiredPlaying = false;
+                _playRetryCount = 0;
+                _retryExhaustedLogged = false;
+                _hasPlayRetryQpc = false;
+                return true;
+            }
+        }
+
+        public SeekRequestAction RequestSeek(long targetTicks)
+        {
+            long clamped = Math.Max(0, targetTicks);
+            long now = _qpcTicksProvider();
+            lock (_gate)
+            {
+                if (_disposed) return SeekRequestAction.Ignored;
+
+                if (!_seekInFlight)
+                {
+                    _seekInFlight = true;
+                    _activeSeekTargetTicks = clamped;
+                    _pendingSeekTargetTicks = null;
+                    _seekDeadlineQpcTicks = now + SeekInFlightTimeoutTicks;
+                    return SeekRequestAction.Dispatch;
+                }
+
+                if (now >= _seekDeadlineQpcTicks)
+                {
+                    _activeSeekTargetTicks = clamped;
+                    _pendingSeekTargetTicks = null;
+                    _seekDeadlineQpcTicks = now + SeekInFlightTimeoutTicks;
+                    return SeekRequestAction.TimeoutDispatch;
+                }
+
+                _pendingSeekTargetTicks = clamped;
+                return SeekRequestAction.Coalesce;
+            }
+        }
+
+        public void MarkSeekDispatchFailed()
+        {
+            lock (_gate)
+            {
+                _seekInFlight = false;
+                _activeSeekTargetTicks = null;
+                _pendingSeekTargetTicks = null;
+                _seekDeadlineQpcTicks = 0;
+            }
+        }
+
+        public SeekCompletedDecision OnSeekCompleted(MediaPlaybackState currentState)
+        {
+            long now = _qpcTicksProvider();
+            lock (_gate)
+            {
+                if (_disposed)
+                    return new SeekCompletedDecision(null, false, false, 0, false);
+
+                if (_pendingSeekTargetTicks is { } pending)
+                {
+                    _pendingSeekTargetTicks = null;
+                    bool exceedsThreshold = !_activeSeekTargetTicks.HasValue
+                        || Math.Abs(pending - _activeSeekTargetTicks.Value) > SeekCoalesceThresholdTicks;
+                    if (exceedsThreshold)
+                    {
+                        _seekInFlight = true;
+                        _activeSeekTargetTicks = pending;
+                        _seekDeadlineQpcTicks = now + SeekInFlightTimeoutTicks;
+                        return new SeekCompletedDecision(pending, false, false, 0, false);
+                    }
+                }
+
+                _seekInFlight = false;
+                _activeSeekTargetTicks = null;
+                _pendingSeekTargetTicks = null;
+                _seekDeadlineQpcTicks = 0;
+                _lastState = currentState;
+
+                if (currentState == MediaPlaybackState.Playing)
+                {
+                    TryResetRetryBudgetLocked(now);
+                    return new SeekCompletedDecision(null, true, false, 0, false);
+                }
+
+                var (retry, attempt, logExhausted) = TryConsumePlayRetryLocked(currentState, now);
+                return new SeekCompletedDecision(null, true, retry, attempt, logExhausted);
+            }
+        }
+
+        public StateRetryDecision OnPlaybackStateChanged(MediaPlaybackState newState)
+        {
+            long now = _qpcTicksProvider();
+            lock (_gate)
+            {
+                var oldState = _lastState;
+                _lastState = newState;
+
+                if (_disposed)
+                    return new StateRetryDecision(oldState, newState, false, 0, false);
+
+                if (newState == MediaPlaybackState.Playing)
+                {
+                    TryResetRetryBudgetLocked(now);
+                    return new StateRetryDecision(oldState, newState, false, 0, false);
+                }
+
+                if (_seekInFlight)
+                    return new StateRetryDecision(oldState, newState, false, 0, false);
+
+                var (retry, attempt, logExhausted) = TryConsumePlayRetryLocked(newState, now);
+                return new StateRetryDecision(oldState, newState, retry, attempt, logExhausted);
+            }
+        }
+
+        public StateRetryDecision OnBufferingEnded(MediaPlaybackState currentState)
+        {
+            long now = _qpcTicksProvider();
+            lock (_gate)
+            {
+                var oldState = _lastState;
+                _lastState = currentState;
+
+                if (_disposed)
+                    return new StateRetryDecision(oldState, currentState, false, 0, false);
+
+                if (currentState == MediaPlaybackState.Playing)
+                {
+                    TryResetRetryBudgetLocked(now);
+                    return new StateRetryDecision(oldState, currentState, false, 0, false);
+                }
+
+                if (_seekInFlight)
+                    return new StateRetryDecision(oldState, currentState, false, 0, false);
+
+                var (retry, attempt, logExhausted) = TryConsumePlayRetryLocked(currentState, now);
+                return new StateRetryDecision(oldState, currentState, retry, attempt, logExhausted);
+            }
+        }
+
+        public void ResetForStop()
+        {
+            lock (_gate)
+            {
+                _desiredPlaying = false;
+                _seekInFlight = false;
+                _activeSeekTargetTicks = null;
+                _pendingSeekTargetTicks = null;
+                _seekDeadlineQpcTicks = 0;
+                _playRetryCount = 0;
+                _retryExhaustedLogged = false;
+                _hasPlayRetryQpc = false;
+                _lastState = MediaPlaybackState.None;
+            }
+        }
+
+        public void MarkDisposed()
+        {
+            lock (_gate)
+            {
+                _disposed = true;
+                _desiredPlaying = false;
+                _seekInFlight = false;
+                _activeSeekTargetTicks = null;
+                _pendingSeekTargetTicks = null;
+                _seekDeadlineQpcTicks = 0;
+            }
+        }
+
+        private void TryResetRetryBudgetLocked(long nowQpc)
+        {
+            // 若刚刚补发过 Play() 并在 1 秒内抖动回 Playing -> Paused，保留重试计数防止乒乓死循环
+            if (_playRetryCount > 0 && (!_hasPlayRetryQpc || nowQpc - _lastPlayRetryQpcTicks >= StablePlayingResetTicks))
+            {
+                _playRetryCount = 0;
+                _retryExhaustedLogged = false;
+                _hasPlayRetryQpc = false;
+            }
+        }
+
+        private (bool retry, int attempt, bool logExhausted) TryConsumePlayRetryLocked(MediaPlaybackState state, long nowQpc)
+        {
+            if (!_desiredPlaying || state != MediaPlaybackState.Paused)
+                return (false, 0, false);
+
+            if (_playRetryCount >= MaxPlayRetries)
+            {
+                if (_retryExhaustedLogged)
+                    return (false, _playRetryCount, false);
+                _retryExhaustedLogged = true;
+                return (false, _playRetryCount, true);
+            }
+
+            _playRetryCount++;
+            _lastPlayRetryQpcTicks = nowQpc;
+            _hasPlayRetryQpc = true;
+            return (true, _playRetryCount, false);
+        }
+
+        private static long DefaultQpcTicks()
+            => (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
+    }
+
     private sealed class MediaOpenFailedException(string message) : InvalidOperationException(message);
 
     private readonly MediaPlayer _player;
     private readonly WinRtAudioClock _clock;
     private readonly Action<string>? _log;
+    private readonly PlaybackStateMachine _state = new();
+    private readonly object _diagGate = new();
+    private readonly Dictionary<string, (string Signature, long TickMs)> _diagHistory = new(StringComparer.Ordinal);
     private MediaSource? _mediaSource;
     private HttpRangeRandomAccessStream? _rangeStream;
     private volatile bool _starting;
@@ -42,6 +343,9 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         };
         _player.MediaFailed += OnMediaFailed;
         _player.PlaybackSession.SeekCompleted += OnSeekCompleted;
+        _player.PlaybackSession.PlaybackStateChanged += OnPlaybackStateChanged;
+        _player.PlaybackSession.BufferingStarted += OnBufferingStarted;
+        _player.PlaybackSession.BufferingEnded += OnBufferingEnded;
         _clock = new WinRtAudioClock(new MediaPlaybackSessionProvider(_player.PlaybackSession));
     }
 
@@ -235,9 +539,46 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         try { handler(message); } catch { }
     }
 
+    private void LogDiag(string key, string signature, string message, long minIntervalMs = 200)
+    {
+        long nowMs = Environment.TickCount64;
+        lock (_diagGate)
+        {
+            if (_diagHistory.TryGetValue(key, out var prev)
+                && string.Equals(prev.Signature, signature, StringComparison.Ordinal)
+                && nowMs - prev.TickMs < minIntervalMs)
+                return;
+            _diagHistory[key] = (signature, nowMs);
+        }
+        Log(message);
+    }
+
+    private (bool CanSeek, MediaPlaybackState State, long PosMs) ReadSessionSnapshot(MediaPlaybackSession session)
+    {
+        bool canSeek = false;
+        MediaPlaybackState state = MediaPlaybackState.None;
+        long posMs = -1;
+        try { canSeek = session.CanSeek; } catch { }
+        try { state = session.PlaybackState; } catch { }
+        try { posMs = session.Position.Ticks / 10_000L; } catch { }
+        return (canSeek, state, posMs);
+    }
+
+    private void TryRetryPlay(string reason, int attempt, long posMs, MediaPlaybackState state)
+    {
+        if (_disposed) return;
+        LogDiag(
+            "retry-play",
+            $"{reason}:{attempt}:{state}",
+            $"WinRT 补发 Play(reason={reason}, attempt={attempt}/{PlaybackStateMachine.MaxPlayRetries}, posMs={posMs}, state={state})",
+            minIntervalMs: 50);
+        try { _player.Play(); } catch { }
+    }
+
     public void Play()
     {
         if (_disposed) return;
+        if (!_state.RequestPlay(out _)) return;
         _clock.NotifyPauseResume();
         try { _player.Play(); } catch { }
     }
@@ -245,6 +586,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     public void Pause()
     {
         if (_disposed) return;
+        if (!_state.RequestPause()) return;
         _clock.NotifyPauseResume();
         try { _player.Pause(); } catch { }
     }
@@ -255,8 +597,39 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         try
         {
             var target = TimeSpan.FromSeconds(seconds);
+            long targetMs = target.Ticks / 10_000L;
+            var session = _player.PlaybackSession;
+            var (canSeek, state, _) = ReadSessionSnapshot(session);
+
+            var action = _state.RequestSeek(target.Ticks);
+            if (action == SeekRequestAction.Ignored) return;
+
             _clock.NotifySeek(target.Ticks);
-            _player.PlaybackSession.Position = target;
+            var mode = action switch
+            {
+                SeekRequestAction.Dispatch => "dispatch",
+                SeekRequestAction.Coalesce => "coalesce",
+                SeekRequestAction.TimeoutDispatch => "timeout-dispatch",
+                _ => "ignored",
+            };
+            LogDiag(
+                "seek",
+                $"{targetMs}:{canSeek}:{state}:{mode}",
+                $"WinRT Seek(targetMs={targetMs}, canSeek={canSeek}, state={state}, mode={mode})",
+                minIntervalMs: 250);
+
+            if (action is SeekRequestAction.Dispatch or SeekRequestAction.TimeoutDispatch)
+            {
+                try
+                {
+                    session.Position = target;
+                }
+                catch
+                {
+                    _state.MarkSeekDispatchFailed();
+                    _clock.NotifySeekCompleted();
+                }
+            }
         }
         catch { }
     }
@@ -281,6 +654,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
     public void Stop()
     {
+        _state.ResetForStop();
         _clock.IsActive = false;
         if (_disposed) return;
         try { _player.Pause(); } catch { }
@@ -291,7 +665,96 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     private void OnSeekCompleted(MediaPlaybackSession sender, object args)
     {
         if (_disposed) return;
-        _clock.NotifySeekCompleted();
+        var (_, state, actualMs) = ReadSessionSnapshot(sender);
+        var decision = _state.OnSeekCompleted(state);
+
+        if (decision.CoalescedTargetTicks is { } nextTicks)
+        {
+            long nextMs = nextTicks / 10_000L;
+            LogDiag(
+                "seek-completed",
+                $"{actualMs}:{state}:{_state.DesiredPlaying}:coalesced:{nextMs}",
+                $"WinRT SeekCompleted(actualMs={actualMs}, state={state}, desiredPlaying={_state.DesiredPlaying}, next=coalesced:{nextMs})",
+                minIntervalMs: 100);
+            _clock.NotifySeek(nextTicks);
+            try
+            {
+                sender.Position = TimeSpan.FromTicks(nextTicks);
+            }
+            catch
+            {
+                _state.MarkSeekDispatchFailed();
+                _clock.NotifySeekCompleted();
+            }
+            return;
+        }
+
+        if (decision.NotifyClockSeekCompleted)
+            _clock.NotifySeekCompleted();
+
+        var nextText = decision.ShouldRetryPlay
+            ? $"retryPlay:{decision.RetryAttempt}"
+            : decision.LogRetryExhausted ? "retryExhausted" : "none";
+        LogDiag(
+            "seek-completed",
+            $"{actualMs}:{state}:{_state.DesiredPlaying}:{nextText}",
+            $"WinRT SeekCompleted(actualMs={actualMs}, state={state}, desiredPlaying={_state.DesiredPlaying}, next={nextText})",
+            minIntervalMs: 100);
+
+        if (decision.ShouldRetryPlay)
+            TryRetryPlay("SeekCompleted", decision.RetryAttempt, actualMs, state);
+        else if (decision.LogRetryExhausted)
+            Log($"WinRT 补发 Play 已达上限({PlaybackStateMachine.MaxPlayRetries}), reason=SeekCompleted, posMs={actualMs}, state={state}");
+    }
+
+    private void OnPlaybackStateChanged(MediaPlaybackSession sender, object args)
+    {
+        if (_disposed || _starting) return;
+        var (_, state, posMs) = ReadSessionSnapshot(sender);
+        var decision = _state.OnPlaybackStateChanged(state);
+
+        if (decision.OldState != decision.NewState)
+        {
+            LogDiag(
+                "state-changed",
+                $"{decision.OldState}->{decision.NewState}:{posMs}",
+                $"WinRT PlaybackStateChanged({decision.OldState} -> {decision.NewState}, posMs={posMs}, desiredPlaying={_state.DesiredPlaying})",
+                minIntervalMs: 100);
+        }
+
+        if (decision.ShouldRetryPlay)
+            TryRetryPlay("PlaybackStateChanged", decision.RetryAttempt, posMs, decision.NewState);
+        else if (decision.LogRetryExhausted)
+            Log($"WinRT 补发 Play 已达上限({PlaybackStateMachine.MaxPlayRetries}), reason=PlaybackStateChanged, posMs={posMs}, state={decision.NewState}");
+    }
+
+    private void OnBufferingStarted(MediaPlaybackSession sender, object args)
+    {
+        if (_disposed || _starting) return;
+        var (_, state, posMs) = ReadSessionSnapshot(sender);
+        LogDiag(
+            "buffering-started",
+            $"{state}",
+            $"WinRT BufferingStarted(posMs={posMs}, state={state}, desiredPlaying={_state.DesiredPlaying})",
+            minIntervalMs: 500);
+    }
+
+    private void OnBufferingEnded(MediaPlaybackSession sender, object args)
+    {
+        if (_disposed || _starting) return;
+        var (_, state, posMs) = ReadSessionSnapshot(sender);
+        var decision = _state.OnBufferingEnded(state);
+
+        LogDiag(
+            "buffering-ended",
+            $"{state}:{decision.ShouldRetryPlay}",
+            $"WinRT BufferingEnded(posMs={posMs}, state={state}, desiredPlaying={_state.DesiredPlaying})",
+            minIntervalMs: 250);
+
+        if (decision.ShouldRetryPlay)
+            TryRetryPlay("BufferingEnded", decision.RetryAttempt, posMs, decision.NewState);
+        else if (decision.LogRetryExhausted)
+            Log($"WinRT 补发 Play 已达上限({PlaybackStateMachine.MaxPlayRetries}), reason=BufferingEnded, posMs={posMs}, state={decision.NewState}");
     }
 
     private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
@@ -316,9 +779,13 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     {
         if (_disposed) return;
         _disposed = true;
+        _state.MarkDisposed();
         _clock.Detach();
         _player.MediaFailed -= OnMediaFailed;
         _player.PlaybackSession.SeekCompleted -= OnSeekCompleted;
+        _player.PlaybackSession.PlaybackStateChanged -= OnPlaybackStateChanged;
+        _player.PlaybackSession.BufferingStarted -= OnBufferingStarted;
+        _player.PlaybackSession.BufferingEnded -= OnBufferingEnded;
         try { _player.Pause(); } catch { }
         try { _player.Source = null; } catch { }
         ReleaseSources(clearPlayerSource: false);
