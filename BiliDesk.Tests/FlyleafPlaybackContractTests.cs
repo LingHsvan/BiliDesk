@@ -95,6 +95,160 @@ public class FlyleafPlaybackContractTests
             new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2 (降级)")));
     }
 
+    [Fact]
+    public void SeekDefaultExactParameter_IsFalse_OnInterfaceAndEngine()
+    {
+        var ifaceSeek = typeof(IPlayerEngine).GetMethod(nameof(IPlayerEngine.Seek));
+        var engineSeek = typeof(FlyleafPlayerEngine).GetMethod(nameof(FlyleafPlayerEngine.Seek));
+        Assert.NotNull(ifaceSeek);
+        Assert.NotNull(engineSeek);
+
+        var ifaceExact = ifaceSeek!.GetParameters()[1];
+        var engineExact = engineSeek!.GetParameters()[1];
+        Assert.Equal("exact", ifaceExact.Name);
+        Assert.Equal("exact", engineExact.Name);
+        Assert.True(ifaceExact.HasDefaultValue);
+        Assert.True(engineExact.HasDefaultValue);
+        Assert.Equal(false, ifaceExact.DefaultValue);
+        Assert.Equal(false, engineExact.DefaultValue);
+    }
+
+    [Theory]
+    [InlineData(Status.Opening, false, false)]
+    [InlineData(Status.Opening, true, false)]
+    [InlineData(Status.Stopped, false, false)]
+    [InlineData(Status.Stopped, true, false)]
+    [InlineData(Status.Failed, true, false)]
+    [InlineData(Status.Playing, false, false)]
+    [InlineData(Status.Paused, false, false)]
+    [InlineData(Status.Playing, true, true)]
+    [InlineData(Status.Paused, true, true)]
+    [InlineData(Status.Ended, true, true)]
+    public void IsSeekablePlayerState_RejectsOpeningStoppedFailedAndNotCanPlay(
+        Status status,
+        bool canPlay,
+        bool expected)
+    {
+        Assert.Equal(expected, FlyleafPlayerEngine.IsSeekablePlayerState(status, canPlay));
+    }
+
+    [Fact]
+    public void SeekCoordinator_DoesNotSwallowBufferingCompleted_WhenSeekRejectedInNonSeekableState()
+    {
+        var coord = new FlyleafPlayerEngine.ExternalSeekBufferingCoordinator();
+        coord.OnOpenStartSeek(hasExternalBackend: true, startMs: 0);
+
+        // 模拟 Opening / Stopped 态触发 Seek：IsSeekablePlayerState 返回 false，不得向 coord 登记未启动的 pendingSeek
+        if (FlyleafPlayerEngine.IsSeekablePlayerState(Status.Opening, canPlay: false))
+            coord.OnSeekRequested(hasExternalBackend: true, isPlayerPlaying: false, trackPendingSeek: true, targetMs: 12_000);
+        if (FlyleafPlayerEngine.IsSeekablePlayerState(Status.Stopped, canPlay: true))
+            coord.OnSeekRequested(hasExternalBackend: true, isPlayerPlaying: false, trackPendingSeek: true, targetMs: 15_000);
+
+        Assert.False(coord.HasPendingSeekStart);
+        var (shouldResume, isStale) = coord.OnBufferingCompleted(success: true, isPlayerPlaying: true);
+        Assert.False(isStale);
+        Assert.True(shouldResume);
+    }
+
+    [Fact]
+    public void CanHotSwitchExternalAudio_EnforcesVodDashVideoOpenedAndPlayableState()
+    {
+        var dash = PlaybackMediaSource.VodDash(
+            "http://127.0.0.1:8888/s/v",
+            "http://127.0.0.1:8888/s/a1",
+            "https://cdn.example/v.m4s",
+            "https://cdn.example/a1.m4s",
+            30280,
+            "mp4a.40.2");
+        var progressive = PlaybackMediaSource.Progressive("https://cdn.example/muxed.mp4");
+        var live = PlaybackMediaSource.Live("https://cdn.example/live.flv", 6);
+        var local = PlaybackMediaSource.LocalFile(@"C:\cache\v.mp4", @"C:\cache\a.m4s");
+
+        Assert.True(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Playing, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.True(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Paused, true, "http://127.0.0.1:8888/s/a2"));
+
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(true, true, dash, Status.Playing, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, false, dash, Status.Playing, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, null, Status.Playing, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, progressive, Status.Playing, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, live, Status.Playing, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, local, Status.Playing, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Playing, false, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Stopped, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Opening, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Failed, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Ended, true, "http://127.0.0.1:8888/s/a2"));
+        Assert.False(FlyleafPlayerEngine.CanHotSwitchExternalAudio(false, true, dash, Status.Playing, true, "   "));
+    }
+
+    [Fact]
+    public void WithSwitchedAudio_PreservesVideoSourceAndReplacesAudioMetadata()
+    {
+        var current = PlaybackMediaSource.VodDash(
+            "http://127.0.0.1:8888/s/v",
+            "http://127.0.0.1:8888/s/a1",
+            "https://cdn.example/v.m4s",
+            "https://cdn.example/a1.m4s",
+            30280,
+            "mp4a.40.2",
+            44_100);
+
+        var switched = FlyleafPlayerEngine.WithSwitchedAudio(
+            current,
+            "http://127.0.0.1:8888/s/a2",
+            "https://cdn.example/a2.m4s",
+            30250,
+            "ec-3",
+            48_000);
+
+        Assert.Equal(current.VideoUrl, switched.VideoUrl);
+        Assert.Equal(current.OriginalVideoUrl, switched.OriginalVideoUrl);
+        Assert.Equal("http://127.0.0.1:8888/s/a2", switched.AudioUrl);
+        Assert.Equal("https://cdn.example/a2.m4s", switched.OriginalAudioUrl);
+        Assert.Equal(30250, switched.AudioTrackId);
+        Assert.Equal("ec-3", switched.AudioCodecs);
+        Assert.Equal(48_000, switched.AudioSampleRate);
+
+        var fallbackOriginal = FlyleafPlayerEngine.WithSwitchedAudio(
+            current,
+            "http://127.0.0.1:8888/s/a3",
+            null,
+            30251,
+            "fLaC",
+            0);
+        Assert.Equal("http://127.0.0.1:8888/s/a3", fallbackOriginal.OriginalAudioUrl);
+        Assert.Equal(0, fallbackOriginal.AudioSampleRate);
+    }
+
+    [Fact]
+    public void ResolveAudioRouteState_UpdatesRouteAndBadgeAcrossRoutesAndFallback()
+    {
+        var c = FlyleafPlayerEngine.ResolveAudioRouteState(
+            AudioRouteKind.WasapiExclusivePassthrough,
+            new AudioRouteDecision(AudioRouteKind.WasapiExclusivePassthrough, "Dolby 直通 (WASAPI)"));
+        Assert.Equal(("Dolby Passthrough (WASAPI)", "Dolby 直通 (WASAPI)"), c);
+
+        var b = FlyleafPlayerEngine.ResolveAudioRouteState(
+            AudioRouteKind.WinRtDolbyAtmos,
+            new AudioRouteDecision(AudioRouteKind.WinRtDolbyAtmos, "Dolby Atmos (WinRT)"));
+        Assert.Equal(("Dolby Atmos (WinRT)", "Dolby Atmos (WinRT)"), b);
+
+        var aNormal = FlyleafPlayerEngine.ResolveAudioRouteState(
+            AudioRouteKind.NativeXAudio2,
+            new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2"));
+        Assert.Equal(("XAudio2", (string?)null), aNormal);
+
+        var aFallback = FlyleafPlayerEngine.ResolveAudioRouteState(
+            AudioRouteKind.NativeXAudio2,
+            new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2 (降级)", "WinRT 启动失败"));
+        Assert.Equal(("XAudio2", "XAudio2 (降级)"), aFallback);
+
+        var aLeakGuard = FlyleafPlayerEngine.ResolveAudioRouteState(
+            AudioRouteKind.NativeXAudio2,
+            new AudioRouteDecision(AudioRouteKind.WinRtDolbyAtmos, "Dolby Atmos (WinRT)"));
+        Assert.Equal(("XAudio2", (string?)null), aLeakGuard);
+    }
+
     [Theory]
     [InlineData(-51, true, false)]
     [InlineData(-2000, true, false)]

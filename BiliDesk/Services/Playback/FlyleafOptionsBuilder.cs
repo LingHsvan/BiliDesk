@@ -17,6 +17,10 @@ public static class FlyleafOptionsBuilder
     public const string DefaultUserAgent = HttpDefaults.UserAgent;
     public const string DefaultReferrer = "https://www.bilibili.com/";
     public const double MinStartSeconds = 0.05;
+    public const string VodProbeSize = "1048576";
+    public const string VodAnalyzeDuration = "1000000";
+    public const string LiveProbeSize = "5242880";
+    public const string LiveAnalyzeDuration = "5000000";
 
     /// <summary>把字符串日志级别归一化为规范值（no / warn / info / v）。</summary>
     public static string NormalizeLogLevel(string? level)
@@ -53,18 +57,21 @@ public static class FlyleafOptionsBuilder
             ["user_agent"] = effectiveUa,
             ["referer"] = effectiveRef,
             ["headers"] = $"Referer: {effectiveRef}\r\nUser-Agent: {effectiveUa}\r\n",
-            ["probesize"] = "5242880",
-            ["analyzeduration"] = "5000000",
         };
 
         if (isLive)
         {
+            opts["probesize"] = LiveProbeSize;
+            opts["analyzeduration"] = LiveAnalyzeDuration;
             opts["reconnect"] = "1";
             opts["reconnect_streamed"] = "1";
             opts["reconnect_delay_max"] = "5";
         }
         else
         {
+            // 点播 fMP4 的 moov/init 段很小，1MB / 1s 足够解析 HDR/DV/E-AC-3 流信息并显著缩短首帧耗时
+            opts["probesize"] = VodProbeSize;
+            opts["analyzeduration"] = VodAnalyzeDuration;
             opts["reconnect"] = "1";
             opts["reconnect_on_network_error"] = "1";
             opts["reconnect_delay_max"] = "3";

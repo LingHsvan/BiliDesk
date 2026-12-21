@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace BiliDesk.Services.Playback;
 
@@ -43,7 +45,7 @@ public interface IPlayerEngine : IDisposable
 
     void SetPause(bool paused);
 
-    void Seek(double seconds, bool exact = true);
+    void Seek(double seconds, bool exact = false);
 
     void SetSpeed(double rate);
 
@@ -53,6 +55,18 @@ public interface IPlayerEngine : IDisposable
 
     /// <summary>选择音轨；id &lt; 0 表示禁用音轨。</summary>
     bool SetAudioTrack(int trackId);
+
+    /// <summary>
+    /// 在不停止、不重载视频流的前提下热切换点播分离流的外挂音轨。
+    /// 返回 true 表示热切换成功；返回 false 表示当前状态不支持或切换失败，调用方应回退完整重建。
+    /// </summary>
+    Task<bool> SwitchExternalAudioAsync(
+        string audioUrl,
+        string? originalAudioUrl,
+        int audioTrackId,
+        string? audioCodecs,
+        int sampleRate = 48_000,
+        CancellationToken cancellationToken = default);
 
     void Stop();
 
