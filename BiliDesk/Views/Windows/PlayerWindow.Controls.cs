@@ -1382,7 +1382,7 @@ public partial class PlayerWindow : FluentWindow
         _ = SwitchAudioTrackAsync(audioId);
     }
 
-    /// <summary>切换 DASH 音轨：保留当前清晰度与播放进度，跳过本地合流单文件缓存以确保三路音频路由正常触发。</summary>
+    /// <summary>切换 DASH 音轨：非聆听态且清晰度未变时优先热切换外挂音轨（不断开视频流），失败才回退完整重建。</summary>
     private async Task SwitchAudioTrackAsync(int audioId)
     {
         if (_closing || _switchingAudioTrack || _switchingQuality ||
@@ -1394,15 +1394,15 @@ public partial class PlayerWindow : FluentWindow
         var bvid = _currentBvid;
         var cid = _currentCid;
         var qn = _currentQn;
+        var prevAudioId = _currentAudioId;
+        var prevAudioCodecs = _currentAudioCodecs;
+        var prevPreferredAudioId = _preferredAudioId;
         try
         {
-            var resumeMs = EngineTimeMs;
-            ShowLoading("正在切换音轨…");
+            var hadPendingSeek = _pendingSeekMs >= 0;
+            var resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
 
-            // 切音轨前作废旧的本地合流任务，避免旧单文件缓存与新音轨冲突
-            CancelRemuxPrefetch();
-
-            var (playOk, playErr, main, backups, _, _, _, audioUrl, _,
+            var (playOk, playErr, main, backups, _, _, actualQn, audioUrl, _,
                  _, _, audioIds, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn,
                     Svc.Settings.PreferredAudioTier,
@@ -1419,23 +1419,72 @@ public partial class PlayerWindow : FluentWindow
                 return;
             }
 
+            var targetAudioId = actualAudioId > 0 ? actualAudioId : audioId;
+            var audioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
+            var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
+
+            // 非聆听模式且新旧视频清晰度一致时，优先调用引擎热切换 API，不调 EngineStop()、不重建视频流、不弹整屏遮罩
+            var sameQuality = actualQn <= 0 || actualQn == qn;
+            var canTryHotSwitch = !_isListenMode && !_isLocalPlayback && sameQuality
+                                  && _engine != null && !string.IsNullOrEmpty(audioUrl);
+            if (canTryHotSwitch)
+            {
+                var proxyAudioUrl = audioUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                    ? (TryRegisterPlayCacheUrl(audioUrl) ?? audioUrl)
+                    : audioUrl;
+                var hotSwitched = await _engine!.SwitchExternalAudioAsync(
+                    proxyAudioUrl,
+                    audioUrl,
+                    targetAudioId,
+                    audioCodecs,
+                    sampleRate: 0);
+                if (_closing || gen != _loadGen || _currentCid != cid) return;
+
+                if (hotSwitched)
+                {
+                    _currentAudioId = targetAudioId;
+                    _currentAudioCodecs = audioCodecs;
+                    _preferredAudioId = targetAudioId;
+                    _lastAudioUrl = audioUrl;
+                    _listenAudioUrl = audioUrl;
+                    _audioIds.Clear();
+                    _audioIds.AddRange(mergedAudioIds);
+                    FillAudioTrackMenu(targetAudioId);
+                    UpdateAudioRouteStatusText();
+                    UpdatePlayButton();
+
+                    if (actualAudioId > 0 && actualAudioId != audioId)
+                        Svc.Toast.Show($"所选音轨暂不可用，已切换为 {AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId)}");
+                    return;
+                }
+
+                WritePlayerDebug($"[Audio] 热切换失败，回退完整重建 targetAudioId={targetAudioId}\n");
+            }
+
+            // 热切换不支持或失败：回退完整重建（此时才显示整屏加载遮罩）
+            ShowLoading("正在切换音轨…");
+            CancelRemuxPrefetch();
+
             // 显式切轨始终保持音视频分离源：既避免命中不含音轨 id 的 ShortVideoCache，
             // 也确保杜比全景声(30250)等外挂音轨能正常进入三路音频路由。
             _currentAudioId = actualAudioId;
-            _currentAudioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
-            _preferredAudioId = actualAudioId > 0 ? actualAudioId : audioId;
+            _currentAudioCodecs = audioCodecs;
+            _preferredAudioId = targetAudioId;
 
-            var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
             _audioIds.Clear();
             _audioIds.AddRange(mergedAudioIds);
-            FillAudioTrackMenu(actualAudioId > 0 ? actualAudioId : audioId);
+            FillAudioTrackMenu(targetAudioId);
 
             if (actualAudioId > 0 && actualAudioId != audioId)
                 Svc.Toast.Show($"所选音轨暂不可用，已切换为 {AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId)}");
 
-            // 起播后(Playing/PlaybackRestart 事件)自动恢复到切换前进度
-            _resumeAfterSwitchMs = resumeMs > 2000 ? resumeMs : 0;
-            _resumeByStartTime = false;
+            // 起播后(Playing/PlaybackRestart 事件)自动恢复到切换前进度；> 2000ms 明确保留
+            _resumeAfterSwitchMs = ResumePolicy.ResolveSwitchResumeTargetMs(resumeMs);
+            _resumeIsSeekTarget = hadPendingSeek && _resumeAfterSwitchMs > 0;
+            var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
+            var startMs = ResumePolicy.ResolveStartSeekMs(
+                _resumeAfterSwitchMs, effectiveLength, _resumeIsSeekTarget, isLocalPlayback: false);
+            _resumeByStartTime = startMs > 0;
             _eofResumeCount = 0;
             _lastEofResumeMs = 0;
             _lastPlayUrl = url;
@@ -1445,14 +1494,17 @@ public partial class PlayerWindow : FluentWindow
 
             try { EngineStop(); } catch { }
             if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
-                PlayMedia(BuildMedia(_listenAudioUrl!, null));
+                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs));
             else
-                PlayMedia(BuildMedia(url!, _lastAudioUrl));
+                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs));
             UpdatePlayButton();
         }
         catch (Exception ex)
         {
             if (_closing || gen != _loadGen || _currentCid != cid) return;
+            _currentAudioId = prevAudioId;
+            _currentAudioCodecs = prevAudioCodecs;
+            _preferredAudioId = prevPreferredAudioId;
             Svc.Toast.Show("切换音轨失败: " + ex.Message);
             FillAudioTrackMenu(_currentAudioId);
             HideLoading();
@@ -1473,7 +1525,8 @@ public partial class PlayerWindow : FluentWindow
         var cid = _currentCid;
         try
         {
-            var resumeMs = EngineTimeMs;
+            var hadPendingSeek = _pendingSeekMs >= 0;
+            var resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
             ShowLoading("正在切换清晰度…");
 
             // 换清晰度 = 换成另一路流: 上一档的合流立刻作废(缓存键里带 qn, 不会互相污染)
@@ -1524,9 +1577,13 @@ public partial class PlayerWindow : FluentWindow
             _qualities.AddRange(mergedQualities);
             FillQualityMenu(actualQn > 0 ? actualQn : qn);
 
-            // 起播后(Playing 事件)自动恢复到切换前进度
-            _resumeAfterSwitchMs = resumeMs > 2000 ? resumeMs : 0;
-            _resumeByStartTime = false;   // 换清晰度走"起播后设 Time", 不是 start-time
+            // 起播时直接定位到切换前进度（避免从 0 起播后再二次 Seek）；> 2000ms 明确保留
+            _resumeAfterSwitchMs = ResumePolicy.ResolveSwitchResumeTargetMs(resumeMs);
+            _resumeIsSeekTarget = hadPendingSeek && _resumeAfterSwitchMs > 0;
+            var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
+            var startMs = ResumePolicy.ResolveStartSeekMs(
+                _resumeAfterSwitchMs, effectiveLength, _resumeIsSeekTarget, isLocalPlayback: local != null);
+            _resumeByStartTime = startMs > 0;
             // 新流重新计时"提前结束自救"
             _eofResumeCount = 0;
             _lastEofResumeMs = 0;
@@ -1547,9 +1604,9 @@ public partial class PlayerWindow : FluentWindow
             // 聆听态下切清晰度: 仍然只播音轨(不该突然出画面再切回去)。
             // 没有可用音轨时退回整路播放, 至少不会什么都不播。
             if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
-                PlayMedia(BuildMedia(_listenAudioUrl!, null));
+                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs));
             else
-                PlayMedia(BuildMedia(url!, _lastAudioUrl));
+                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs));
             UpdatePlayButton();
         }
         catch (Exception ex)

@@ -23,6 +23,10 @@ public class MpvOptionsBuilderTests
         Assert.Contains("User-Agent: " + HttpDefaults.UserAgent, o["headers"]);
         Assert.Equal("1", o["reconnect"]);
         Assert.Equal("1", o["reconnect_on_network_error"]);
+        Assert.Equal(FlyleafOptionsBuilder.VodProbeSize, o["probesize"]);
+        Assert.Equal(FlyleafOptionsBuilder.VodAnalyzeDuration, o["analyzeduration"]);
+        Assert.Equal("1048576", o["probesize"]);
+        Assert.Equal("1000000", o["analyzeduration"]);
     }
 
     [Fact]
@@ -32,6 +36,10 @@ public class MpvOptionsBuilderTests
         Assert.Equal("https://live.bilibili.com/6", o["referer"]);
         Assert.Equal("1", o["reconnect_streamed"]);
         Assert.False(o.ContainsKey("reconnect_on_network_error"));
+        Assert.Equal(FlyleafOptionsBuilder.LiveProbeSize, o["probesize"]);
+        Assert.Equal(FlyleafOptionsBuilder.LiveAnalyzeDuration, o["analyzeduration"]);
+        Assert.NotEqual(FlyleafOptionsBuilder.VodProbeSize, o["probesize"]);
+        Assert.NotEqual(FlyleafOptionsBuilder.VodAnalyzeDuration, o["analyzeduration"]);
     }
 
     [Fact]
@@ -61,6 +69,10 @@ public class MpvOptionsBuilderTests
         Assert.Equal("https://www.bilibili.com/", cfg.Demuxer.AudioFormatOpt["referer"]);
         Assert.Equal(HttpDefaults.UserAgent, cfg.Demuxer.FormatOpt["user_agent"]);
         Assert.Equal(HttpDefaults.UserAgent, cfg.Demuxer.AudioFormatOpt["user_agent"]);
+        Assert.Equal(FlyleafOptionsBuilder.VodProbeSize, cfg.Demuxer.FormatOpt["probesize"]);
+        Assert.Equal(FlyleafOptionsBuilder.VodAnalyzeDuration, cfg.Demuxer.FormatOpt["analyzeduration"]);
+        Assert.Equal(FlyleafOptionsBuilder.VodProbeSize, cfg.Demuxer.AudioFormatOpt["probesize"]);
+        Assert.Equal(FlyleafOptionsBuilder.VodAnalyzeDuration, cfg.Demuxer.AudioFormatOpt["analyzeduration"]);
         Assert.False(cfg.Video.HWAcceleration);
         Assert.Equal(4, cfg.Video.DecoderThreads);
         Assert.True(cfg.Video.AllowHDRSwapchain);

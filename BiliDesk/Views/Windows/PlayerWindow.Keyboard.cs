@@ -345,8 +345,7 @@ public partial class PlayerWindow : FluentWindow
         Dispatcher.BeginInvoke(new Action(() =>
         {
             if (_closing) return;
-            if (IsActive) return;                                  // 又切回来了
-            if (_overlayKeyboardWindow?.IsActive == true) return;  // 焦点在视频区覆盖层上, 没离开播放器
+            if (IsPlayerWindowFamilyActive) return;  // 焦点仍在主窗口 / Overlay / Surface 体系内, 没离开播放器
             // 这一次"按住手势"整体作废: 计时器停掉、标记清掉。
             // 不清的话, 切回来时那个 Up 会被当成"配对成功的松手" —— 不但弹一次过期的
             // 「已恢复」, 若 500ms 计时器还没到点, 它还会在后台起来切一次倍速并重新亮浮层。

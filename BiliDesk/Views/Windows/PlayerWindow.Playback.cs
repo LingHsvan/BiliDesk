@@ -1169,8 +1169,8 @@ public partial class PlayerWindow : FluentWindow
             && !_modalResizeInProgress && !_placementSettling
             && (LoadingOverlay == null || LoadingOverlay.Visibility != Visibility.Visible)
             && IsVisible && WindowState != WindowState.Minimized
-            // 主窗口或覆盖层窗口激活都算“用户正在看”; 后台/被遮挡时不判定。
-            && (IsActive || _overlayKeyboardWindow?.IsActive == true);
+            // 主窗口、Overlay 或 Surface 任一窗口激活都算“用户正在看”; 后台/被遮挡时不判定。
+            && IsPlayerWindowFamilyActive;
 
         if (!eligible)
         {

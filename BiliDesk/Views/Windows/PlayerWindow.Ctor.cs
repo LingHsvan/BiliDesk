@@ -36,6 +36,8 @@ public partial class PlayerWindow : FluentWindow
         using var _ctorScope = DiagnosticsState.BeginUiOperation("打开播放器窗口");
 
         InitializeComponent();
+        // 早期订阅 FlyleafHost 的 OverlayCreated / SurfaceCreated，确保无论子窗口何时创建都能挂上快捷键与滚轮处理
+        HookVideoHostWindowEvents();
         // 评论正文里的「空降时间点」点击 → 跳到视频对应位置(见 PlayerWindow.Comments.cs)
         HookCommentTimestampJump();
         // 软件缩放(issue #161): 信息栏列宽与窗口下限都要先按当前倍率落一次,
