@@ -376,4 +376,140 @@ public class WinRtDolbyPlaybackSyncTests
         Assert.Equal(Player.ExternalClockResyncAction.None, guard.Evaluate(120, t, handlerAvailable: true));
         Assert.Equal(0, guard.Attempts);
     }
+
+    [Fact]
+    public void ExternalSeekBufferingCoordinator_ConsecutiveSeeksWhileBuffering_ReleasesFinalCompletion()
+    {
+        var coord = new FlyleafPlayerEngine.ExternalSeekBufferingCoordinator();
+
+        // 模拟 133517ms -> 35000ms -> 90967ms 连跳：已在缓冲中且 Flyleaf 未再次触发 OnBufferingStarted / OnSeekStarted
+        coord.OnSeekRequested(hasExternalBackend: true, isPlayerPlaying: true, trackPendingSeek: true, targetMs: 133_517);
+        coord.OnSeekStarted(133_517);
+        Assert.True(coord.OnBufferingStarted(hasExternalBackend: true, isPlayerPlaying: true));
+        Assert.True(coord.IsBuffering);
+
+        coord.OnSeekRequested(hasExternalBackend: true, isPlayerPlaying: true, trackPendingSeek: true, targetMs: 35_000, isAlreadyBuffering: true);
+        coord.OnSeekRequested(hasExternalBackend: true, isPlayerPlaying: true, trackPendingSeek: true, targetMs: 90_967, isAlreadyBuffering: false);
+
+        // 队列中仍有后续 Seek 时，中间缓冲完成仍必须视为 stale
+        var (resumeQueued, staleQueued) = coord.OnBufferingCompleted(success: true, isPlayerPlaying: true, hasQueuedSeeks: true);
+        Assert.False(resumeQueued);
+        Assert.True(staleQueued);
+        Assert.True(coord.ResumeExternalPending);
+
+        // 队列清空后的最终缓冲完成不得再被误判为 stale，必须恢复外置 WinRT 音频
+        var (resumeFinal, staleFinal) = coord.OnBufferingCompleted(success: true, isPlayerPlaying: true, hasQueuedSeeks: false);
+        Assert.True(resumeFinal);
+        Assert.False(staleFinal);
+        Assert.False(coord.IsBuffering);
+        Assert.False(coord.ResumeExternalPending);
+    }
+
+    [Fact]
+    public void ExternalSeekBufferingCoordinator_TryClearStuckPendingSeek_ResetsState()
+    {
+        var coord = new FlyleafPlayerEngine.ExternalSeekBufferingCoordinator();
+        coord.OnSeekRequested(hasExternalBackend: true, isPlayerPlaying: true, trackPendingSeek: true, targetMs: 85_975);
+        coord.OnBufferingStarted(hasExternalBackend: true, isPlayerPlaying: true);
+        Assert.True(coord.HasPendingSeekStart);
+        Assert.True(coord.IsBuffering);
+
+        Assert.True(coord.TryClearStuckPendingSeek());
+        Assert.False(coord.HasPendingSeekStart);
+        Assert.False(coord.IsBuffering);
+        Assert.False(coord.ResumeExternalPending);
+        Assert.False(coord.TryClearStuckPendingSeek());
+    }
+
+    [Fact]
+    public void PrewarmProgressTracker_RequiresPlayingWithoutSeekAndRealPositionAdvance()
+    {
+        WinRtDolbyAudioBackend.PrewarmProgressTracker tracker = default;
+        long target = TimeSpan.FromSeconds(45).Ticks;
+
+        // Paused / Buffering / SeekInFlight 一律未就绪
+        Assert.False(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Paused, target, target));
+        Assert.False(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Buffering, target, target));
+        Assert.False(tracker.Evaluate(isSeekInFlight: true, MediaPlaybackState.Playing, target, target));
+        // 大目标位置仍停在开头 0.1s 说明 Seek 尚未生效
+        Assert.False(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Playing, TimeSpan.FromMilliseconds(100).Ticks, target));
+
+        // 首次进入 Playing 且位置到达目标附近：记录基线，暂未确认推进
+        Assert.False(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Playing, target, target));
+        Assert.True(tracker.HasBaseline);
+
+        // 推进不足 15ms 仍等待
+        Assert.False(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Playing, target + TimeSpan.FromMilliseconds(10).Ticks, target));
+
+        // 中途跌回 Buffering 必须清空基线，重新确认推进
+        Assert.False(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Buffering, target + TimeSpan.FromMilliseconds(10).Ticks, target));
+        Assert.False(tracker.HasBaseline);
+
+        Assert.False(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Playing, target + TimeSpan.FromMilliseconds(20).Ticks, target));
+        Assert.True(tracker.Evaluate(isSeekInFlight: false, MediaPlaybackState.Playing, target + TimeSpan.FromMilliseconds(40).Ticks, target));
+    }
+
+    [Fact]
+    public void AudioHotSwitchCoordinator_RapidSwitchesPreemptPreviousTicket()
+    {
+        var coordinator = new FlyleafPlayerEngine.AudioHotSwitchCoordinator();
+
+        var first = coordinator.BeginSwitch();
+        Assert.True(coordinator.IsCurrent(first.Version, first.Token));
+
+        var second = coordinator.BeginSwitch();
+        Assert.True(first.Token.IsCancellationRequested);
+        Assert.False(coordinator.IsCurrent(first.Version, first.Token));
+        Assert.True(coordinator.IsCurrent(second.Version, second.Token));
+
+        coordinator.CancelActive();
+        Assert.True(second.Token.IsCancellationRequested);
+        Assert.False(coordinator.IsCurrent(second.Version, second.Token));
+
+        coordinator.Complete(first);
+        coordinator.Complete(second);
+    }
+
+    [Fact]
+    public void CommitPrewarmedExternalBackend_DisposesCancelledBackendWithoutTouchingOldAudio()
+    {
+        var steps = new System.Collections.Generic.List<string>();
+
+        bool committed = FlyleafPlayerEngine.CommitPrewarmedExternalBackend(
+            isStillValid: () => false,
+            stopOrDisableOldAudio: () => steps.Add("stop-old"),
+            bindNewClockAndBackend: () => steps.Add("bind-new"),
+            unmuteAndRestoreVolume: () => steps.Add("unmute-new"),
+            disposeNewBackend: () => steps.Add("dispose-new"),
+            disposeOldBackend: () => steps.Add("dispose-old"),
+            stopOldBeforeBind: true);
+
+        Assert.False(committed);
+        Assert.Equal(["dispose-new"], steps);
+    }
+
+    [Fact]
+    public void CommitPrewarmedExternalBackend_EnforcesOverlapFreeOrderForRouteAToBAndRouteBToB()
+    {
+        var stepsAToB = new System.Collections.Generic.List<string>();
+        Assert.True(FlyleafPlayerEngine.CommitPrewarmedExternalBackend(
+            isStillValid: () => true,
+            stopOrDisableOldAudio: () => stepsAToB.Add("disable-native"),
+            bindNewClockAndBackend: () => stepsAToB.Add("bind-winrt"),
+            unmuteAndRestoreVolume: () => stepsAToB.Add("unmute-winrt"),
+            disposeNewBackend: () => stepsAToB.Add("dispose-new"),
+            stopOldBeforeBind: true));
+        Assert.Equal(["disable-native", "bind-winrt", "unmute-winrt"], stepsAToB);
+
+        var stepsBToB = new System.Collections.Generic.List<string>();
+        Assert.True(FlyleafPlayerEngine.CommitPrewarmedExternalBackend(
+            isStillValid: () => true,
+            stopOrDisableOldAudio: () => stepsBToB.Add("stop-old-winrt"),
+            bindNewClockAndBackend: () => stepsBToB.Add("bind-new-winrt"),
+            unmuteAndRestoreVolume: () => stepsBToB.Add("unmute-new-winrt"),
+            disposeNewBackend: () => stepsBToB.Add("dispose-new"),
+            disposeOldBackend: () => stepsBToB.Add("dispose-old-winrt"),
+            stopOldBeforeBind: false));
+        Assert.Equal(["bind-new-winrt", "stop-old-winrt", "dispose-old-winrt", "unmute-new-winrt"], stepsBToB);
+    }
 }

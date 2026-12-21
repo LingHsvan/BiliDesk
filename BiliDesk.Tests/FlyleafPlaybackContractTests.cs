@@ -265,6 +265,86 @@ public class FlyleafPlaybackContractTests
         Assert.Equal(expectedRebuffer, Player.ShouldRebufferOnLateVideo(vDistanceMs, isExternalClockActive));
     }
 
+    [Theory]
+    [InlineData(Status.Playing, false, false, true, true, true, true)]
+    [InlineData(Status.Playing, false, true, true, true, true, false)]
+    [InlineData(Status.Playing, true, false, true, true, true, false)]
+    [InlineData(Status.Paused, false, false, true, true, true, false)]
+    [InlineData(Status.Playing, false, false, false, true, true, false)]
+    [InlineData(Status.Playing, false, false, true, false, true, false)]
+    [InlineData(Status.Playing, false, false, true, true, false, false)]
+    public void Player_ShouldStartAudioScreamerAfterOpen_MatchesRouteARecoveryContract(
+        Status status,
+        bool requiresBuffering,
+        bool externalAudioActive,
+        bool audioOpened,
+        bool audioEnabled,
+        bool videoOpened,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            Player.ShouldStartAudioScreamerAfterOpen(
+                status,
+                requiresBuffering,
+                externalAudioActive,
+                audioOpened,
+                audioEnabled,
+                videoOpened));
+    }
+
+    [Fact]
+    public void ScreamerVASD_AudioGapRebufferGuard_CapsResyncAttemptsAndSuppressesLoops()
+    {
+        Player.AudioGapRebufferGuard guard = default;
+        long t = 0;
+
+        Assert.Equal(Player.AudioGapAction.RebufferWithResync, guard.EvaluateLargeGap(t));
+        Assert.Equal(1, guard.Attempts);
+
+        // 冷却期内禁止重复触发 requiresBuffering（杜绝 50ms 无声快放循环）
+        Assert.Equal(Player.AudioGapAction.SuppressAudio, guard.EvaluateLargeGap(t + 50L * 10_000));
+        Assert.Equal(1, guard.Attempts);
+
+        // 冷却结束后允许第 2 次 resync，随后永久抑制直至 Reset
+        t += Player.AudioGapRebufferGuard.CooldownTicks;
+        Assert.Equal(Player.AudioGapAction.RebufferWithResync, guard.EvaluateLargeGap(t));
+        Assert.Equal(2, guard.Attempts);
+
+        t += Player.AudioGapRebufferGuard.CooldownTicks;
+        Assert.Equal(Player.AudioGapAction.SuppressAudio, guard.EvaluateLargeGap(t));
+        Assert.Equal(2, guard.Attempts);
+
+        guard.Reset();
+        Assert.Equal(0, guard.Attempts);
+        Assert.Equal(Player.AudioGapAction.RebufferWithResync, guard.EvaluateLargeGap(t));
+    }
+
+    [Theory]
+    [InlineData(-80, false, 50, false)]
+    [InlineData(-500, false, 499, false)]
+    [InlineData(-2000, false, 50, true)]
+    [InlineData(-80, false, 500, true)]
+    [InlineData(-80, true, 1000, false)]
+    [InlineData(-50, false, 1000, false)]
+    public void ScreamerVASD_ShouldRebufferOnLateVideoAfterBuffer_PreventsRapidRebufferLoop(
+        int vDistanceMs,
+        bool isExternalClockActive,
+        long msSinceLastBuffer,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            Player.ShouldRebufferOnLateVideoAfterBuffer(vDistanceMs, isExternalClockActive, msSinceLastBuffer));
+    }
+
+    [Fact]
+    public void ScreamerVASD_ShouldRebufferOnClockTransition_TransitionsInPlaceWhenVideoFrameExists()
+    {
+        Assert.False(Player.ShouldRebufferOnClockTransition(hasVideoFrame: true));
+        Assert.True(Player.ShouldRebufferOnClockTransition(hasVideoFrame: false));
+    }
+
     [Fact]
     public void ExternalAudioSnapshotTracks_DisabledTrackReportsNo()
     {

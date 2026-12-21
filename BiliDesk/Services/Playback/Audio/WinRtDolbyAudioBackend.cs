@@ -43,6 +43,44 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         bool LogRetryExhausted);
 
     /// <summary>
+    /// 跟踪后台静音预热进度：仅当脱离 Seek、处于 Playing 状态且位置相对基线实际推进后，才判定真正缓冲就绪。
+    /// </summary>
+    internal struct PrewarmProgressTracker
+    {
+        public const long MinAdvanceTicks = 15L * 10_000;          // 15ms
+        public const long LargeTargetTicks = 2_000L * 10_000;      // 2s
+        public const long UnseekedPositionTicks = 500L * 10_000;   // 0.5s
+        private long? _playingBaselineTicks;
+
+        public readonly bool HasBaseline => _playingBaselineTicks.HasValue;
+
+        public bool Evaluate(bool isSeekInFlight, MediaPlaybackState state, long positionTicks, long targetTicks)
+        {
+            if (isSeekInFlight || state != MediaPlaybackState.Playing || positionTicks < 0)
+            {
+                _playingBaselineTicks = null;
+                return false;
+            }
+
+            if (targetTicks > LargeTargetTicks && positionTicks < UnseekedPositionTicks)
+            {
+                _playingBaselineTicks = null;
+                return false;
+            }
+
+            if (!_playingBaselineTicks.HasValue)
+            {
+                _playingBaselineTicks = positionTicks;
+                return false;
+            }
+
+            return positionTicks - _playingBaselineTicks.Value >= MinAdvanceTicks;
+        }
+
+        public void Reset() => _playingBaselineTicks = null;
+    }
+
+    /// <summary>
     /// 维护 WinRT 后端期望播放态、在途 Seek 合并与有限重试 Play 补发策略（纯状态机，便于单元测试）。
     /// </summary>
     internal sealed class PlaybackStateMachine
@@ -344,7 +382,23 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     public AudioRouteKind Route => AudioRouteKind.WinRtDolbyAtmos;
     public IAudioClock Clock => _clock;
     public bool IsSeekInFlight => _state.SeekInFlight;
+    public bool DesiredPlaying => _state.DesiredPlaying;
+    public bool IsPlayingState => !_disposed && ReadPlaybackStateSafe() == MediaPlaybackState.Playing;
+    public bool IsPausedOrStalled => !_disposed && (!_state.DesiredPlaying || ReadPlaybackStateSafe() == MediaPlaybackState.Paused);
     public event Action<string>? Faulted;
+
+    private MediaPlaybackState ReadPlaybackStateSafe()
+    {
+        try { return _player.PlaybackSession.PlaybackState; }
+        catch { return MediaPlaybackState.None; }
+    }
+
+    public long ReadCurrentPositionTicks()
+    {
+        if (_disposed) return -1;
+        try { return _player.PlaybackSession.Position.Ticks; }
+        catch { return -1; }
+    }
 
     public WinRtDolbyAudioBackend(Action<string>? log = null)
     {
@@ -606,6 +660,119 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             return;
         }
         try { _player.Play(); } catch { }
+    }
+
+    public async Task<bool> WarmPlayAndWaitReadyAsync(
+        double targetSeconds,
+        double rate,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || !double.IsFinite(targetSeconds) || targetSeconds < 0) return false;
+
+        // 后台预热全程强制静音，绝不在切换提交前抢跑出声
+        SetMute(true);
+        SetVolume(0);
+        SetPlaybackRate(double.IsFinite(rate) && rate > 0 ? rate : 1.0);
+
+        var session = _player.PlaybackSession;
+        var (canSeek, _, _) = ReadSessionSnapshot(session);
+        long targetTicks = TimeSpan.FromSeconds(targetSeconds).Ticks;
+        if (targetSeconds > 0.05)
+        {
+            if (!canSeek)
+            {
+                Log($"WinRT 后台静音预热跳过: 当前会话不可 Seek (target={targetSeconds:0.###}s)");
+                return false;
+            }
+            Seek(targetSeconds);
+        }
+
+        // WinRT 在 Paused 态不会真正下载/解码音频数据，必须在静音态下调用 Play() 触发缓冲并推进
+        Play();
+
+        int failed = 0;
+        void HandleMediaFailed(MediaPlayer s, MediaPlayerFailedEventArgs a)
+            => Interlocked.Exchange(ref failed, 1);
+
+        _player.MediaFailed += HandleMediaFailed;
+        try
+        {
+            var tracker = new PrewarmProgressTracker();
+            var deadline = Environment.TickCount64 + Math.Max(200L, (long)timeout.TotalMilliseconds);
+            while (!_disposed && !cancellationToken.IsCancellationRequested && Volatile.Read(ref failed) == 0)
+            {
+                var (_, state, _) = ReadSessionSnapshot(session);
+                long posTicks = ReadCurrentPositionTicks();
+                if (tracker.Evaluate(_state.SeekInFlight, state, posTicks, targetTicks))
+                    return true;
+
+                if (Environment.TickCount64 >= deadline)
+                    return false;
+
+                try { await Task.Delay(25, cancellationToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return false; }
+            }
+            return false;
+        }
+        finally
+        {
+            _player.MediaFailed -= HandleMediaFailed;
+        }
+    }
+
+    public async Task<bool> AlignToLivePositionAsync(
+        Func<double> readLiveTargetSeconds,
+        double toleranceSeconds,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || readLiveTargetSeconds == null) return false;
+        double tolerance = Math.Max(0.05, toleranceSeconds);
+        var session = _player.PlaybackSession;
+        var deadline = Environment.TickCount64 + Math.Max(150L, (long)timeout.TotalMilliseconds);
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (_disposed || cancellationToken.IsCancellationRequested)
+                return false;
+
+            double liveSec = readLiveTargetSeconds();
+            if (!double.IsFinite(liveSec) || liveSec < 0)
+                return false;
+
+            long posTicks = ReadCurrentPositionTicks();
+            double posSec = posTicks >= 0 ? posTicks / 10_000_000.0 : -1;
+            if (posSec >= 0 && Math.Abs(liveSec - posSec) <= tolerance && !_state.SeekInFlight && IsPlayingState)
+                return true;
+
+            var (canSeek, _, _) = ReadSessionSnapshot(session);
+            if (!canSeek)
+                return IsPlayingState;
+
+            long targetTicks = TimeSpan.FromSeconds(liveSec).Ticks;
+            Seek(liveSec);
+            if (!_state.DesiredPlaying)
+                Play();
+
+            var tracker = new PrewarmProgressTracker();
+            long passDeadline = Math.Min(deadline, Environment.TickCount64 + 1_200L);
+            while (!_disposed && !cancellationToken.IsCancellationRequested)
+            {
+                var (_, state, _) = ReadSessionSnapshot(session);
+                long curTicks = ReadCurrentPositionTicks();
+                if (tracker.Evaluate(_state.SeekInFlight, state, curTicks, targetTicks))
+                    break;
+
+                if (Environment.TickCount64 >= passDeadline)
+                    break;
+
+                try { await Task.Delay(20, cancellationToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return false; }
+            }
+        }
+
+        return !_disposed && !_state.SeekInFlight && IsPlayingState;
     }
 
     public async Task<bool> SeekAndWaitReadyAsync(double seconds, TimeSpan timeout, CancellationToken cancellationToken = default)
