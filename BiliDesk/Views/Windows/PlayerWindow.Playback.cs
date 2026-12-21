@@ -969,6 +969,12 @@ public partial class PlayerWindow : FluentWindow
     private void HideBufferingIfShown()
     {
         if (_closing) return;
+        if (_bufferingOverlayPending)
+        {
+            CancelPendingBufferingOverlay();
+            _loadingGen++;
+            return;
+        }
         if (IsShowingBuffering()) HideLoading();
     }
 
@@ -1032,6 +1038,13 @@ public partial class PlayerWindow : FluentWindow
         // 在弱网下是常态 —— 这时候重建 input 只会把正在灌的缓冲全部丢掉, 越救越慢。
         // 已经自愈重建过则例外: 否则重建后卡在 0 会永远等不到"放弃"那一步。
         if (_lastKnownMs <= 0 && _stallPolicy.Rebuilds == 0)
+        {
+            ClearStallBaseline();
+            return;
+        }
+
+        // 热切换音轨/清晰度以及切轨完成后的短宽限期内，位置短暂不动属正常衔接，绝不误报 [Stall]。
+        if (_switchingQuality || _switchingAudioTrack || Environment.TickCount64 < _audioTrackSwitchGraceUntil)
         {
             ClearStallBaseline();
             return;
@@ -1101,15 +1114,15 @@ public partial class PlayerWindow : FluentWindow
             // 会互相把对方的 Stop/Play 顶掉, 越修越乱。
             var recoverable = !_stallRecoveryInFlight && !_voutRecoveryInFlight
                               && !_audioRecoveryInFlight && !_switchingQuality && !_switchingAudioTrack;
-            var action = _stallPolicy.Tick(Environment.TickCount64, frozen: true, recoverable: recoverable);
+            var action = _stallPolicy.Tick(Environment.TickCount64, frozen: true, recoverable: recoverable, posMs: now);
             HandleStallAction(action, now);
             return;
         }
 
-        // 位置推进了 -> 卡顿结束。只收我们自己弹的那张遮罩
+        // 位置推进了 -> 解除冻结态; 仅在持续稳定推进越过阈值时才重置自愈预算(防关键帧回弹死循环)
         _stallLastMs = now;
         _stallTicks = 0;
-        _stallPolicy.OnAdvance();
+        _stallPolicy.OnAdvance(Environment.TickCount64, now);
         HideBufferingIfShown();
     }
 
@@ -1748,10 +1761,10 @@ public partial class PlayerWindow : FluentWindow
         }
 
         // 频繁原地 seek 的止血阀(issue #171 第 3 条), 见 SeekStabilityPolicy。
-        // 只对挂了 input-slave 的源(DASH 双流 / 听视频音轨单流)启用; 单文件合流源原地 seek
-        // 实测稳定, 不必付重建的代价。窗口内累计到阈值后, 这一次跳转改用全新 input。
+        // 该策略仅用于历史 LibVLC input-slave 抽搐兜底；Flyleaf 引擎不因 12s 内原地跳转 4 次强制重建 pipeline。
         var now = Environment.TickCount64;
-        if (!_isReliableSeekSource && _seekStormPolicy.ShouldRebuildFresh(now))
+        var useLegacySeekStormGuard = _engine is not FlyleafPlayerEngine && !_isReliableSeekSource;
+        if (useLegacySeekStormGuard && _seekStormPolicy.ShouldRebuildFresh(now))
         {
             _seekStormPolicy.Reset();
             WritePlayerDebug(
@@ -1766,7 +1779,7 @@ public partial class PlayerWindow : FluentWindow
         // 不做分段补跳/连续补发; DASH 远跳的补偿由看门狗超时后的 RebuildMediaAndSeek 兜底。
         try { EngineTimeMs = targetMs; } catch { }
         MarkSeekIssued(targetMs);
-        if (!_isReliableSeekSource) _seekStormPolicy.NoteInPlaceSeek(now);
+        if (useLegacySeekStormGuard) _seekStormPolicy.NoteInPlaceSeek(now);
     }
 
     /// <summary>
@@ -1832,7 +1845,7 @@ public partial class PlayerWindow : FluentWindow
     /// </param>
     private async Task RebuildMediaAndSeekCore(long targetMs, bool stallRecovery = false,
         string loadingText = "正在跳转…", bool retryOnFailure = false,
-        bool startTimeLocate = true)
+        bool startTimeLocate = true, bool exactStartSeek = false)
     {
         if (_closing) return;
 
@@ -1946,7 +1959,7 @@ public partial class PlayerWindow : FluentWindow
         // startTimeLocate=false 时不传 :start-time, 让 input 正常起播, 起播后由 Playing 事件
         // 里的 `EngineTimeMs = resumeTarget` 完成定位(见 Fields 里 _startTimeRebuildRetried 的说明)。
         if (!PlayMedia(BuildMedia(urlForRebuild, audioForRebuild,
-                startTimeLocate ? targetMs : 0)))
+                startTimeLocate ? targetMs : 0, exactStartSeek)))
         {
             _resumeAfterSwitchMs = 0;
             _resumeByStartTime = false;
@@ -1974,7 +1987,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task RebuildMediaAndSeek(long targetMs, bool stallRecovery = false,
         string loadingText = "正在跳转…", bool retryOnFailure = false,
-        bool startTimeLocate = true)
+        bool startTimeLocate = true, bool exactStartSeek = false)
     {
         if (_closing) return;
 
@@ -1997,7 +2010,7 @@ public partial class PlayerWindow : FluentWindow
         try
         {
             await RebuildMediaAndSeekCore(targetMs, stallRecovery, loadingText,
-                retryOnFailure, startTimeLocate);
+                retryOnFailure, startTimeLocate, exactStartSeek);
         }
         finally
         {
@@ -2099,16 +2112,27 @@ public partial class PlayerWindow : FluentWindow
             _lastKnownMs = timeMs;
         // EOF 黑层: 能收到时间推进 = 视频正在出帧, 这一刻撤掉最准。
         RestoreVideoAreaBackground();
-        // 遮罩安全网: 位置真的在推进说明画面已经在出帧，强制收起"跳转/缓冲"类遮罩。
+        // 遮罩安全网: 位置真的在推进且首帧已实际送显时，收起"跳转/缓冲"类遮罩(避免提前揭幕露黑屏/清屏帧)。
         if (timeMs >= 0 && timeMs != _lastLoadingRevealMs)
         {
-            if (_lastLoadingRevealMs >= 0 && timeMs > _lastLoadingRevealMs &&
-                LoadingOverlay != null && LoadingOverlay.Visibility == Visibility.Visible &&
-                LoadingText != null &&
-                (IsStallOverlayText(LoadingText.Text) ||
-                 LoadingText.Text.StartsWith("正在跳转", StringComparison.Ordinal)))
+            if (_lastLoadingRevealMs >= 0 && timeMs > _lastLoadingRevealMs)
             {
-                HideLoading();
+                if (_bufferingOverlayPending)
+                {
+                    CancelPendingBufferingOverlay();
+                    _loadingGen++;
+                }
+                if (LoadingOverlay != null && LoadingOverlay.Visibility == Visibility.Visible &&
+                    LoadingText != null &&
+                    (IsStallOverlayText(LoadingText.Text) ||
+                     LoadingText.Text.StartsWith("正在跳转", StringComparison.Ordinal)))
+                {
+                    var framePresented = _isListenMode || _engine == null
+                        || _loadingRevealFrameBaseline < 0
+                        || _engine.ReadEstimatedFrameNumber() > _loadingRevealFrameBaseline;
+                    if (framePresented)
+                        HideLoading();
+                }
             }
             _lastLoadingRevealMs = timeMs;
         }

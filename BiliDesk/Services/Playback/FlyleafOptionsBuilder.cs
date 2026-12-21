@@ -110,6 +110,12 @@ public static class FlyleafOptionsBuilder
         if (config.Demuxer.BufferDuration < config.Playback.MinBufferDuration)
             config.Demuxer.BufferDuration = config.Playback.MinBufferDuration;
 
+        // 禁用包数量上限，确保 25–30 Mbps 4K 高码率流持续预读不被队列上限提前阻塞
+        config.Demuxer.BufferPackets = 0;
+        config.Demuxer.MaxAudioPackets = 0;
+        if (config.Demuxer.IOStreamBufferSize < 0x200000)
+            config.Demuxer.IOStreamBufferSize = 0x200000;
+
         // 由 FlyleafPlayerEngine 显式控制 Play() 时序（方便挂接外部音轨/起始定位）
         config.Playback.AutoPlay = false;
 

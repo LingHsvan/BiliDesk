@@ -243,14 +243,26 @@ public static class BufferPolicy
 
     // ------------------------------------------------------------ Flyleaf 缓冲选项
 
-    /// <summary>映射到 Flyleaf 时的每秒字节预算：16 MiB/s（4K HEVC 高峰约 1.1 MB/s，留足余量）。</summary>
+    /// <summary>映射到 Flyleaf 直播/聆听时的每秒字节预算：16 MiB/s。</summary>
     public const long BufferBytesPerSecond = 16L * 1024 * 1024;
 
     /// <summary>缓存字节预算的下限（预读下限 300ms 也保留 5 MiB）。</summary>
     public const long MinBufferBytes = 5L * 1024 * 1024;
 
-    /// <summary>缓存字节预算的上限（直播预读上限 10s 对应 160 MiB）。</summary>
+    /// <summary>缓存字节预算的上限（160 MiB，可容纳 20s 4K 高码率或 10s 直播预读）。</summary>
     public const long MaxBufferBytes = 160L * 1024 * 1024;
+
+    /// <summary>点播（VodDash / VodSingle）起播缓冲上限（2s，保证低延迟起播）。</summary>
+    public const int VodMinBufferCapMs = 2_000;
+
+    /// <summary>点播（VodDash / VodSingle）后台解复用预读上限默认值（20s，可容纳多个 5s GOP）。</summary>
+    public const int VodDefaultMaxBufferMs = 20_000;
+
+    /// <summary>点播每秒字节预算：8 MiB/s（约 64 Mbps，足以支撑 22–30 Mbps 4K DV 持续预读）。</summary>
+    public const long VodBufferBytesPerSecond = 8L * 1024 * 1024;
+
+    /// <summary>点播字节预算下限：64 MiB（避免被 16 MiB 上限提前截断）。</summary>
+    public const long VodMinBufferBytes = 64L * 1024 * 1024;
 
     /// <summary>Flyleaf 缓冲参数结果。</summary>
     public sealed record PlaybackBufferOptions(int ReadaheadMs, long MaxBytes, long MinBufferTicks, long MaxBufferTicks);
@@ -258,6 +270,9 @@ public static class BufferPolicy
     /// <summary>
     /// 把 <see cref="Resolve"/> / <see cref="ResolveLiveCaching"/> 算出的预读缓存（毫秒）
     /// 翻译成 Flyleaf 的起播/解复用缓冲预算（100ns ticks）与字节上限。
+    /// 点播（<see cref="BufferMediaKind.VodDash"/> / <see cref="BufferMediaKind.VodSingle"/>）
+    /// 将起播阈值与后台解复用预读上限解耦：低延迟起播（≤2s）+ ≥20s 后台预读缓冲；
+    /// 直播与听视频维持各自低延迟上限。
     /// </summary>
     public static PlaybackBufferOptions BuildFlyleafBufferOptions(BufferMediaKind kind,
         string? mediaUrl, bool shortVideo, int userMs, bool auto)
@@ -265,9 +280,18 @@ public static class BufferPolicy
         var ms = kind == BufferMediaKind.Live
             ? ResolveLiveCaching(mediaUrl, userMs, auto)
             : Resolve(kind, mediaUrl, shortVideo, userMs, auto);
+
+        if (kind is BufferMediaKind.VodDash or BufferMediaKind.VodSingle)
+        {
+            var minMs = Math.Clamp(ms, SettingsStore.NetworkCachingMinMs, VodMinBufferCapMs);
+            var maxMs = Math.Max(VodDefaultMaxBufferMs, minMs * 4);
+            var vodBytes = Math.Clamp((long)maxMs * VodBufferBytesPerSecond / 1000, VodMinBufferBytes, MaxBufferBytes);
+            return new PlaybackBufferOptions(ms, vodBytes, minMs * 10_000L, maxMs * 10_000L);
+        }
+
         var bytes = Math.Clamp((long)ms * BufferBytesPerSecond / 1000, MinBufferBytes, MaxBufferBytes);
         var minTicks = Math.Max(100L * 10_000, (long)ms * 10_000);
-        // 解复用上限至少比最小起播缓冲大 2 倍（最低 3 秒），兼顾交错音视频与抗抖动。
+        // 直播/听视频解复用上限至少比最小起播缓冲大 2 倍（最低 3 秒），兼顾交错音视频与低延迟。
         var maxTicks = Math.Max(3_000L * 10_000, minTicks * 2);
         return new PlaybackBufferOptions(ms, bytes, minTicks, maxTicks);
     }

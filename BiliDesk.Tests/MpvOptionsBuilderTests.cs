@@ -78,6 +78,19 @@ public class MpvOptionsBuilderTests
         Assert.True(cfg.Video.AllowHDRSwapchain);
         Assert.False(cfg.Playback.AutoPlay);
         Assert.True(cfg.Demuxer.BufferDuration >= cfg.Playback.MinBufferDuration);
+        Assert.Equal(0, cfg.Demuxer.BufferPackets);
+        Assert.Equal(0, cfg.Demuxer.MaxAudioPackets);
+        Assert.True(cfg.Demuxer.IOStreamBufferSize >= 0x200000);
+    }
+
+    [Fact]
+    public void PlaybackLoadOptions_默认值支持低延迟起播与二十秒高码率缓冲()
+    {
+        var opts = new PlaybackLoadOptions();
+        Assert.Equal(1_000L * 10_000, opts.MinBufferTicks);
+        Assert.True(opts.MaxBufferTicks >= 20_000L * 10_000);
+        Assert.True(opts.MaxBufferBytes >= 64L * 1024 * 1024);
+        Assert.False(opts.StartSeekExact);
     }
 
     [Theory]

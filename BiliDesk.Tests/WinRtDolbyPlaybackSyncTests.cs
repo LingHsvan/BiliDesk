@@ -44,18 +44,70 @@ public class WinRtDolbyPlaybackSyncTests
         Assert.True(sm.DesiredPlaying);
         clock.NotifyPauseResume();
 
-        // 4) SeekCompleted 返回时底层仍处于 Paused -> 必须解除屏蔽并自动补发一次 Play()
+        // 4) SeekCompleted 返回时底层仍处于 Paused -> 单次干净恢复 Play()（不消耗重试计数）
         provider.Position = TimeSpan.FromSeconds(72.2);
         var completed = sm.OnSeekCompleted(MediaPlaybackState.Paused);
         Assert.Null(completed.CoalescedTargetTicks);
         Assert.True(completed.NotifyClockSeekCompleted);
-        Assert.True(completed.ShouldRetryPlay);
-        Assert.Equal(1, completed.RetryAttempt);
+        Assert.True(completed.ShouldResumeDeferredPlay);
+        Assert.False(completed.ShouldRetryPlay);
+        Assert.Equal(0, completed.RetryAttempt);
+        Assert.Equal(0, sm.PlayRetryCount);
         Assert.False(completed.LogRetryExhausted);
         Assert.False(sm.SeekInFlight);
 
         clock.NotifySeekCompleted();
         Assert.Equal(targetTicks, clock.GetPositionTicks());
+    }
+
+    [Theory]
+    [InlineData(AudioRouteKind.WinRtDolbyAtmos, false, false, false)]
+    [InlineData(AudioRouteKind.WinRtDolbyAtmos, true, false, true)]
+    [InlineData(AudioRouteKind.WinRtDolbyAtmos, true, true, false)]
+    [InlineData(AudioRouteKind.WasapiExclusivePassthrough, false, false, true)]
+    [InlineData(AudioRouteKind.NativeXAudio2, false, false, true)]
+    public void ShouldPreSeekExternalBackend_SkipsSpeculativeSeekForRouteBKeyframeSeek(
+        AudioRouteKind routeKind,
+        bool exact,
+        bool isLive,
+        bool expected)
+    {
+        Assert.Equal(expected, FlyleafPlayerEngine.ShouldPreSeekExternalBackend(routeKind, exact, isLive));
+    }
+
+    [Fact]
+    public void SeekInFlight_PlayDeferred_CoalescesAndResumesOnceOnFinalSeekCompleted()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+
+        long target1 = TimeSpan.FromSeconds(42.284).Ticks;
+        long target2 = TimeSpan.FromSeconds(40.016).Ticks;
+
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(target1));
+        Assert.True(sm.RequestPlay(out bool isSeeking));
+        Assert.True(isSeeking);
+        Assert.True(sm.DesiredPlaying);
+
+        // 在途期间被合并至新目标：中间 SeekCompleted 只续发合并目标，不触发 Play 或重试
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Coalesce, sm.RequestSeek(target2));
+        var first = sm.OnSeekCompleted(MediaPlaybackState.Paused);
+        Assert.Equal(target2, first.CoalescedTargetTicks);
+        Assert.False(first.ShouldResumeDeferredPlay);
+        Assert.False(first.ShouldRetryPlay);
+
+        // 最终 SeekCompleted 返回 Paused：仅发出一次干净的延迟 Play，不计入重试次数
+        var finalDecision = sm.OnSeekCompleted(MediaPlaybackState.Paused);
+        Assert.Null(finalDecision.CoalescedTargetTicks);
+        Assert.True(finalDecision.NotifyClockSeekCompleted);
+        Assert.True(finalDecision.ShouldResumeDeferredPlay);
+        Assert.False(finalDecision.ShouldRetryPlay);
+        Assert.Equal(0, finalDecision.RetryAttempt);
+        Assert.Equal(0, sm.PlayRetryCount);
+
+        // 随后进入 Playing，不再触发任何补发
+        var playingDecision = sm.OnPlaybackStateChanged(MediaPlaybackState.Playing);
+        Assert.False(playingDecision.ShouldRetryPlay);
     }
 
     [Fact]

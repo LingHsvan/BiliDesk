@@ -1442,6 +1442,7 @@ public partial class PlayerWindow : FluentWindow
 
                 if (hotSwitched)
                 {
+                    _audioTrackSwitchGraceUntil = Environment.TickCount64 + 1_500;
                     _currentAudioId = targetAudioId;
                     _currentAudioCodecs = audioCodecs;
                     _preferredAudioId = targetAudioId;

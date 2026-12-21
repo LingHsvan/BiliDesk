@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using Windows.Foundation;
 using Windows.Media.Core;
 using Windows.Media.Playback;
 
@@ -31,7 +32,8 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         bool NotifyClockSeekCompleted,
         bool ShouldRetryPlay,
         int RetryAttempt,
-        bool LogRetryExhausted);
+        bool LogRetryExhausted,
+        bool ShouldResumeDeferredPlay = false);
 
     internal readonly record struct StateRetryDecision(
         MediaPlaybackState OldState,
@@ -54,6 +56,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         private readonly Func<long> _qpcTicksProvider;
 
         private bool _desiredPlaying;
+        private bool _deferredPlayPending;
         private bool _seekInFlight;
         private long? _activeSeekTargetTicks;
         private long? _pendingSeekTargetTicks;
@@ -104,6 +107,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 _retryExhaustedLogged = false;
                 _hasPlayRetryQpc = false;
                 isSeeking = _seekInFlight;
+                _deferredPlayPending = _seekInFlight;
                 return true;
             }
         }
@@ -114,6 +118,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             {
                 if (_disposed) return false;
                 _desiredPlaying = false;
+                _deferredPlayPending = false;
                 _playRetryCount = 0;
                 _retryExhaustedLogged = false;
                 _hasPlayRetryQpc = false;
@@ -156,6 +161,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             lock (_gate)
             {
                 _seekInFlight = false;
+                _deferredPlayPending = false;
                 _activeSeekTargetTicks = null;
                 _pendingSeekTargetTicks = null;
                 _seekDeadlineQpcTicks = 0;
@@ -168,7 +174,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             lock (_gate)
             {
                 if (_disposed)
-                    return new SeekCompletedDecision(null, false, false, 0, false);
+                    return new SeekCompletedDecision(null, false, false, 0, false, false);
 
                 if (_pendingSeekTargetTicks is { } pending)
                 {
@@ -180,10 +186,12 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                         _seekInFlight = true;
                         _activeSeekTargetTicks = pending;
                         _seekDeadlineQpcTicks = now + SeekInFlightTimeoutTicks;
-                        return new SeekCompletedDecision(pending, false, false, 0, false);
+                        return new SeekCompletedDecision(pending, false, false, 0, false, false);
                     }
                 }
 
+                bool deferredPlay = _deferredPlayPending;
+                _deferredPlayPending = false;
                 _seekInFlight = false;
                 _activeSeekTargetTicks = null;
                 _pendingSeekTargetTicks = null;
@@ -193,11 +201,15 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 if (currentState == MediaPlaybackState.Playing)
                 {
                     TryResetRetryBudgetLocked(now);
-                    return new SeekCompletedDecision(null, true, false, 0, false);
+                    return new SeekCompletedDecision(null, true, false, 0, false, false);
                 }
 
+                // Seek 在途期间被暂缓的 Play()：SeekCompleted 到达后干净地单次恢复播放，不消耗重试计数
+                if (deferredPlay && _desiredPlaying && currentState == MediaPlaybackState.Paused)
+                    return new SeekCompletedDecision(null, true, false, 0, false, true);
+
                 var (retry, attempt, logExhausted) = TryConsumePlayRetryLocked(currentState, now);
-                return new SeekCompletedDecision(null, true, retry, attempt, logExhausted);
+                return new SeekCompletedDecision(null, true, retry, attempt, logExhausted, false);
             }
         }
 
@@ -256,6 +268,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             lock (_gate)
             {
                 _desiredPlaying = false;
+                _deferredPlayPending = false;
                 _seekInFlight = false;
                 _activeSeekTargetTicks = null;
                 _pendingSeekTargetTicks = null;
@@ -273,6 +286,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             {
                 _disposed = true;
                 _desiredPlaying = false;
+                _deferredPlayPending = false;
                 _seekInFlight = false;
                 _activeSeekTargetTicks = null;
                 _pendingSeekTargetTicks = null;
@@ -329,6 +343,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
     public AudioRouteKind Route => AudioRouteKind.WinRtDolbyAtmos;
     public IAudioClock Clock => _clock;
+    public bool IsSeekInFlight => _state.SeekInFlight;
     public event Action<string>? Faulted;
 
     public WinRtDolbyAudioBackend(Action<string>? log = null)
@@ -578,9 +593,70 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     public void Play()
     {
         if (_disposed) return;
-        if (!_state.RequestPlay(out _)) return;
+        if (!_state.RequestPlay(out bool isSeeking)) return;
         _clock.NotifyPauseResume();
+        if (isSeeking)
+        {
+            // Seek 尚未完成时绝不盲发 _player.Play()，避免触发 Paused -> Buffering -> Paused 与多次重试
+            LogDiag(
+                "play-deferred",
+                "seek-in-flight",
+                "WinRT Seek 在途，暂缓 Play() 待 SeekCompleted 后单次恢复",
+                minIntervalMs: 100);
+            return;
+        }
         try { _player.Play(); } catch { }
+    }
+
+    public async Task<bool> SeekAndWaitReadyAsync(double seconds, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (_disposed || !double.IsFinite(seconds) || seconds < 0) return false;
+        if (seconds <= 0.05) return true;
+
+        var session = _player.PlaybackSession;
+        var (canSeek, _, _) = ReadSessionSnapshot(session);
+        if (!canSeek)
+        {
+            Log($"WinRT 预缓冲 Seek 跳过: 当前会话不可 Seek (target={seconds:0.###}s)");
+            return false;
+        }
+
+        var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void HandleSeekCompleted(MediaPlaybackSession s, object a)
+        {
+            if (!_state.SeekInFlight)
+                readyTcs.TrySetResult(true);
+        }
+        void HandleMediaFailed(MediaPlayer s, MediaPlayerFailedEventArgs a)
+            => readyTcs.TrySetResult(false);
+
+        session.SeekCompleted += HandleSeekCompleted;
+        _player.MediaFailed += HandleMediaFailed;
+        try
+        {
+            Seek(seconds);
+            if (!_state.SeekInFlight)
+                return readyTcs.Task.IsCompletedSuccessfully && readyTcs.Task.Result;
+
+            return await readyTcs.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            session.SeekCompleted -= HandleSeekCompleted;
+            _player.MediaFailed -= HandleMediaFailed;
+        }
     }
 
     public void Pause()
@@ -692,16 +768,22 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         if (decision.NotifyClockSeekCompleted)
             _clock.NotifySeekCompleted();
 
-        var nextText = decision.ShouldRetryPlay
-            ? $"retryPlay:{decision.RetryAttempt}"
-            : decision.LogRetryExhausted ? "retryExhausted" : "none";
+        var nextText = decision.ShouldResumeDeferredPlay
+            ? "resumePlay"
+            : decision.ShouldRetryPlay
+                ? $"retryPlay:{decision.RetryAttempt}"
+                : decision.LogRetryExhausted ? "retryExhausted" : "none";
         LogDiag(
             "seek-completed",
             $"{actualMs}:{state}:{_state.DesiredPlaying}:{nextText}",
             $"WinRT SeekCompleted(actualMs={actualMs}, state={state}, desiredPlaying={_state.DesiredPlaying}, next={nextText})",
             minIntervalMs: 100);
 
-        if (decision.ShouldRetryPlay)
+        if (decision.ShouldResumeDeferredPlay)
+        {
+            try { _player.Play(); } catch { }
+        }
+        else if (decision.ShouldRetryPlay)
             TryRetryPlay("SeekCompleted", decision.RetryAttempt, actualMs, state);
         else if (decision.LogRetryExhausted)
             Log($"WinRT 补发 Play 已达上限({PlaybackStateMachine.MaxPlayRetries}), reason=SeekCompleted, posMs={actualMs}, state={state}");
