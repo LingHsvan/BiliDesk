@@ -22,6 +22,12 @@ public static class ResumePolicy
     /// <summary>低于这个位置不续播(刚点开就关掉的噪声)。</summary>
     public const long MinResumeMs = 5_000;
 
+    /// <summary>切换画质/音轨时保留进度的最小阈值(毫秒)。</summary>
+    public const long MinSwitchResumeMs = 2_000;
+
+    /// <summary>用于过滤过渡期溢出读数的合理时长上限(24 小时)。</summary>
+    private const long MaxValidPositionMs = 24L * 3600 * 1000;
+
     /// <summary>
     /// 距结尾不足这个值就不续播/直接算看完, 避免下次一打开就播完。
     /// 同时也是 seek 目标的上界: 绝不把播放位置设进最后这段"尾部静默区" ——
@@ -58,6 +64,44 @@ public static class ResumePolicy
         if (durationMs <= 0) return posMs;
         var upper = Math.Max(0, durationMs - TailGuardMs);
         return Math.Min(posMs, upper);
+    }
+
+    /// <summary>
+    /// 切换画质/音轨前捕获当前进度：
+    ///   1) 正在跳转途中（pendingSeekMs &gt;= 0）优先保留待确认的跳转目标；
+    ///   2) 否则取有效正数播放位置（0 &lt; t &lt; 24h）；
+    ///   3) 否则退回 lastKnownMs。
+    /// </summary>
+    public static long CaptureSwitchResumeMs(long pendingSeekMs, long currentPlaybackMs, long lastKnownMs)
+    {
+        if (pendingSeekMs >= 0 && pendingSeekMs < MaxValidPositionMs)
+            return pendingSeekMs;
+        if (currentPlaybackMs > 0 && currentPlaybackMs < MaxValidPositionMs)
+            return currentPlaybackMs;
+        return lastKnownMs > 0 && lastKnownMs < MaxValidPositionMs ? lastKnownMs : 0;
+    }
+
+    /// <summary>切换画质/音轨时是否保留捕获到的进度（&gt; 2000ms 才写入恢复目标）。</summary>
+    public static long ResolveSwitchResumeTargetMs(long capturedMs)
+        => capturedMs > MinSwitchResumeMs && capturedMs < MaxValidPositionMs ? capturedMs : 0;
+
+    /// <summary>
+    /// 计算起播/切流直接传给引擎 StartSeconds 的初始定位毫秒数（避免先从 0 起播再二次 Seek）。
+    /// 本地文件、时长未知或不可续播时返回 0。
+    /// </summary>
+    public static long ResolveStartSeekMs(long resumeTargetMs, long effectiveLengthMs, bool isSeekTarget, bool isLocalPlayback)
+    {
+        if (isLocalPlayback || resumeTargetMs <= 0 || effectiveLengthMs <= 0)
+            return 0;
+        if (isSeekTarget)
+        {
+            if (resumeTargetMs > Math.Max(0, effectiveLengthMs - TailGuardMs))
+                return Math.Min(resumeTargetMs, Math.Max(0, effectiveLengthMs - 500));
+            return resumeTargetMs;
+        }
+        return IsResumable(resumeTargetMs, effectiveLengthMs)
+            ? ClampResumeMs(resumeTargetMs, effectiveLengthMs)
+            : 0;
     }
 
     /// <summary>

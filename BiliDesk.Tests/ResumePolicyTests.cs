@@ -74,4 +74,47 @@ public class ResumePolicyTests
         // 时长未知: 只能相信 EOF 本身
         Assert.True(ResumePolicy.IsNearEnd(0, 0));
     }
+
+    [Fact]
+    public void 切换进度捕获_PendingSeek优先于当前值与LastKnown()
+    {
+        Assert.Equal(90_000, ResumePolicy.CaptureSwitchResumeMs(pendingSeekMs: 90_000, currentPlaybackMs: 12_000, lastKnownMs: 11_000));
+        // 明确拖回片头 0ms 途中切画质时应保留 0，不能回退到旧位置
+        Assert.Equal(0, ResumePolicy.CaptureSwitchResumeMs(pendingSeekMs: 0, currentPlaybackMs: 45_000, lastKnownMs: 44_000));
+    }
+
+    [Fact]
+    public void 切换进度捕获_当前读数无效时回退LastKnown()
+    {
+        Assert.Equal(45_000, ResumePolicy.CaptureSwitchResumeMs(pendingSeekMs: -1, currentPlaybackMs: 0, lastKnownMs: 45_000));
+        Assert.Equal(45_000, ResumePolicy.CaptureSwitchResumeMs(pendingSeekMs: -1, currentPlaybackMs: -1, lastKnownMs: 45_000));
+        Assert.Equal(52_000, ResumePolicy.CaptureSwitchResumeMs(pendingSeekMs: -1, currentPlaybackMs: 52_000, lastKnownMs: 45_000));
+        Assert.Equal(0, ResumePolicy.CaptureSwitchResumeMs(pendingSeekMs: -1, currentPlaybackMs: 0, lastKnownMs: 0));
+        Assert.Equal(0, ResumePolicy.CaptureSwitchResumeMs(pendingSeekMs: -1, currentPlaybackMs: 25L * 3600 * 1000, lastKnownMs: -1));
+    }
+
+    [Theory]
+    [InlineData(-1, 0)]
+    [InlineData(0, 0)]
+    [InlineData(2_000, 0)]
+    [InlineData(2_001, 2_001)]
+    [InlineData(123_456, 123_456)]
+    [InlineData(24L * 3600 * 1000, 0)]
+    public void 切换进度保护阈值_超过两秒才保留(long capturedMs, long expected)
+    {
+        Assert.Equal(expected, ResumePolicy.ResolveSwitchResumeTargetMs(capturedMs));
+    }
+
+    [Fact]
+    public void 起播初始定位_避免二次Seek并保护本地文件与未知时长()
+    {
+        const long dur = 600_000;
+        Assert.Equal(0, ResumePolicy.ResolveStartSeekMs(120_000, dur, isSeekTarget: false, isLocalPlayback: true));
+        Assert.Equal(0, ResumePolicy.ResolveStartSeekMs(120_000, 0, isSeekTarget: false, isLocalPlayback: false));
+        Assert.Equal(0, ResumePolicy.ResolveStartSeekMs(3_000, dur, isSeekTarget: false, isLocalPlayback: false));
+        Assert.Equal(120_000, ResumePolicy.ResolveStartSeekMs(120_000, dur, isSeekTarget: false, isLocalPlayback: false));
+        Assert.Equal(0, ResumePolicy.ResolveStartSeekMs(dur - 2_000, dur, isSeekTarget: false, isLocalPlayback: false));
+        // 明确 seek 目标在片尾附近只夹取不归零
+        Assert.Equal(dur - 500, ResumePolicy.ResolveStartSeekMs(dur - 200, dur, isSeekTarget: true, isLocalPlayback: false));
+    }
 }
