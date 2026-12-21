@@ -152,6 +152,9 @@ public sealed record PlaybackLoadOptions
     /// <summary>起播偏移秒数（≥0.05 秒才在起播时应用）。</summary>
     public double StartSeconds { get; init; }
 
+    /// <summary>起播定位是否使用精确帧跳转（默认 false 关键帧快跳；卡顿原地循环自愈时置 true）。</summary>
+    public bool StartSeekExact { get; init; }
+
     /// <summary>HTTP Referer（null 使用默认值 https://www.bilibili.com/）。</summary>
     public string? Referrer { get; init; }
 
@@ -168,13 +171,13 @@ public sealed record PlaybackLoadOptions
     public int ReadaheadMs { get; init; } = 1000;
 
     /// <summary>缓冲区字节上限（诊断/策略透传）。</summary>
-    public long MaxBufferBytes { get; init; } = 16L * 1024 * 1024;
+    public long MaxBufferBytes { get; init; } = 160L * 1024 * 1024;
 
     /// <summary>Flyleaf 最小起播缓冲时长（100ns ticks）。</summary>
-    public long MinBufferTicks { get; init; } = 500L * 10_000;
+    public long MinBufferTicks { get; init; } = 1_000L * 10_000;
 
     /// <summary>Flyleaf 解复用最大缓冲时长（100ns ticks）。</summary>
-    public long MaxBufferTicks { get; init; } = 3_000L * 10_000;
+    public long MaxBufferTicks { get; init; } = 20_000L * 10_000;
 }
 
 /// <summary>播放结束原因（保留与历史状态机兼容的枚举值）。</summary>
