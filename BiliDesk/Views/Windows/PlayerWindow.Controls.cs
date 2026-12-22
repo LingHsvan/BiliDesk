@@ -1356,8 +1356,13 @@ public partial class PlayerWindow : FluentWindow
     {
         if (AudioRouteStatusText == null) return;
         var snap = EngineSnapshot;
-        AudioRouteStatusText.Text = AudioTrackMenuPolicy.FormatRouteStatus(
+        var status = AudioTrackMenuPolicy.FormatRouteStatus(
             snap?.ActiveAudioRoute, snap?.AudioRouteBadge, snap?.CurrentAo);
+        if (_audioTrackRebuildInFlight)
+            status = string.IsNullOrEmpty(status) ? "音轨重建中…" : $"{status} · 重建中…";
+        else if (_switchingAudioTrack && _pendingAudioTrackId > 0)
+            status = string.IsNullOrEmpty(status) ? "切换中…" : $"{status} · 切换中…";
+        AudioRouteStatusText.Text = status;
     }
 
     private void ApplyAudioRouteStatusText(string statusText, int epoch)
@@ -1367,9 +1372,49 @@ public partial class PlayerWindow : FluentWindow
             AudioRouteStatusText.Text = statusText;
     }
 
+    private void CancelPendingAudioTrackSwitch()
+    {
+        _audioSwitchRequestSeq++;
+        var prev = _audioSwitchCts;
+        _audioSwitchCts = null;
+        _pendingAudioTrackId = 0;
+        _audioTrackRebuildInFlight = false;
+        _switchingAudioTrack = false;
+        if (prev != null)
+        {
+            try { prev.Cancel(); } catch { }
+            try { prev.Dispose(); } catch { }
+        }
+    }
+
     private void OnAudioTrackClick(object sender, RoutedEventArgs e)
     {
-        TogglePlayerPopup(AudioTrackPopup, UpdateAudioRouteStatusText);
+        TogglePlayerPopup(AudioTrackPopup, () =>
+        {
+            if (AudioTrackList != null)
+            {
+                var syncId = _pendingAudioTrackId > 0 ? _pendingAudioTrackId : _currentAudioId;
+                _fillingAudioTrackMenu = true;
+                try
+                {
+                    var selected = -1;
+                    for (var i = 0; i < AudioTrackList.Items.Count; i++)
+                    {
+                        if (AudioTrackList.Items[i] is ListBoxItem li && li.Tag is int id && id == syncId)
+                        {
+                            selected = i;
+                            break;
+                        }
+                    }
+                    AudioTrackList.SelectedIndex = selected;
+                }
+                finally
+                {
+                    _fillingAudioTrackMenu = false;
+                }
+            }
+            UpdateAudioRouteStatusText();
+        });
     }
 
     private void OnAudioTrackSelected(object sender, SelectionChangedEventArgs e)
@@ -1377,19 +1422,69 @@ public partial class PlayerWindow : FluentWindow
         if (_fillingAudioTrackMenu || AudioTrackPopup == null) return;
         if (AudioTrackList.SelectedItem is not ListBoxItem li || li.Tag is not int audioId) return;
         AudioTrackPopup.IsOpen = false;
-        if (_isLive || _isLocalPlayback || audioId <= 0) return;
-        if (audioId == _currentAudioId || _switchingAudioTrack || _switchingQuality) return;
-        _ = SwitchAudioTrackAsync(audioId);
+        if (_isLive || _isLocalPlayback || audioId <= 0)
+        {
+            FillAudioTrackMenu(_currentAudioId);
+            return;
+        }
+        if (_switchingQuality)
+        {
+            Svc.Toast.Show("正在切换清晰度，请稍候");
+            FillAudioTrackMenu(_currentAudioId);
+            return;
+        }
+        if (_audioTrackRebuildInFlight)
+        {
+            // 完整重建阶段不可抢占，给出清晰提示并回同步选中项，避免弹层与实际播放音轨不一致
+            Svc.Toast.Show("音轨正在重建中，请稍候");
+            FillAudioTrackMenu(_pendingAudioTrackId > 0 ? _pendingAudioTrackId : _currentAudioId);
+            return;
+        }
+        if (audioId == _currentAudioId)
+        {
+            if (_switchingAudioTrack)
+            {
+                CancelPendingAudioTrackSwitch();
+                FillAudioTrackMenu(_currentAudioId);
+            }
+            return;
+        }
+
+        // 仅在热切换阶段允许连点抢占：取消上一请求令牌并递增序号，底层复用 _hotSwitchCoordinator 抢占
+        var prevCts = _audioSwitchCts;
+        var nextCts = new CancellationTokenSource();
+        var requestSeq = ++_audioSwitchRequestSeq;
+        _audioSwitchCts = nextCts;
+        _pendingAudioTrackId = audioId;
+        _switchingAudioTrack = true;
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch { }
+        }
+        if (AudioTrackText != null)
+            AudioTrackText.Text = AudioTrackMenuPolicy.ButtonLabelOf(audioId) + "…";
+        UpdateAudioRouteStatusText();
+        _ = SwitchAudioTrackAsync(audioId, requestSeq, nextCts);
     }
 
     /// <summary>切换 DASH 音轨：非聆听态且清晰度未变时优先热切换外挂音轨（不断开视频流），失败才回退完整重建。</summary>
-    private async Task SwitchAudioTrackAsync(int audioId)
+    private async Task SwitchAudioTrackAsync(int audioId, int requestSeq, CancellationTokenSource requestCts)
     {
-        if (_closing || _switchingAudioTrack || _switchingQuality ||
-            _isLive || _isLocalPlayback || _currentCid <= 0 || audioId <= 0)
+        if (_closing || _switchingQuality || _audioTrackRebuildInFlight ||
+            _isLive || _isLocalPlayback || _currentCid <= 0 || audioId <= 0 ||
+            requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
+        {
+            if (requestSeq == _audioSwitchRequestSeq)
+            {
+                _switchingAudioTrack = false;
+                _pendingAudioTrackId = 0;
+                if (ReferenceEquals(_audioSwitchCts, requestCts)) _audioSwitchCts = null;
+                FillAudioTrackMenu(_currentAudioId);
+            }
+            try { requestCts.Dispose(); } catch { }
             return;
+        }
 
-        _switchingAudioTrack = true;
         var gen = _loadGen;
         var bvid = _currentBvid;
         var cid = _currentCid;
@@ -1397,6 +1492,7 @@ public partial class PlayerWindow : FluentWindow
         var prevAudioId = _currentAudioId;
         var prevAudioCodecs = _currentAudioCodecs;
         var prevPreferredAudioId = _preferredAudioId;
+        var committed = false;
         try
         {
             var hadPendingSeek = _pendingSeekMs >= 0;
@@ -1407,7 +1503,9 @@ public partial class PlayerWindow : FluentWindow
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn,
                     Svc.Settings.PreferredAudioTier,
                     preferredAudioId: audioId);
-            if (_closing || gen != _loadGen || _currentCid != cid) return;
+            if (_closing || gen != _loadGen || _currentCid != cid ||
+                requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
+                return;
 
             var url = main;
             if (string.IsNullOrEmpty(url) && backups.Count > 0) url = backups[0];
@@ -1437,11 +1535,15 @@ public partial class PlayerWindow : FluentWindow
                     audioUrl,
                     targetAudioId,
                     audioCodecs,
-                    sampleRate: 0);
-                if (_closing || gen != _loadGen || _currentCid != cid) return;
+                    sampleRate: 0,
+                    cancellationToken: requestCts.Token);
+                if (_closing || gen != _loadGen || _currentCid != cid ||
+                    requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
+                    return;
 
                 if (hotSwitched)
                 {
+                    committed = true;
                     _audioTrackSwitchGraceUntil = Environment.TickCount64 + 1_500;
                     _currentAudioId = targetAudioId;
                     _currentAudioCodecs = audioCodecs;
@@ -1462,12 +1564,19 @@ public partial class PlayerWindow : FluentWindow
                 WritePlayerDebug($"[Audio] 热切换失败，回退完整重建 targetAudioId={targetAudioId}\n");
             }
 
-            // 热切换不支持或失败：回退完整重建（此时才显示整屏加载遮罩）
+            if (_closing || gen != _loadGen || _currentCid != cid ||
+                requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
+                return;
+
+            // 热切换不支持或失败：回退完整重建（此阶段不可抢占，显示整屏加载遮罩）
+            _audioTrackRebuildInFlight = true;
+            UpdateAudioRouteStatusText();
             ShowLoading("正在切换音轨…");
             CancelRemuxPrefetch();
 
             // 显式切轨始终保持音视频分离源：既避免命中不含音轨 id 的 ShortVideoCache，
             // 也确保杜比全景声(30250)等外挂音轨能正常进入三路音频路由。
+            committed = true;
             _currentAudioId = actualAudioId;
             _currentAudioCodecs = audioCodecs;
             _preferredAudioId = targetAudioId;
@@ -1500,9 +1609,13 @@ public partial class PlayerWindow : FluentWindow
                 PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs));
             UpdatePlayButton();
         }
+        catch (OperationCanceledException) when (requestCts.IsCancellationRequested || requestSeq != _audioSwitchRequestSeq)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            if (_closing || gen != _loadGen || _currentCid != cid) return;
+            if (_closing || gen != _loadGen || _currentCid != cid || requestSeq != _audioSwitchRequestSeq) return;
             _currentAudioId = prevAudioId;
             _currentAudioCodecs = prevAudioCodecs;
             _preferredAudioId = prevPreferredAudioId;
@@ -1512,7 +1625,19 @@ public partial class PlayerWindow : FluentWindow
         }
         finally
         {
-            _switchingAudioTrack = false;
+            if (requestSeq == _audioSwitchRequestSeq)
+            {
+                _switchingAudioTrack = false;
+                _audioTrackRebuildInFlight = false;
+                _pendingAudioTrackId = 0;
+                if (ReferenceEquals(_audioSwitchCts, requestCts))
+                    _audioSwitchCts = null;
+                if (!committed && !_closing && gen == _loadGen && _currentCid == cid)
+                    FillAudioTrackMenu(_currentAudioId);
+                else
+                    UpdateAudioRouteStatusText();
+            }
+            try { requestCts.Dispose(); } catch { }
         }
     }
 

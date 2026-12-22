@@ -1076,7 +1076,10 @@ public partial class PlayerWindow : FluentWindow
         // 被当成"在推进", 把刚弹出的加载遮罩误收掉。
         _lastLoadingRevealMs = -1;
         _loadingRevealFrameBaseline = -1;
+        _loadingRevealTimeAdvanceSinceTickMs = -1;
+        _loadingFadingOut = false;
         _audioTrackSwitchGraceUntil = 0;
+        CancelPendingAudioTrackSwitch();
         CancelPendingBufferingOverlay();
         UpdateCommentSortUi(visible: false);
         UpdateCommentMoreUi();
@@ -1418,6 +1421,8 @@ public partial class PlayerWindow : FluentWindow
         nameof(_volumeRestoreDeadline), nameof(_volumeRestoreTries),
         nameof(_lastLoadingRevealMs),
         nameof(_loadingRevealFrameBaseline),
+        nameof(_loadingRevealTimeAdvanceSinceTickMs),
+        nameof(_loadingFadingOut),
         nameof(_bufferingOverlayPending),
         // 卡顿检测
         nameof(_stallLastMs), nameof(_stallTicks),
@@ -1470,7 +1475,7 @@ public partial class PlayerWindow : FluentWindow
         // UP 主粉丝/获赞代次: 与头像同一类, 换片源时 +1, 挡掉慢到的 card 响应。
         nameof(_upStatsGen),
         // 界面交互态
-        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
+        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_audioTrackRebuildInFlight), nameof(_audioSwitchRequestSeq), nameof(_pendingAudioTrackId), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
         nameof(_commentsLoaded), nameof(_postingComment), nameof(_longPressFired),
         // 长按快进的状态与 _longPressFired 同类(都是"这一次手势"的瞬时态): 换片必须复位。
         // _rateBeforeFastForward 也登记在这里 —— 它决定"松手恢复到几倍速",
@@ -2836,9 +2841,38 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>瞬时缓冲遮罩的防抖延迟(毫秒): 短于此窗口的瞬时缓冲不弹出遮罩, 避免快跳时反复淡入淡出。</summary>
     private const int BufferingOverlayDelayMs = 280;
 
+    /// <summary>时间持续推进但帧计数停滞时，自动放行收起缓冲/跳转遮罩的超时兜底(毫秒)。</summary>
+    internal const long LoadingRevealFrameTimeoutMs = 1_200;
+
     private DispatcherTimer? _bufferingDelayTimer;
     private bool _bufferingOverlayPending;
+    private bool _loadingFadingOut;
     private long _loadingRevealFrameBaseline = -1;
+    private long _loadingRevealTimeAdvanceSinceTickMs = -1;
+
+    internal static bool ShouldHideStallOverlayOnTimeAdvance(
+        bool framePresented,
+        long nowTickMs,
+        ref long advancingSinceTickMs,
+        long timeoutMs = LoadingRevealFrameTimeoutMs)
+    {
+        if (framePresented)
+        {
+            advancingSinceTickMs = -1;
+            return true;
+        }
+        if (advancingSinceTickMs < 0)
+        {
+            advancingSinceTickMs = nowTickMs;
+            return false;
+        }
+        if (nowTickMs - advancingSinceTickMs >= timeoutMs)
+        {
+            advancingSinceTickMs = -1;
+            return true;
+        }
+        return false;
+    }
 
     private void CancelPendingBufferingOverlay()
     {
@@ -2887,14 +2921,21 @@ public partial class PlayerWindow : FluentWindow
         _loadingGen++;
         LoadingText.Text = message;
 
-        if (LoadingOverlay.Visibility != Visibility.Visible)
+        bool wasHidden = LoadingOverlay.Visibility != Visibility.Visible;
+        bool takingOverFadeOut = !wasHidden && _loadingFadingOut;
+        if (wasHidden || takingOverFadeOut)
         {
-            // 记录遮罩弹起时的已送显帧计数，避免 OnEngineTimeChanged 在新帧真正送显前提前收起遮罩。
+            // 首次显示或淡出动画中被重新接管时均刷新帧基线，避免旧基线导致 OnEngineTimeChanged 提前揭幕。
             try { _loadingRevealFrameBaseline = _engine?.ReadEstimatedFrameNumber() ?? -1; }
             catch { _loadingRevealFrameBaseline = -1; }
-            // 首次显示: 基准值设 0, 再淡到 1 —— 别"啪"地糊一层黑上来
-            LoadingOverlay.Opacity = 0;
-            LoadingOverlay.Visibility = Visibility.Visible;
+            _loadingRevealTimeAdvanceSinceTickMs = -1;
+            _loadingFadingOut = false;
+            if (wasHidden)
+            {
+                // 首次显示: 基准值设 0, 再淡到 1 —— 别"啪"地糊一层黑上来
+                LoadingOverlay.Opacity = 0;
+                LoadingOverlay.Visibility = Visibility.Visible;
+            }
         }
 
         // 取"当前透明度"(挂了动画时拿到的是动画值)。已经在 1 上就不重播,
@@ -2943,6 +2984,7 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
 
+        _loadingFadingOut = true;
         var fade = new DoubleAnimation(from, 0, TimeSpan.FromMilliseconds(LoadingFadeOutMs))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
@@ -2959,6 +3001,8 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>真正把遮罩藏起来(同时把基准透明度归零, 下次显示才能从 0 淡入)</summary>
     private void FinishHideLoading()
     {
+        _loadingFadingOut = false;
+        _loadingRevealTimeAdvanceSinceTickMs = -1;
         LoadingOverlay.BeginAnimation(OpacityProperty, null);
         LoadingOverlay.Opacity = 0;
         LoadingOverlay.Visibility = Visibility.Collapsed;
