@@ -6,7 +6,7 @@
 
 **干净、流畅的哔哩哔哩第三方 Windows 桌面客户端**
 
-*WPF · .NET 10 · libmpv*
+*WPF · .NET 10 · Flyleaf*
 
 <br>
 
@@ -27,7 +27,7 @@
 
 **播放**
 
-- libmpv 内核，DASH 双流，最高 4K（HEVC 优先选流），免登录 1080P
+- Flyleaf（FFmpeg + DirectX）内核，DASH 双流，最高 4K（HEVC 优先选流），免登录 1080P
 - 画质预选（不可用时自动降级），线路跟随服务端或手动指定
 - 倍速 0.25x–4.0x 预设，也可自定义任意倍速
 - 铺满窗口 / 全屏 / 窗口置顶 / 小窗播放（16:9 置顶浮窗）
@@ -129,10 +129,10 @@ cd BiliDesk
 dotnet build BiliDesk/BiliDesk.csproj -c Release
 ```
 
-播放内核为 libmpv：把 `libmpv-2.dll` 放到 `BiliDesk/libmpv/win-x64/libmpv-2.dll`（该二进制不入库，见 `.gitignore`），
-构建/发布会自动复制到输出目录根目录。当前使用的是自定义精简 LGPL 构建，来自
-[ABING1111/mpv-winbuild-slim](https://github.com/ABING1111/mpv-winbuild-slim)（基于 zhongfly/mpv-winbuild + shinchiro/mpv-winbuild-cmake；
-mpv v0.42.0 git `ec87451370` + FFmpeg git `ba1c5ca57`，仅保留 D3D11/FFmpeg 解码/字幕/网络，`libmpv-2.dll` 约 52.9 MiB）。
+播放内核为 Flyleaf（子模块 `third_party/Flyleaf`，基于 [SuRGeoNix/Flyleaf](https://github.com/SuRGeoNix/Flyleaf) 的 [LingHsvan/Flyleaf](https://github.com/LingHsvan/Flyleaf) fork，分支 `bilidesk-v3.12.10`）：
+克隆时请带上 `--recurse-submodules`，构建前运行 `powershell -ExecutionPolicy Bypass -File scripts\Download-FFmpeg.ps1`，
+脚本会从 [SuRGeoNix/FFmpeg](https://github.com/SuRGeoNix/FFmpeg) tag `flyleaf-20261122`（commit `53b08558ea`）下载 LGPL 共享构建并校验 SHA-256 后部署至 `BiliDesk/FFmpeg/win-x64/`，
+构建/发布会自动复制原生动态库与许可文本到输出目录。
 完整发布（完整便携版 7z + 精简便携版 7z + Inno 安装器）运行仓库根目录的 `发布.ps1`（需要 7-Zip 的 `7z.exe`）；精简便携版以 `-p:EmbedFonts=false` 发布（见 `BiliDesk/BiliDesk.csproj`）。
 
 ## ⭐ Star History
@@ -149,5 +149,5 @@ mpv v0.42.0 git `ec87451370` + FFmpeg git `ba1c5ca57`，仅保留 D3D11/FFmpeg �
 
 本项目基于 [GPL-3.0](LICENSE) 协议开源。
 
-第三方组件：libmpv（LGPLv2.1+）与 FFmpeg（LGPLv3 配置）。分发安装包/便携版时必须随附
-`libmpv-2.dll` 对应的许可文本与源码获取方式，详见 [docs/third-party-notices.md](docs/third-party-notices.md)。
+第三方组件：Flyleaf（LGPL-3.0-or-later）与 FFmpeg（LGPL-3.0 共享构建）。分发安装包/便携版时必须随附
+对应的许可文本与源码获取方式，详见 [docs/third-party-notices.md](docs/third-party-notices.md)。

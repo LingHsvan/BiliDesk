@@ -512,4 +512,165 @@ public class WinRtDolbyPlaybackSyncTests
             stopOldBeforeBind: false));
         Assert.Equal(["bind-new-winrt", "stop-old-winrt", "dispose-old-winrt", "unmute-new-winrt"], stepsBToB);
     }
+
+    [Fact]
+    public void TryInvokeExternalClockResyncHandler_DistinguishesFalseFromException()
+    {
+        var guard = new Player.ExternalClockResyncGuard();
+        long now = 0;
+
+        // 1) 回调正常返回 false -> 退还 _attempts，允许后续重试
+        Assert.Equal(Player.ExternalClockResyncAction.RequestResync, guard.Evaluate(3_000, now, handlerAvailable: true));
+        Assert.Equal(1, guard.Attempts);
+        bool accepted = Player.TryInvokeExternalClockResyncHandler(_ => false, 1234, ref guard, now, out bool threwFalse, out var errFalse);
+        Assert.False(accepted);
+        Assert.False(threwFalse);
+        Assert.Null(errFalse);
+        Assert.Equal(0, guard.Attempts);
+
+        // 2) 回调连续抛出异常 -> 不退还 _attempts，达到 MaxAttempts 后停止重试
+        for (int i = 1; i <= Player.ExternalClockResyncGuard.MaxAttempts; i++)
+        {
+            now += Player.ExternalClockResyncGuard.CooldownTicks;
+            Assert.Equal(Player.ExternalClockResyncAction.RequestResync, guard.Evaluate(3_000, now, handlerAvailable: true));
+            bool ok = Player.TryInvokeExternalClockResyncHandler(
+                _ => throw new InvalidOperationException("resync boom"),
+                1234,
+                ref guard,
+                now,
+                out bool threw,
+                out var err);
+            Assert.False(ok);
+            Assert.True(threw);
+            Assert.NotNull(err);
+            Assert.Equal(i, guard.Attempts);
+        }
+
+        now += Player.ExternalClockResyncGuard.CooldownTicks;
+        Assert.Equal(Player.ExternalClockResyncAction.None, guard.Evaluate(3_000, now, handlerAvailable: true));
+    }
+
+    [Theory]
+    [InlineData(FlyleafLib.MediaFramework.Status.QueueFull, true, true, true)]
+    [InlineData(FlyleafLib.MediaFramework.Status.QueueFull, false, true, false)]
+    [InlineData(FlyleafLib.MediaFramework.Status.QueueFull, true, false, false)]
+    [InlineData(FlyleafLib.MediaFramework.Status.Running, true, true, false)]
+    [InlineData(FlyleafLib.MediaFramework.Status.Stopping, true, true, false)]
+    public void AudioDecoder_ShouldEnterRawBackpressureWait_RequiresQueueFullTapAndWaitCallback(
+        FlyleafLib.MediaFramework.Status status,
+        bool hasTap,
+        bool hasWait,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldEnterRawBackpressureWait(status, hasTap, hasWait));
+    }
+
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public void ScreamerVASD_ShouldTransitionMasterClock_OnlyWhenStateActuallyChanges(
+        bool latestIsExternal,
+        bool wasExternalAudio,
+        bool expected)
+    {
+        Assert.Equal(expected, Player.ShouldTransitionMasterClock(latestIsExternal, wasExternalAudio));
+    }
+
+    [Fact]
+    public void RouteAPrewarmCleanupTracker_AndRouteGateLifecycle_DrainDeferredCleanupOnRelease()
+    {
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        var tracker = new FlyleafPlayerEngine.RouteAPrewarmCleanupTracker();
+        Assert.True(lifecycle.WaitForGate(100));
+
+        // 模拟等锁超时后登记待清理（忽略更旧的 switchVersion）
+        tracker.MarkPending(loadVersion: 7, switchVersion: 5);
+        tracker.MarkPending(loadVersion: 7, switchVersion: 3);
+        Assert.True(tracker.HasPending);
+
+        int cleanedLoadVersion = -1;
+        long cleanedSwitchVersion = -1;
+        lifecycle.ReleaseGateAndFinalize(
+            isDisposed: () => false,
+            readCurrentLoadVersion: () => 7,
+            stopCleanup: () => { },
+            disposeCleanup: () => { },
+            drainRetiredCts: () => { },
+            hasPendingExtra: () => tracker.HasPending,
+            runPendingExtra: () =>
+            {
+                if (tracker.TryTake(out var lv, out var sv))
+                {
+                    cleanedLoadVersion = lv;
+                    cleanedSwitchVersion = sv;
+                }
+            });
+
+        Assert.False(tracker.HasPending);
+        Assert.Equal(7, cleanedLoadVersion);
+        Assert.Equal(5, cleanedSwitchVersion);
+    }
+
+    [Fact]
+    public void ShouldStopExternalBackendOnStopped_ProtectsNewlyCommittedBackendAndLoadVersion()
+    {
+        using var oldBackend = new WasapiExclusiveDolbyBackend();
+        using var newBackend = new WasapiExclusiveDolbyBackend();
+
+        // 正常匹配：同 loadVersion、同引用、EOF/Error、无在途切换提交
+        Assert.True(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Eof, 3, 3, oldBackend, oldBackend, switchCommitInFlight: false, disposed: false));
+        Assert.True(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Error, 3, 3, oldBackend, oldBackend, switchCommitInFlight: false, disposed: false));
+
+        // 回调快照时为 null，绝不可误杀随后热切换提交的新后端
+        Assert.False(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Eof, 3, 3, null, newBackend, switchCommitInFlight: false, disposed: false));
+
+        // 热切换提交了新后端实例（loadVersion 未变）
+        Assert.False(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Eof, 3, 3, oldBackend, newBackend, switchCommitInFlight: false, disposed: false));
+
+        // loadVersion 已变更 / 提交在途 / 非 EOF|Error / 已销毁
+        Assert.False(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Eof, 3, 4, oldBackend, oldBackend, switchCommitInFlight: false, disposed: false));
+        Assert.False(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Eof, 3, 3, oldBackend, oldBackend, switchCommitInFlight: true, disposed: false));
+        Assert.False(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Stop, 3, 3, oldBackend, oldBackend, switchCommitInFlight: false, disposed: false));
+        Assert.False(FlyleafPlayerEngine.ShouldStopExternalBackendOnStopped(
+            PlaybackEndReason.Eof, 3, 3, oldBackend, oldBackend, switchCommitInFlight: false, disposed: true));
+    }
+
+    [Fact]
+    public void ShouldHideStallOverlayOnTimeAdvance_ReleasesAfterTimeoutWhenFrameCounterStalls()
+    {
+        long advancingSince = -1;
+        long t0 = 10_000;
+
+        Assert.False(BiliDesk.Views.PlayerWindow.ShouldHideStallOverlayOnTimeAdvance(
+            framePresented: false, nowTickMs: t0, ref advancingSince));
+        Assert.Equal(t0, advancingSince);
+
+        Assert.False(BiliDesk.Views.PlayerWindow.ShouldHideStallOverlayOnTimeAdvance(
+            framePresented: false,
+            nowTickMs: t0 + BiliDesk.Views.PlayerWindow.LoadingRevealFrameTimeoutMs - 1,
+            ref advancingSince));
+
+        Assert.True(BiliDesk.Views.PlayerWindow.ShouldHideStallOverlayOnTimeAdvance(
+            framePresented: false,
+            nowTickMs: t0 + BiliDesk.Views.PlayerWindow.LoadingRevealFrameTimeoutMs,
+            ref advancingSince));
+        Assert.Equal(-1, advancingSince);
+
+        // 帧计数已推进时立即放行并清零计时起点
+        advancingSince = t0;
+        Assert.True(BiliDesk.Views.PlayerWindow.ShouldHideStallOverlayOnTimeAdvance(
+            framePresented: true, nowTickMs: t0 + 50, ref advancingSince));
+        Assert.Equal(-1, advancingSince);
+    }
 }

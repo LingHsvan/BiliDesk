@@ -415,4 +415,58 @@ public class WasapiExclusiveDolbyBackendTests
         Assert.True(backend.IsRunningForTest);
         Assert.Equal(0, faultCount);
     }
+
+    [Fact]
+    public async Task Play_And_Dispose_SerializeOnStateAndRenderIoGates()
+    {
+        var enteredStart = new ManualResetEventSlim(false);
+        var releaseStart = new ManualResetEventSlim(false);
+        var startFinished = false;
+        var ac = new FakeAudioClient(() =>
+        {
+            enteredStart.Set();
+            Assert.True(releaseStart.Wait(TimeSpan.FromSeconds(5)));
+            Volatile.Write(ref startFinished, true);
+            return 0;
+        });
+
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock: null, audioClient: ac);
+        backend.Pause();
+
+        var playTask = Task.Run(() => backend.Play());
+        Assert.True(enteredStart.Wait(TimeSpan.FromSeconds(2)));
+
+        // Dispose 会依次调用 Stop 与 CleanupCom：必须等待持有 _stateGate -> _renderIoGate 的 Play 退出后才能返回
+        var disposeTask = Task.Run(() => backend.Dispose());
+        await Task.Delay(120);
+        Assert.False(disposeTask.IsCompleted);
+        Assert.False(Volatile.Read(ref startFinished));
+
+        releaseStart.Set();
+        await Task.WhenAll(playTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Volatile.Read(ref startFinished));
+    }
+
+    [Fact]
+    public async Task StartAsync_WithCanceledToken_ReturnsFalseWithoutFaulting()
+    {
+        using var backend = new WasapiExclusiveDolbyBackend();
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var req = new AudioRouteRequest
+        {
+            AudioTrackId = 30250,
+            AudioCodecs = "ec-3",
+            SampleRate = 48_000,
+            Channels = 6,
+            PassthroughEnabled = true,
+        };
+        Assert.False(await backend.StartAsync(req, cts.Token));
+        Assert.Equal(0, faultCount);
+    }
 }

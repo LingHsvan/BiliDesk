@@ -727,4 +727,108 @@ public class FlyleafPlaybackContractTests
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "BiliDesk.sln"))
+                || Directory.Exists(Path.Combine(dir.FullName, "docs")))
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "docs", "third-party-notices.md")))
+                    return dir.FullName;
+            }
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("无法定位 BiliDesk 仓库根目录");
+    }
+
+    [Fact]
+    public void ThirdPartyNoticesAndDocs_HaveNoLibmpvReferences_AndDeclareFlyleafAndFfmpeg()
+    {
+        var root = FindRepoRoot();
+        foreach (var rel in new[] { "docs/third-party-notices.md", "README.md", "发布.ps1", "Publish/installer.iss" })
+        {
+            var text = File.ReadAllText(Path.Combine(root, rel));
+            Assert.DoesNotContain("libmpv", text, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var notices = File.ReadAllText(Path.Combine(root, "docs", "third-party-notices.md"));
+        Assert.Contains("Flyleaf", notices);
+        Assert.Contains("LingHsvan/Flyleaf", notices);
+        Assert.Contains("LGPL-3.0", notices);
+        Assert.Contains("SuRGeoNix/FFmpeg", notices);
+        Assert.Contains("flyleaf-20261122", notices);
+        Assert.Contains("53b08558ea", notices);
+        Assert.Contains("1AE79CBE67C969CB0BC8547DE2DF22DE023BC7727A67A176BA1D65B851CDE826", notices);
+    }
+
+    [Fact]
+    public void DownloadFFmpegScript_VerifiesSha256_AndReplacesAtomically()
+    {
+        var root = FindRepoRoot();
+        var scriptPath = Path.Combine(root, "scripts", "Download-FFmpeg.ps1");
+        var tempRoot = Path.Combine(Path.GetTempPath(), "bilidesk-dl-ffmpeg-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var srcDir = Path.Combine(tempRoot, "src");
+            var destDir = Path.Combine(tempRoot, "dest", "win-x64");
+            var zipPath = Path.Combine(tempRoot, "ffmpeg-test.zip");
+            Directory.CreateDirectory(srcDir);
+            Directory.CreateDirectory(destDir);
+
+            // 既有目录放置哨兵 DLL，验证校验失败时不被删除、成功时被原子替换清理
+            var sentinelPath = Path.Combine(destDir, "old-sentinel.dll");
+            File.WriteAllText(sentinelPath, "old");
+
+            foreach (var name in new[] { "avcodec-63.dll", "avformat-63.dll", "avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "LICENSE.txt" })
+                File.WriteAllText(Path.Combine(srcDir, name), "dummy-" + name);
+            System.IO.Compression.ZipFile.CreateFromDirectory(srcDir, zipPath);
+
+            var validHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(zipPath)));
+            var wrongHash = new string('0', 64);
+
+            // 1) 错误 SHA-256 必须失败并保留既有目录
+            var badPsi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "pwsh",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{zipPath}\" -DestDir \"{destDir}\" -ExpectedSha256 {wrongHash}",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            using (var badProc = System.Diagnostics.Process.Start(badPsi)!)
+            {
+                Assert.True(badProc.WaitForExit(15_000));
+                Assert.NotEqual(0, badProc.ExitCode);
+            }
+            Assert.True(File.Exists(sentinelPath));
+
+            // 2) 正确 SHA-256 应通过 staging 原子替换目录并移除旧哨兵 DLL
+            var okPsi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "pwsh",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{zipPath}\" -DestDir \"{destDir}\" -ExpectedSha256 {validHash}",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            using (var okProc = System.Diagnostics.Process.Start(okPsi)!)
+            {
+                Assert.True(okProc.WaitForExit(15_000));
+                Assert.Equal(0, okProc.ExitCode);
+            }
+            Assert.False(File.Exists(sentinelPath));
+            Assert.True(File.Exists(Path.Combine(destDir, "avcodec-63.dll")));
+            Assert.True(File.Exists(Path.Combine(destDir, "LICENSE.txt")));
+            // 确认同级未残留 staging / backup 临时目录
+            Assert.Single(Directory.GetDirectories(Path.Combine(tempRoot, "dest")));
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

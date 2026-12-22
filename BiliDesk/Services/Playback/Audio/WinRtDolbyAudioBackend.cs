@@ -424,7 +424,8 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
         try
         {
-            var probe = await WinRtDolbyCapabilityDetector.ProbeAsync().ConfigureAwait(false);
+            var probe = await WinRtDolbyCapabilityDetector.ProbeAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (!probe.Supported)
             {
                 Faulted?.Invoke(probe.FailureReason ?? "未检测到可用 E-AC-3 解码器");
@@ -1030,11 +1031,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         _disposed = true;
         _state.MarkDisposed();
         _clock.Detach();
-        _player.MediaFailed -= OnMediaFailed;
-        _player.PlaybackSession.SeekCompleted -= OnSeekCompleted;
-        _player.PlaybackSession.PlaybackStateChanged -= OnPlaybackStateChanged;
-        _player.PlaybackSession.BufferingStarted -= OnBufferingStarted;
-        _player.PlaybackSession.BufferingEnded -= OnBufferingEnded;
+        try { _player.MediaFailed -= OnMediaFailed; } catch { }
+        try { _player.PlaybackSession.SeekCompleted -= OnSeekCompleted; } catch { }
+        try { _player.PlaybackSession.PlaybackStateChanged -= OnPlaybackStateChanged; } catch { }
+        try { _player.PlaybackSession.BufferingStarted -= OnBufferingStarted; } catch { }
+        try { _player.PlaybackSession.BufferingEnded -= OnBufferingEnded; } catch { }
         try { _player.Pause(); } catch { }
         try { _player.Source = null; } catch { }
         ReleaseSources(clearPlayerSource: false);

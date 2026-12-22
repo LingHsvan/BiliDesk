@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Media.Core;
 
@@ -65,17 +66,23 @@ public static class WinRtDolbyCapabilityDetector
     }
 
     /// <summary>实时通过 WinRT CodecQuery 枚举 E-AC-3 解码器扩展。</summary>
-    public static async Task<WinRtDolbyProbeResult> ProbeAsync()
+    public static async Task<WinRtDolbyProbeResult> ProbeAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             var query = new CodecQuery();
             var decoders = await query.FindAllAsync(
                 CodecKind.Audio,
                 CodecCategory.Decoder,
-                CodecSubtypes.AudioFormatDolbyDDPlus);
+                CodecSubtypes.AudioFormatDolbyDDPlus).AsTask(cancellationToken).ConfigureAwait(false);
 
+            cancellationToken.ThrowIfCancellationRequested();
             return EvaluateCodecInfos(decoders.Select(d => d.DisplayName));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

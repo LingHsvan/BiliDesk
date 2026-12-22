@@ -654,6 +654,10 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>当前视频内用户手动选中的音轨 id（0 表示未手动覆盖，跟随设置页偏好）。换片/换 P 清零。</summary>
     private int _preferredAudioId;
     private bool _switchingAudioTrack;
+    private bool _audioTrackRebuildInFlight;
+    private int _audioSwitchRequestSeq;
+    private int _pendingAudioTrackId;
+    private CancellationTokenSource? _audioSwitchCts;
     private bool _fillingAudioTrackMenu;
     /// <summary>控制栏是否处于窄窗 compact 档位（&lt;520px），窗口级状态，用于与音轨可用性共同决定 BtnAudioTrack 显隐。</summary>
     private bool _controlBarCompact;

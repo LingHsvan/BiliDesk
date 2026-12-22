@@ -2130,8 +2130,13 @@ public partial class PlayerWindow : FluentWindow
                     var framePresented = _isListenMode || _engine == null
                         || _loadingRevealFrameBaseline < 0
                         || _engine.ReadEstimatedFrameNumber() > _loadingRevealFrameBaseline;
-                    if (framePresented)
+                    if (ShouldHideStallOverlayOnTimeAdvance(
+                            framePresented,
+                            Environment.TickCount64,
+                            ref _loadingRevealTimeAdvanceSinceTickMs))
+                    {
                         HideLoading();
+                    }
                 }
             }
             _lastLoadingRevealMs = timeMs;
