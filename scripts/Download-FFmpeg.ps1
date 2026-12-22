@@ -6,14 +6,28 @@
 # 用法:
 #   powershell -ExecutionPolicy Bypass -File scripts\Download-FFmpeg.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\Download-FFmpeg.ps1 -Force
-param([switch]$Force)
+#   powershell -ExecutionPolicy Bypass -File scripts\Download-FFmpeg.ps1 -Force -ExpectedSha256 <SHA256>
+param(
+    [switch]$Force,
+    [string]$ExpectedSha256 = "1AE79CBE67C969CB0BC8547DE2DF22DE023BC7727A67A176BA1D65B851CDE826",
+    [string]$DestDir = "",
+    [string]$LocalArchivePath = ""
+)
 
 $ErrorActionPreference = "Stop"
 
 $Url = "https://github.com/SuRGeoNix/FFmpeg/releases/download/flyleaf-20261122/ffmpeg-flyleaf-53b08558ea-win64-lgpl-shared.zip"
 $Root = Split-Path -Parent $PSScriptRoot
-$DestDir = Join-Path $Root "BiliDesk\FFmpeg\win-x64"
+if ([string]::IsNullOrWhiteSpace($DestDir)) {
+    $DestDir = Join-Path $Root "BiliDesk\FFmpeg\win-x64"
+}
+$DestDir = [System.IO.Path]::GetFullPath($DestDir)
 $RequiredPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")
+
+$NormalizedExpectedSha256 = ($ExpectedSha256 -replace '\s+', '').ToUpperInvariant()
+if ($NormalizedExpectedSha256 -notmatch '^[0-9A-F]{64}$') {
+    throw ("期望的 SHA-256 格式无效: '{0}'（需为 64 位十六进制字符串）" -f $ExpectedSha256)
+}
 
 function Get-MissingCoreDllPatterns {
     param([string]$Dir)
@@ -41,22 +55,42 @@ if (-not $Force) {
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bilidesk-ffmpeg-" + [Guid]::NewGuid().ToString("N"))
 $ZipPath = Join-Path $TempDir "ffmpeg.zip"
 $ExtractDir = Join-Path $TempDir "extract"
+$DestParent = Split-Path -Parent $DestDir
+$StagingDir = Join-Path $DestParent (".ffmpeg-staging-" + [Guid]::NewGuid().ToString("N"))
+$BackupDir = Join-Path $DestParent (".ffmpeg-backup-" + [Guid]::NewGuid().ToString("N"))
+$BackupCreated = $false
 
 try {
     New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
 
-    Write-Host ("正在下载 Flyleaf 官方 FFmpeg 构建: {0}" -f $Url)
-    $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($curlCmd) {
-        & $curlCmd.Source -fL --retry 3 -o $ZipPath $Url
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $ZipPath)) {
-            throw ("curl 下载 FFmpeg 失败 (exit={0})" -f $LASTEXITCODE)
+    if (-not [string]::IsNullOrWhiteSpace($LocalArchivePath)) {
+        if (-not (Test-Path -LiteralPath $LocalArchivePath)) {
+            throw ("指定的本地 FFmpeg 压缩包不存在: {0}" -f $LocalArchivePath)
         }
+        Write-Host ("使用本地 FFmpeg 压缩包: {0}" -f $LocalArchivePath)
+        Copy-Item -LiteralPath $LocalArchivePath -Destination $ZipPath -Force
     }
     else {
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+        Write-Host ("正在下载 Flyleaf 官方 FFmpeg 构建: {0}" -f $Url)
+        $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($curlCmd) {
+            & $curlCmd.Source -fL --retry 3 -o $ZipPath $Url
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $ZipPath)) {
+                throw ("curl 下载 FFmpeg 失败 (exit={0})" -f $LASTEXITCODE)
+            }
+        }
+        else {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+        }
     }
+
+    Write-Host "正在校验 FFmpeg 压缩包 SHA-256..."
+    $actualSha256 = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($actualSha256 -ne $NormalizedExpectedSha256) {
+        throw ("FFmpeg 压缩包 SHA-256 校验失败: 期望 {0}，实际 {1}。已中止部署，原有目录保持不变。" -f $NormalizedExpectedSha256, $actualSha256)
+    }
+    Write-Host ("  SHA-256 校验通过: {0}" -f $actualSha256)
 
     Write-Host "正在解压 FFmpeg 压缩包..."
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
@@ -71,33 +105,52 @@ try {
     $DllSourceDir = $avcodecHit.DirectoryName
     Write-Host ("已定位原生 DLL 目录: {0}" -f $DllSourceDir)
 
-    # 先校验源目录已具备全部 5 个核心库，避免校验失败前清空既有目标目录
+    # 先校验源目录已具备全部 5 个核心库
     $sourceMissing = Get-MissingCoreDllPatterns -Dir $DllSourceDir
     if ($sourceMissing.Count -gt 0) {
         throw ("FFmpeg 压缩包目录 {0} 缺少核心动态库: {1}" -f $DllSourceDir, ($sourceMissing -join ", "))
     }
 
-    # 重建目标目录，避免残留旧版本 ABI DLL 与新版本混放
-    if (Test-Path -LiteralPath $DestDir) {
-        Remove-Item -LiteralPath $DestDir -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    # 先拷入同级临时 staging 目录并完成校验，再原子替换目标目录（失败回滚保留旧目录）
+    New-Item -ItemType Directory -Path $DestParent -Force | Out-Null
+    New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
 
     $dllFiles = Get-ChildItem -LiteralPath $DllSourceDir -Filter "*.dll" -File
     foreach ($dll in $dllFiles) {
-        Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $DestDir $dll.Name) -Force
+        Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $StagingDir $dll.Name) -Force
     }
 
     # 同步复制压缩包内携带的许可证文件（若有）
     $licenseFiles = Get-ChildItem -LiteralPath $ExtractDir -Recurse -File |
         Where-Object { $_.Name -match '^(LICENSE|COPYING)(\..+)?$' }
     foreach ($lic in $licenseFiles) {
-        Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $DestDir $lic.Name) -Force
+        Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $StagingDir $lic.Name) -Force
     }
 
-    $destMissing = Get-MissingCoreDllPatterns -Dir $DestDir
-    if ($destMissing.Count -gt 0) {
-        throw ("复制完成但目标目录 {0} 仍缺少核心动态库: {1}" -f $DestDir, ($destMissing -join ", "))
+    $stagingMissing = Get-MissingCoreDllPatterns -Dir $StagingDir
+    if ($stagingMissing.Count -gt 0) {
+        throw ("Staging 目录 {0} 缺少核心动态库: {1}，已中止替换并保留旧目录。" -f $StagingDir, ($stagingMissing -join ", "))
+    }
+
+    $hadExisting = Test-Path -LiteralPath $DestDir
+    try {
+        if ($hadExisting) {
+            Move-Item -LiteralPath $DestDir -Destination $BackupDir
+            $BackupCreated = $true
+        }
+        Move-Item -LiteralPath $StagingDir -Destination $DestDir
+    }
+    catch {
+        if ($BackupCreated -and -not (Test-Path -LiteralPath $DestDir) -and (Test-Path -LiteralPath $BackupDir)) {
+            Move-Item -LiteralPath $BackupDir -Destination $DestDir
+            $BackupCreated = $false
+        }
+        throw
+    }
+
+    if ($BackupCreated -and (Test-Path -LiteralPath $BackupDir)) {
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        $BackupCreated = $false
     }
 
     $finalCount = (Get-ChildItem -LiteralPath $DestDir -Filter "*.dll" -File).Count
@@ -107,6 +160,12 @@ try {
     }
 }
 finally {
+    if (Test-Path -LiteralPath $StagingDir) {
+        Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($BackupCreated -and -not (Test-Path -LiteralPath $DestDir) -and (Test-Path -LiteralPath $BackupDir)) {
+        Move-Item -LiteralPath $BackupDir -Destination $DestDir -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

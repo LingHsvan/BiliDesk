@@ -124,7 +124,7 @@ foreach ($pdir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
 }
 
 Write-Host "== 3.5/6 拷贝 LICENSE 与第三方组件声明到三套产物 =="
-# 分发 libmpv(及内置字体)必须随附许可与源码获取方式, 详见 docs\third-party-notices.md
+# 分发 Flyleaf/FFmpeg(及内置字体)必须随附许可与源码获取方式, 详见 docs\third-party-notices.md
 $Notice = Join-Path $Root "docs\third-party-notices.md"
 if (-not (Test-Path $Notice)) { throw "缺少 docs\third-party-notices.md" }
 foreach ($dir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
@@ -166,7 +166,7 @@ foreach ($pdir in @($PortableDir, $PortableLiteDir)) {
 # 为什么需要: 本机(DSH 沙箱)会给**工作区内**新建的文件打 Low 完整性标签
 # (`Mandatory Label\Low Mandatory Level`)。带这个标签的 exe 一旦被跑起来,
 # 进程就以**低完整性**运行, 于是:
-#   ① 读不了机器级证书存储 ⇒ libmpv(curl) 无法校验 B 站证书 ⇒ **视频一帧都放不出**
+#   ① 读不了机器级证书存储 ⇒ Flyleaf/FFmpeg(TLS/HTTPS) 无法校验 B 站证书 ⇒ **视频一帧都放不出**
 #      (表现:"视频播放出错, 请检查网络或尝试其他清晰度")。
 #      ★ 这正是"bin\Debug 下播放正常、便携版却放不出"的原因 —— 那个目录是 Medium
 #        (2026-10-11 修过一次, 见长期记忆)。
@@ -192,7 +192,7 @@ icacls $Out /setintegritylevel Medium /T /C | Out-Null
 
 Write-Host "== 6/6 打包两个便携版 (7z / LZMA2 固实压缩) =="
 # 文件名用纯 ASCII: GitHub 会把非 ASCII 的资产名截掉(1.2.0 的 zip 在下载页显示成 "BiliDesk-1.2.0-.zip")
-# 2026-12-19 起便携包由 zip(Deflate) 改为 7z(LZMA2): libmpv-2.dll(123MB) 用 Deflate 只压到 ~48MB,
+# 2026-12-19 起便携包由 zip(Deflate) 改为 7z(LZMA2): 原生 FFmpeg 等大型 DLL 用 Deflate 压缩率有限,
 # 7z 能压到 ~35MB, 每包小 ~19MB。Windows 11 资源管理器可直接解压, Windows 10 需 7-Zip/WinRAR 等。
 $SevenZip = $null
 $cmd7z = Get-Command 7z.exe -ErrorAction SilentlyContinue
