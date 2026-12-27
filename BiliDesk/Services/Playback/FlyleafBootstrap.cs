@@ -47,24 +47,13 @@ public static class FlyleafBootstrap
         if (Engine.IsLoaded) return true;
         lock (Gate)
         {
-            if (Engine.IsLoaded) return true;
-            if (_started && _lastError != null) return false;
-            _started = true;
-
-            try
-            {
-                var ffmpegPath = ResolveFFmpegPath();
-                var (resolvedDir, missing) = ProbeFFmpegRuntime(ffmpegPath, AppContext.BaseDirectory);
-                if (missing.Length > 0)
-                {
-                    _lastError = new FileNotFoundException(
-                        resolvedDir == null
-                            ? $"Loading FFmpeg libraries '{ffmpegPath}' failed: directory not found (missing: {string.Join(", ", missing)})"
-                            : $"Loading FFmpeg libraries '{resolvedDir}' failed: missing {string.Join(", ", missing)}");
-                    return false;
-                }
-
-                Engine.Start(new EngineConfig
+            return EnsureStartedCore(
+                ref _started,
+                ref _lastError,
+                isEngineLoaded: () => Engine.IsLoaded,
+                resolvePath: ResolveFFmpegPath,
+                probeRuntime: path => ProbeFFmpegRuntime(path, AppContext.BaseDirectory),
+                startEngine: ffmpegPath => Engine.Start(new EngineConfig
                 {
                     FFmpegPath = ffmpegPath,
                     FFmpegLoadProfile = Flyleaf.FFmpeg.LoadProfile.All,
@@ -73,15 +62,44 @@ public static class FlyleafBootstrap
                     LogLevel = LogLevel.Quiet,
                     FFmpegLogLevel = Flyleaf.FFmpeg.LogLevel.Quiet,
                     KeepDisplayActive = true,
-                });
-                _lastError = null;
-                return Engine.IsLoaded;
-            }
-            catch (Exception ex)
+                }));
+        }
+    }
+
+    internal static bool EnsureStartedCore(
+        ref bool started,
+        ref Exception? lastError,
+        Func<bool> isEngineLoaded,
+        Func<string> resolvePath,
+        Func<string, (string? ResolvedDir, string[] MissingPatterns)> probeRuntime,
+        Action<string> startEngine)
+    {
+        if (isEngineLoaded()) return true;
+        if (started && lastError != null) return false;
+
+        try
+        {
+            var ffmpegPath = resolvePath();
+            var (resolvedDir, missing) = probeRuntime(ffmpegPath);
+            if (missing.Length > 0)
             {
-                _lastError = ex;
+                // 预检缺失时尚未触碰一次性 Engine.Start，不锁死 started，允许补齐 DLL 后直接重试。
+                lastError = new FileNotFoundException(
+                    resolvedDir == null
+                        ? $"Loading FFmpeg libraries '{ffmpegPath}' failed: directory not found (missing: {string.Join(", ", missing)})"
+                        : $"Loading FFmpeg libraries '{resolvedDir}' failed: missing {string.Join(", ", missing)}");
                 return false;
             }
+
+            started = true;
+            startEngine(ffmpegPath);
+            lastError = null;
+            return isEngineLoaded();
+        }
+        catch (Exception ex)
+        {
+            lastError = ex;
+            return false;
         }
     }
 
