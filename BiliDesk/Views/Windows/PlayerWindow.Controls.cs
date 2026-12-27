@@ -1277,10 +1277,33 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool _rightGestureActive;
 
+    private void SyncQualityListSelection()
+    {
+        if (QualityList == null) return;
+        _fillingQualityMenu = true;
+        try
+        {
+            var selected = -1;
+            for (var i = 0; i < QualityList.Items.Count; i++)
+            {
+                if (QualityList.Items[i] is ListBoxItem li && li.Tag is int q && q == _currentQn)
+                {
+                    selected = i;
+                    break;
+                }
+            }
+            QualityList.SelectedIndex = selected;
+        }
+        finally
+        {
+            _fillingQualityMenu = false;
+        }
+    }
+
     private void OnQualityClick(object sender, RoutedEventArgs e)
     {
-        // 点一下展开, 再点一下收起(见 HookPopupToggle)。菜单内容在起播/换档时已灌好, 这里不重灌
-        TogglePlayerPopup(QualityPopup);
+        // 点一下展开, 再点一下收起(见 HookPopupToggle)。展开前同步选中态为当前生效清晰度。
+        TogglePlayerPopup(QualityPopup, SyncQualityListSelection);
     }
 
     private void OnQualitySelected(object sender, SelectionChangedEventArgs e)
@@ -1288,7 +1311,18 @@ public partial class PlayerWindow : FluentWindow
         if (_fillingQualityMenu || QualityPopup == null) return;
         if (QualityList.SelectedItem is not ListBoxItem li || li.Tag is not int qn) return;
         QualityPopup.IsOpen = false;
-        if (qn == _currentQn || _switchingQuality) return;
+        if (qn == _currentQn) return;
+        if (_switchingQuality)
+        {
+            FillQualityMenu(_currentQn);
+            return;
+        }
+        if (!_isLive && _switchingAudioTrack)
+        {
+            Svc.Toast.Show("正在切换音轨，请稍候");
+            FillQualityMenu(_currentQn);
+            return;
+        }
         // 直播与点播是两条完全不同的切流路径: 直播没有 cid/进度, 也不能走 DASH 重建。
         if (_isLive)
         {
@@ -1644,7 +1678,12 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>切换清晰度: 记住播放进度, 换流后自动恢复</summary>
     private async Task SwitchQualityAsync(int qn)
     {
-        if (_closing || _switchingQuality || _switchingAudioTrack || _currentCid <= 0) return;
+        if (_closing || _switchingQuality || _switchingAudioTrack || _currentCid <= 0)
+        {
+            if (!_closing && _currentQn > 0)
+                FillQualityMenu(_currentQn);
+            return;
+        }
         _switchingQuality = true;
         var gen = _loadGen;
         var bvid = _currentBvid;
@@ -1686,6 +1725,7 @@ public partial class PlayerWindow : FluentWindow
                 // 优先显示 API 层给出的真实原因(大会员/付费专属 / 网络失败 / 该档无源),
                 // 不要只丢一句写死的"该清晰度暂时不可用"。
                 Svc.Toast.Show(string.IsNullOrEmpty(playErr) ? "该清晰度暂时不可用" : playErr);
+                FillQualityMenu(_currentQn);
                 HideLoading();
                 return;
             }
@@ -1739,6 +1779,7 @@ public partial class PlayerWindow : FluentWindow
         {
             if (_closing || gen != _loadGen || _currentCid != cid) return;
             Svc.Toast.Show("切换清晰度失败: " + ex.Message);
+            FillQualityMenu(_currentQn);
             HideLoading();
         }
         finally
@@ -1770,6 +1811,7 @@ public partial class PlayerWindow : FluentWindow
             if (!ok || string.IsNullOrEmpty(url))
             {
                 Svc.Toast.Show(string.IsNullOrEmpty(err) ? "该清晰度暂时不可用" : err);
+                FillQualityMenu(_currentQn);
                 HideLoading();
                 return;
             }
@@ -1801,6 +1843,7 @@ public partial class PlayerWindow : FluentWindow
         {
             if (_closing) return;
             Svc.Toast.Show("切换清晰度失败: " + ex.Message);
+            FillQualityMenu(_currentQn);
             HideLoading();
         }
         finally

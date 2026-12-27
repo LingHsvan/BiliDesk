@@ -755,7 +755,11 @@ public partial class PlayerWindow : FluentWindow
     private void HealAudioIfDead(string why)
     {
         if (_closing || _engine == null) return;
+        if (_switchingAudioTrack || _switchingQuality || _audioTrackRebuildInFlight
+            || _stallRecoveryInFlight || _voutRecoveryInFlight || _audioRecoveryInFlight)
+            return;
         var now = Environment.TickCount64;
+        if (now < _audioTrackSwitchGraceUntil) return;
         if (_audioHealCheckAt >= 0 && now - _audioHealCheckAt < AudioHealGraceMs) return;
         _audioHealCheckAt = now;
         try

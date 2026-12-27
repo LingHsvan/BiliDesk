@@ -45,6 +45,11 @@ public partial class PlayerWindow : FluentWindow
     private async void OnRetryClick(object sender, RoutedEventArgs e)
     {
         FailOverlay.Visibility = Visibility.Collapsed;
+        if (_engine == null && _engineCreationFailed)
+        {
+            _engineCreationFailed = false;
+            _engineCreationError = null;
+        }
         // issue #81: 卡顿放弃时, 旧 input 可能还停在"假播放"状态(VLC 认为还在播, 实际读线程已死)。
         // LibVLC 3 里已有 input 时 play() 会被直接忽略 —— 不先 Stop 点「重试」不会有反应。
         // issue #185: 不能用同步 Stop: 对面往往正是那条卡死的 input, 同步 Stop 会把 UI 线程
