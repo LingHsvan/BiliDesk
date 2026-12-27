@@ -831,4 +831,250 @@ public class FlyleafPlaybackContractTests
             try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void RouteCToRouteA_PrewarmsThenTearsDownPassthroughBeforeOpen_AndHandlesFailureAndPreemption()
+    {
+        // 1) 预热阶段被抢占：绝不触碰旧 Route C
+        var preemptSteps = new System.Collections.Generic.List<string>();
+        bool valid = true;
+        bool preempted = FlyleafPlayerEngine.ExecuteRouteCToRouteASwitch(
+            isStillValid: () => valid,
+            prewarm: _ =>
+            {
+                preemptSteps.Add("prewarm");
+                valid = false;
+            },
+            ct: System.Threading.CancellationToken.None,
+            acquireLocksAndCommit: () =>
+            {
+                preemptSteps.Add("commit");
+                return true;
+            });
+        Assert.False(preempted);
+        Assert.Equal(["prewarm"], preemptSteps);
+
+        // 2) 正常切换：严格先 teardown WASAPI/RawPacketTap/Faulted 再 Open Route A
+        var okSteps = new System.Collections.Generic.List<string>();
+        bool ok = FlyleafPlayerEngine.CommitRouteCToRouteASwitch(
+            isStillValid: () => true,
+            teardownPassthroughBeforeOpen: () => okSteps.Add("teardown-wasapi"),
+            openRouteA: () =>
+            {
+                okSteps.Add("open-route-a");
+                return true;
+            },
+            onOpenSuccess: () => okSteps.Add("commit-success"),
+            onOpenFailed: () => okSteps.Add("rollback-fallback"));
+        Assert.True(ok);
+        Assert.Equal(["teardown-wasapi", "open-route-a", "commit-success"], okSteps);
+
+        // 3) Open Route A 失败：触发回退清理并返回 false
+        var failSteps = new System.Collections.Generic.List<string>();
+        bool failed = FlyleafPlayerEngine.CommitRouteCToRouteASwitch(
+            isStillValid: () => true,
+            teardownPassthroughBeforeOpen: () => failSteps.Add("teardown-wasapi"),
+            openRouteA: () =>
+            {
+                failSteps.Add("open-route-a-fail");
+                return false;
+            },
+            onOpenSuccess: () => failSteps.Add("commit-success"),
+            onOpenFailed: () => failSteps.Add("rollback-fallback"));
+        Assert.False(failed);
+        Assert.Equal(["teardown-wasapi", "open-route-a-fail", "rollback-fallback"], failSteps);
+    }
+
+    [Fact]
+    public void StopOrDisableOldAudioForWinRtCommit_HandlesRouteCToB_AndPreventsNativeSpin()
+    {
+        // Route C -> Route B：在 bindNewClockAndBackend 前必须先清 RawPacketTap、解绑/停旧 WASAPI、并禁用原生音频
+        var cToB = new System.Collections.Generic.List<string>();
+        Assert.True(FlyleafPlayerEngine.CommitPrewarmedExternalBackend(
+            isStillValid: () => true,
+            stopOrDisableOldAudio: () => FlyleafPlayerEngine.StopOrDisableOldAudioForWinRtCommit(
+                AudioRouteKind.WasapiExclusivePassthrough,
+                clearRawPacketTap: () => cToB.Add("clear-raw-tap"),
+                detachAndStopOldBackend: () => cToB.Add("detach-stop-wasapi"),
+                disableNativeAudio: () => cToB.Add("disable-native-audio")),
+            bindNewClockAndBackend: () => cToB.Add("bind-winrt"),
+            unmuteAndRestoreVolume: () => cToB.Add("unmute-winrt"),
+            disposeNewBackend: () => cToB.Add("dispose-new"),
+            disposeOldBackend: () => cToB.Add("dispose-old-wasapi"),
+            stopOldBeforeBind: true));
+        Assert.Equal(
+            ["clear-raw-tap", "detach-stop-wasapi", "disable-native-audio", "bind-winrt", "dispose-old-wasapi", "unmute-winrt"],
+            cToB);
+
+        // Route A -> Route B：仅禁用原生音频
+        var aToB = new System.Collections.Generic.List<string>();
+        FlyleafPlayerEngine.StopOrDisableOldAudioForWinRtCommit(
+            AudioRouteKind.NativeXAudio2,
+            () => aToB.Add("clear-raw-tap"),
+            () => aToB.Add("detach-stop-old"),
+            () => aToB.Add("disable-native-audio"));
+        Assert.Equal(["disable-native-audio"], aToB);
+
+        // Route B -> Route B：清理 tap 与停旧 WinRT，不额外禁用原生
+        var bToB = new System.Collections.Generic.List<string>();
+        FlyleafPlayerEngine.StopOrDisableOldAudioForWinRtCommit(
+            AudioRouteKind.WinRtDolbyAtmos,
+            () => bToB.Add("clear-raw-tap"),
+            () => bToB.Add("detach-stop-old"),
+            () => bToB.Add("disable-native-audio"));
+        Assert.Equal(["clear-raw-tap", "detach-stop-old"], bToB);
+    }
+
+    [Fact]
+    public void SwitchProbePauseTracker_PreservesPlayingIntentAcrossPreemption_AndRespectsUserPauseAndVersion()
+    {
+        var tracker = new FlyleafPlayerEngine.SwitchProbePauseTracker();
+
+        // 1) 直通探测 Phase A 暂停后，新切换接手读到 Status.Paused 仍应视作 wasPlaying=true
+        tracker.MarkPausedForProbe(loadVersion: 1);
+        Assert.True(tracker.IsActiveFor(1));
+        Assert.False(tracker.IsActiveFor(2));
+        Assert.True(tracker.ResolveEffectiveWasPlaying(loadVersion: 1, Status.Paused, userPaused: false));
+        Assert.False(tracker.ResolveEffectiveWasPlaying(loadVersion: 1, Status.Paused, userPaused: true));
+        Assert.False(tracker.ResolveEffectiveWasPlaying(loadVersion: 2, Status.Paused, userPaused: false));
+
+        // 2) TryConsumeForResume 仅消费一次
+        Assert.True(tracker.TryConsumeForResume(loadVersion: 1, userPaused: false, Status.Paused));
+        Assert.False(tracker.IsActiveFor(1));
+        Assert.False(tracker.TryConsumeForResume(loadVersion: 1, userPaused: false, Status.Paused));
+
+        // 3) 用户主动暂停或 loadVersion 不匹配时绝不恢复播放
+        tracker.MarkPausedForProbe(loadVersion: 3);
+        Assert.False(tracker.TryConsumeForResume(loadVersion: 2, userPaused: false, Status.Paused));
+        Assert.True(tracker.IsActiveFor(3));
+        Assert.False(tracker.TryConsumeForResume(loadVersion: 3, userPaused: true, Status.Paused));
+        Assert.False(tracker.IsActiveFor(3));
+
+        // 4) Clear 清零状态
+        tracker.MarkPausedForProbe(loadVersion: 4);
+        tracker.Clear();
+        Assert.False(tracker.IsActiveFor(4));
+    }
+
+    [Fact]
+    public void TryExecuteWithNonBlockingRouteLocks_FailsFastOnBusyOrHeldLocks_AndReleasesSafely()
+    {
+        using var prepGate = new System.Threading.SemaphoreSlim(1, 1);
+        var lifecycle = new FlyleafPlayerEngine.RouteGateLifecycle();
+        int bodyCalls = 0;
+
+        // 1) busy 快速返回 false，不触碰锁
+        Assert.False(FlyleafPlayerEngine.TryExecuteWithNonBlockingRouteLocks(
+            isDisposedOrBusy: () => true,
+            prepGate,
+            lifecycle,
+            timeoutMs: 10,
+            releaseRouteGate: () => lifecycle.ReleaseGateAndFinalize(() => false, () => 0, () => { }, () => { }, () => { }),
+            body: () => { bodyCalls++; return true; }));
+        Assert.Equal(0, bodyCalls);
+        Assert.Equal(1, prepGate.CurrentCount);
+
+        // 2) prepGate 被占用时快速返回 false
+        Assert.True(prepGate.Wait(0));
+        Assert.False(FlyleafPlayerEngine.TryExecuteWithNonBlockingRouteLocks(
+            isDisposedOrBusy: () => false,
+            prepGate,
+            lifecycle,
+            timeoutMs: 5,
+            releaseRouteGate: () => lifecycle.ReleaseGateAndFinalize(() => false, () => 0, () => { }, () => { }, () => { }),
+            body: () => { bodyCalls++; return true; }));
+        Assert.Equal(0, bodyCalls);
+        prepGate.Release();
+
+        // 3) routeLifecycle 被占用时快速返回 false，且必须释放已获取的 prepGate
+        Assert.True(lifecycle.WaitForGate(0));
+        Assert.False(FlyleafPlayerEngine.TryExecuteWithNonBlockingRouteLocks(
+            isDisposedOrBusy: () => false,
+            prepGate,
+            lifecycle,
+            timeoutMs: 5,
+            releaseRouteGate: () => lifecycle.ReleaseGateAndFinalize(() => false, () => 0, () => { }, () => { }, () => { }),
+            body: () => { bodyCalls++; return true; }));
+        Assert.Equal(0, bodyCalls);
+        Assert.Equal(1, prepGate.CurrentCount);
+        lifecycle.ReleaseGateAndFinalize(() => false, () => 0, () => { }, () => { }, () => { });
+
+        // 4) 无冲突时执行 body 并归还双锁
+        Assert.True(FlyleafPlayerEngine.TryExecuteWithNonBlockingRouteLocks(
+            isDisposedOrBusy: () => false,
+            prepGate,
+            lifecycle,
+            timeoutMs: 10,
+            releaseRouteGate: () => lifecycle.ReleaseGateAndFinalize(() => false, () => 0, () => { }, () => { }, () => { }),
+            body: () => { bodyCalls++; return true; }));
+        Assert.Equal(1, bodyCalls);
+        Assert.Equal(1, prepGate.CurrentCount);
+        Assert.True(lifecycle.WaitForGate(0));
+        lifecycle.ReleaseGateAndFinalize(() => false, () => 0, () => { }, () => { }, () => { });
+    }
+
+    [Fact]
+    public void FlyleafBootstrap_EnsureStartedCore_RemainsRetryableOnMissingFFmpeg_ButLocksAfterEngineStartAttempt()
+    {
+        bool started = false;
+        Exception? lastError = null;
+        bool engineLoaded = false;
+        bool dllsPresent = false;
+        int startAttempts = 0;
+
+        // 1) 预检缺失 FFmpeg DLL -> 返回 false，但不得锁死 started
+        Assert.False(FlyleafBootstrap.EnsureStartedCore(
+            ref started,
+            ref lastError,
+            isEngineLoaded: () => engineLoaded,
+            resolvePath: () => @"C:\fake\FFmpeg\win-x64",
+            probeRuntime: _ => dllsPresent ? (@"C:\fake\FFmpeg\win-x64", []) : (null, ["avcodec*.dll"]),
+            startEngine: _ =>
+            {
+                startAttempts++;
+                engineLoaded = true;
+            }));
+        Assert.False(started);
+        Assert.NotNull(lastError);
+        Assert.Equal(0, startAttempts);
+
+        // 2) 补齐 DLL 后重试 -> 应成功调用 Engine.Start 并返回 true
+        dllsPresent = true;
+        Assert.True(FlyleafBootstrap.EnsureStartedCore(
+            ref started,
+            ref lastError,
+            isEngineLoaded: () => engineLoaded,
+            resolvePath: () => @"C:\fake\FFmpeg\win-x64",
+            probeRuntime: _ => (@"C:\fake\FFmpeg\win-x64", []),
+            startEngine: _ =>
+            {
+                startAttempts++;
+                engineLoaded = true;
+            }));
+        Assert.True(started);
+        Assert.Null(lastError);
+        Assert.Equal(1, startAttempts);
+
+        // 3) 若预检通过后 Engine.Start 自身抛异常 -> 锁死 started，避免二次进入一次性 Engine.Start
+        bool failStarted = false;
+        Exception? failLastError = null;
+        int failAttempts = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            Assert.False(FlyleafBootstrap.EnsureStartedCore(
+                ref failStarted,
+                ref failLastError,
+                isEngineLoaded: () => false,
+                resolvePath: () => @"C:\fake\FFmpeg\win-x64",
+                probeRuntime: _ => (@"C:\fake\FFmpeg\win-x64", []),
+                startEngine: _ =>
+                {
+                    failAttempts++;
+                    throw new InvalidOperationException("engine start boom");
+                }));
+        }
+        Assert.True(failStarted);
+        Assert.NotNull(failLastError);
+        Assert.Equal(1, failAttempts);
+    }
 }
