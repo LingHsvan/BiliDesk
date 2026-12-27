@@ -81,6 +81,81 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     }
 
     /// <summary>
+    /// 跟踪预热或对齐期间“非 Seek 在途但仍停滞在 Paused”的持续时长，按节流与上限补发 Play()。
+    /// </summary>
+    internal struct PrewarmPausedNudgeTracker
+    {
+        public const long InitialDelayMs = 200;
+        public const long RepeatIntervalMs = 300;
+        public const int MaxNudges = 4;
+
+        private bool _trackingPaused;
+        private long _pausedSinceMs;
+        private bool _hasNudged;
+        private long _lastNudgeMs;
+        private int _nudgeCount;
+
+        public readonly int NudgeCount => _nudgeCount;
+
+        public bool ShouldNudge(
+            bool isSeekInFlight,
+            bool desiredPlaying,
+            MediaPlaybackState state,
+            long nowMs,
+            out int attempt)
+        {
+            attempt = 0;
+            if (isSeekInFlight || !desiredPlaying || state != MediaPlaybackState.Paused)
+            {
+                _trackingPaused = false;
+                return false;
+            }
+
+            if (_nudgeCount >= MaxNudges)
+                return false;
+
+            if (!_trackingPaused)
+            {
+                _trackingPaused = true;
+                _pausedSinceMs = nowMs;
+                return false;
+            }
+
+            if (nowMs - _pausedSinceMs < InitialDelayMs)
+                return false;
+
+            if (_hasNudged && nowMs - _lastNudgeMs < RepeatIntervalMs)
+                return false;
+
+            _nudgeCount++;
+            _lastNudgeMs = nowMs;
+            _hasNudged = true;
+            attempt = _nudgeCount;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 将 SeekCompleted 中暂缓的 Play() 脱离 WinRT 回调栈异步派发，并在执行前二次校验状态。
+    /// </summary>
+    internal static void DispatchDeferredPlayAsync(
+        Func<bool> canResume,
+        Action playAction,
+        Action<Action>? queueWorkItem = null)
+    {
+        Action work = () =>
+        {
+            if (!canResume()) return;
+            try { playAction(); } catch { }
+        };
+
+        if (queueWorkItem != null)
+            queueWorkItem(work);
+        else
+            ThreadPool.UnsafeQueueUserWorkItem(static w => w(), work, preferLocal: false);
+    }
+
+    /// <summary>
     /// 维护 WinRT 后端期望播放态、在途 Seek 合并与有限重试 Play 补发策略（纯状态机，便于单元测试）。
     /// </summary>
     internal sealed class PlaybackStateMachine
@@ -700,16 +775,34 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         try
         {
             var tracker = new PrewarmProgressTracker();
+            var nudgeTracker = new PrewarmPausedNudgeTracker();
             var deadline = Environment.TickCount64 + Math.Max(200L, (long)timeout.TotalMilliseconds);
             while (!_disposed && !cancellationToken.IsCancellationRequested && Volatile.Read(ref failed) == 0)
             {
                 var (_, state, _) = ReadSessionSnapshot(session);
                 long posTicks = ReadCurrentPositionTicks();
-                if (tracker.Evaluate(_state.SeekInFlight, state, posTicks, targetTicks))
+                bool seekInFlight = _state.SeekInFlight;
+                if (tracker.Evaluate(seekInFlight, state, posTicks, targetTicks))
                     return true;
 
-                if (Environment.TickCount64 >= deadline)
+                long nowMs = Environment.TickCount64;
+                if (nudgeTracker.ShouldNudge(seekInFlight, _state.DesiredPlaying, state, nowMs, out var nudgeAttempt))
+                {
+                    long curPosMs = posTicks >= 0 ? posTicks / 10_000L : -1;
+                    LogDiag(
+                        "prewarm-nudge-play",
+                        $"warm:{nudgeAttempt}:{state}",
+                        $"WinRT 预热停滞补发 Play(attempt={nudgeAttempt}/{PrewarmPausedNudgeTracker.MaxNudges}, posMs={curPosMs}, targetMs={targetTicks / 10_000L}, state={state})",
+                        minIntervalMs: 50);
+                    try { _player.Play(); } catch { }
+                }
+
+                if (nowMs >= deadline)
+                {
+                    long finalPosMs = posTicks >= 0 ? posTicks / 10_000L : -1;
+                    Log($"WinRT 后台静音预热超时(state={state}, posMs={finalPosMs}, targetMs={targetTicks / 10_000L}, seekInFlight={seekInFlight}, hasBaseline={tracker.HasBaseline}, nudges={nudgeTracker.NudgeCount})");
                     return false;
+                }
 
                 try { await Task.Delay(25, cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return false; }
@@ -732,6 +825,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         double tolerance = Math.Max(0.05, toleranceSeconds);
         var session = _player.PlaybackSession;
         var deadline = Environment.TickCount64 + Math.Max(150L, (long)timeout.TotalMilliseconds);
+        var nudgeTracker = new PrewarmPausedNudgeTracker();
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
@@ -762,10 +856,23 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             {
                 var (_, state, _) = ReadSessionSnapshot(session);
                 long curTicks = ReadCurrentPositionTicks();
-                if (tracker.Evaluate(_state.SeekInFlight, state, curTicks, targetTicks))
+                bool seekInFlight = _state.SeekInFlight;
+                if (tracker.Evaluate(seekInFlight, state, curTicks, targetTicks))
                     break;
 
-                if (Environment.TickCount64 >= passDeadline)
+                long nowMs = Environment.TickCount64;
+                if (nudgeTracker.ShouldNudge(seekInFlight, _state.DesiredPlaying, state, nowMs, out var nudgeAttempt))
+                {
+                    long curPosMs = curTicks >= 0 ? curTicks / 10_000L : -1;
+                    LogDiag(
+                        "prewarm-nudge-play",
+                        $"align:{nudgeAttempt}:{state}",
+                        $"WinRT 对齐停滞补发 Play(attempt={nudgeAttempt}/{PrewarmPausedNudgeTracker.MaxNudges}, posMs={curPosMs}, targetMs={targetTicks / 10_000L}, state={state})",
+                        minIntervalMs: 50);
+                    try { _player.Play(); } catch { }
+                }
+
+                if (nowMs >= passDeadline)
                     break;
 
                 try { await Task.Delay(20, cancellationToken).ConfigureAwait(false); }
@@ -949,7 +1056,9 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
         if (decision.ShouldResumeDeferredPlay)
         {
-            try { _player.Play(); } catch { }
+            DispatchDeferredPlayAsync(
+                canResume: () => !_disposed && _state.DesiredPlaying && !_state.SeekInFlight,
+                playAction: () => _player.Play());
         }
         else if (decision.ShouldRetryPlay)
             TryRetryPlay("SeekCompleted", decision.RetryAttempt, actualMs, state);

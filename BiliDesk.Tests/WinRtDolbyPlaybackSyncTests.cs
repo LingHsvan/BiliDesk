@@ -673,4 +673,94 @@ public class WinRtDolbyPlaybackSyncTests
             framePresented: true, nowTickMs: t0 + 50, ref advancingSince));
         Assert.Equal(-1, advancingSince);
     }
+
+    [Fact]
+    public async System.Threading.Tasks.Task DispatchDeferredPlayAsync_RunsOffCallerStack_AndChecksCanResumeBeforePlay()
+    {
+        int callerThreadId = -1;
+        var invokedTcs = new System.Threading.Tasks.TaskCompletionSource<(int WorkerThreadId, bool IsThreadPool)>(
+            System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        bool allowResume = true;
+        int playCount = 0;
+
+        // 从专用非线程池线程派发，确保不会因 xUnit 复用同一线程池线程而出现 ManagedThreadId 偶合相等
+        var dispatchThread = new System.Threading.Thread(() =>
+        {
+            callerThreadId = Environment.CurrentManagedThreadId;
+            WinRtDolbyAudioBackend.DispatchDeferredPlayAsync(
+                canResume: () => allowResume,
+                playAction: () =>
+                {
+                    System.Threading.Interlocked.Increment(ref playCount);
+                    invokedTcs.TrySetResult((Environment.CurrentManagedThreadId, System.Threading.Thread.CurrentThread.IsThreadPoolThread));
+                });
+        })
+        { IsBackground = true };
+        dispatchThread.Start();
+        dispatchThread.Join(TimeSpan.FromSeconds(2));
+
+        var (workerThreadId, isThreadPool) = await invokedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, playCount);
+        Assert.True(isThreadPool);
+        Assert.NotEqual(callerThreadId, workerThreadId);
+
+        // 二次校验拒绝：已 Dispose / Pause / 再次 SeekInFlight 时绝不调用 Play()
+        var canceledCheckDone = new System.Threading.Tasks.TaskCompletionSource<bool>(
+            System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        allowResume = false;
+        int blockedPlayCount = 0;
+        WinRtDolbyAudioBackend.DispatchDeferredPlayAsync(
+            canResume: () =>
+            {
+                canceledCheckDone.TrySetResult(true);
+                return allowResume;
+            },
+            playAction: () => System.Threading.Interlocked.Increment(ref blockedPlayCount));
+
+        Assert.True(await canceledCheckDone.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, blockedPlayCount);
+    }
+
+    [Fact]
+    public void PrewarmPausedNudgeTracker_EnforcesDelayIntervalCap_AndResetsOnStateChange()
+    {
+        var tracker = new WinRtDolbyAudioBackend.PrewarmPausedNudgeTracker();
+
+        // 首次停滞在 Paused：仅起表，不立即补发
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 1_000, out var a));
+        Assert.Equal(0, a);
+        // 持续时间 < 200ms 不补发
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 1_199, out _));
+
+        // 途中跌入 Buffering / SeekInFlight / Playing：重置计时窗口
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Buffering, nowMs: 1_250, out _));
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 1_300, out _));
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 1_499, out _));
+
+        // 达到 >= 200ms：触发第 1 次补发
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 1_500, out a));
+        Assert.Equal(1, a);
+
+        // 节流间隔 < 300ms 不重复补发
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 1_799, out _));
+
+        // 按 >= 300ms 依次触发第 2、3、4 次补发
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 1_800, out a));
+        Assert.Equal(2, a);
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 2_100, out a));
+        Assert.Equal(3, a);
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 2_400, out a));
+        Assert.Equal(4, a);
+
+        // 达到上限 MaxNudges=4 后不再触发第 5 次
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, nowMs: 3_000, out _));
+        Assert.Equal(WinRtDolbyAudioBackend.PrewarmPausedNudgeTracker.MaxNudges, tracker.NudgeCount);
+
+        // desiredPlaying=false 或 seekInFlight=true 同样不触发
+        var idleTracker = new WinRtDolbyAudioBackend.PrewarmPausedNudgeTracker();
+        Assert.False(idleTracker.ShouldNudge(true, true, MediaPlaybackState.Paused, nowMs: 0, out _));
+        Assert.False(idleTracker.ShouldNudge(true, true, MediaPlaybackState.Paused, nowMs: 500, out _));
+        Assert.False(idleTracker.ShouldNudge(false, false, MediaPlaybackState.Paused, nowMs: 1_000, out _));
+        Assert.False(idleTracker.ShouldNudge(false, false, MediaPlaybackState.Paused, nowMs: 1_500, out _));
+    }
 }
