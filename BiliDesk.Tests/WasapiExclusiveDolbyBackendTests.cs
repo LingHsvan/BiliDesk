@@ -469,4 +469,48 @@ public class WasapiExclusiveDolbyBackendTests
         Assert.False(await backend.StartAsync(req, cts.Token));
         Assert.Equal(0, faultCount);
     }
+
+    [Fact]
+    public void ReanchorClockIfUnanchored_ReanchorsOnlyWhenUnanchoredAndValid()
+    {
+        var clockSource = new FakeWasapiClockSource { PositionBytes = 0 };
+        var clock = new WasapiExclusiveAudioClock(clockSource, () => 0, deferHwOrigin: true) { IsActive = true };
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock);
+
+        // 模拟预 Seek 将时钟基线设在 53.5s，但尚未收到首个 E-AC-3 聚合包
+        clock.ResetAnchor(535_000_000L);
+        clock.IsDiscontinuous = false;
+        Assert.Equal(535_000_000L, clock.GetPositionTicks());
+
+        // 无效参数拒绝
+        Assert.False(backend.ReanchorClockIfUnanchored(-1));
+        Assert.False(backend.ReanchorClockIfUnanchored(double.NaN));
+        Assert.False(backend.ReanchorClockIfUnanchored(double.PositiveInfinity));
+
+        // 未锚定时允许按视频实际关键帧 50.0s 重锚，并置位 IsDiscontinuous
+        Assert.True(backend.ReanchorClockIfUnanchored(50.0));
+        Assert.True(clock.IsDiscontinuous);
+        Assert.Equal(500_000_000L, clock.GetPositionTicks());
+
+        // 首包到达完成正式锚定后，不得再被 ReanchorClockIfUnanchored 覆盖
+        var firstPkt = MakeEac3SingleBurstPacket(1, ptsTicks: 502_000_000L);
+        Assert.True(backend.OnRawAudioPacket(in firstPkt));
+        clock.IsDiscontinuous = false;
+        Assert.Equal(502_000_000L, clock.GetPositionTicks());
+
+        Assert.False(backend.ReanchorClockIfUnanchored(40.0));
+        Assert.False(clock.IsDiscontinuous);
+        Assert.Equal(502_000_000L, clock.GetPositionTicks());
+
+        // Flush 后恢复未锚定态，允许再次重锚
+        backend.OnRawAudioFlushed();
+        Assert.True(backend.ReanchorClockIfUnanchored(42.5));
+        Assert.True(clock.IsDiscontinuous);
+        Assert.Equal(425_000_000L, clock.GetPositionTicks());
+
+        // Dispose 后拒绝
+        backend.Dispose();
+        Assert.False(backend.ReanchorClockIfUnanchored(10.0));
+    }
 }

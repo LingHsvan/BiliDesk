@@ -665,6 +665,25 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
     }
 
+    /// <summary>
+    /// 在尚未收到首个聚合直通包完成正式锚定前，按视频实际关键帧时间修正时钟基线（不置位 _anchored）。
+    /// </summary>
+    public bool ReanchorClockIfUnanchored(double seconds)
+    {
+        if (_disposed || !double.IsFinite(seconds) || seconds < 0)
+            return false;
+
+        lock (_packetGate)
+        {
+            if (_disposed || _anchored || _clock == null)
+                return false;
+
+            long targetTicks = (long)Math.Round(seconds * 10_000_000.0);
+            _clock.ResetAnchor(targetTicks);
+            return true;
+        }
+    }
+
     // 源码直通模式不可在 PCM 域缩放音量，交给外接功放/回音壁控制
     public void SetVolume(double volume) { }
     public void SetMute(bool mute) { }
