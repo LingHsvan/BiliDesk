@@ -138,11 +138,14 @@ public partial class PlayerWindow : FluentWindow
     /// 新 input 再发一次 seek, 打断它的解复用器(画面卡住/又要缓冲), 甚至把 :start-time 定位好的
     /// 落点冲掉(回到开头 8 秒那类问题)。
     ///
-    /// 它在三个点被清掉, 缺一不可:
+    /// 它在以下点被清掉, 缺一不可:
     ///   ① <see cref="MarkSeekIssued"/> —— 新 input 已起播并打上跳转看门狗, 之后由看门狗自带的
     ///      "同目标忽略"规则接手(见 SeekTo 开头的判定);
-    ///   ② <see cref="RestoreEndedOverlay"/> —— 重建失败退回"已播完"态, 还要能再点进度条;
-    ///   ③ <see cref="ResetForNewMedia"/> / <see cref="EnterReplayState"/> —— 换片与重播后必须清。
+    ///   ② <see cref="OnEnginePlaybackRestart"/> —— Flyleaf 等路径跳过 MarkSeekIssued 直接起播时,
+    ///      按 <see cref="BiliDesk.Helpers.SeekAfterEndedGuardPolicy.ShouldResetOnPlaybackRestart"/> 同步复位;
+    ///   ③ <see cref="RestoreEndedOverlay"/> —— 重建失败退回"已播完"态, 还要能再点进度条;
+    ///   ④ <see cref="ResetForNewMedia"/> / <see cref="EnterReplayState"/> —— 换片与重播后必须清;
+    ///   ⑤ <see cref="CommitSeek"/> —— 兜底防陈旧闸门: 新流稳定进入 Playing 且不在重建/待恢复窗口时自动清除。
     /// </summary>
     private bool _seekAfterEndedGuard;
 

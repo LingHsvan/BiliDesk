@@ -1747,11 +1747,26 @@ public partial class PlayerWindow : FluentWindow
         //
         // `_seekAfterEndedGuard` 挡住同一次点击的第二条路(ValueChanged + Thumb.DragCompleted):
         // 第一条已经重建过了, 第二条若再对刚起播的新 input 发一次 seek, 就会把它的解复用器打断
-        // (表现: 又要缓冲一次)。
+        // (表现: 又要缓冲一次)。若新流已稳定进入 Playing 且不在重建/待消费续播窗口, 则视作陈旧闸门自动清除。
         if (_seekAfterEndedGuard)
         {
-            WritePlayerDebug("[Seek] 播完后的跳转已处理过, 忽略重复触发的那条\n");
-            return;
+            var hasPendingResume = _resumeAfterSwitchMs > 0 || _resumeByStartTime;
+            var decision = SeekAfterEndedGuardPolicy.Evaluate(
+                guardActive: _seekAfterEndedGuard,
+                ended: _ended,
+                rebuildInFlight: _rebuildInFlight,
+                hasPendingResume: hasPendingResume,
+                isPlaying: EngineState == PlayerEngineState.Playing);
+            if (decision == SeekAfterEndedGuardDecision.BlockDuplicate)
+            {
+                WritePlayerDebug("[Seek] 播完后的跳转已处理过, 忽略重复触发的那条\n");
+                return;
+            }
+            if (decision == SeekAfterEndedGuardDecision.ClearStaleAndAllow)
+            {
+                _seekAfterEndedGuard = false;
+                WritePlayerDebug("[Seek] 新流已进入 Playing，清除陈旧的播完跳转闸门并放行\n");
+            }
         }
         if (_ended)
         {

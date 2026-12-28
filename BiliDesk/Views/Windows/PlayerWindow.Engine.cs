@@ -506,6 +506,22 @@ public partial class PlayerWindow
         var skipPostOpenSeek = resumeByStartTime && _engine is FlyleafPlayerEngine;
         var willResumeSeek = resumeTarget > 0 && !skipPostOpenSeek;
         if (!willResumeSeek) HideLoading();
+        if (SeekAfterEndedGuardPolicy.ShouldResetOnPlaybackRestart(
+                willResumeSeek, skipPostOpenSeek, _seekAfterEndedGuard, _ended))
+        {
+            // 跳过 MarkSeekIssued（或本次重启不再后置 seek）时必须同步复位播完后跳转闸门与瞬时基线，
+            // 避免 _seekAfterEndedGuard 永久滞留导致后续跳转全部被忽略。
+            _seekAfterEndedGuard = false;
+            _ended = false;
+            _anchorMs = -1;
+            _displayedMs = -1;
+            HideEndPage();
+        }
+        if (skipPostOpenSeek && resumeTarget > 0 && !_isSeeking)
+        {
+            // 先把进度条/时间文案对齐到 StartSeconds 目标位置，避免心跳接管前短暂回闪到 0。
+            ShowSeekTargetUi(resumeTarget);
+        }
         RestoreVideoAreaBackground();
         WritePlayerDebug(
             $"\n[Playing] eofBlack={_eofBlackActive} ended={_ended} " +
