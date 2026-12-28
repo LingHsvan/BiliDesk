@@ -1474,15 +1474,16 @@ public partial class PlayerWindow : FluentWindow
             FillAudioTrackMenu(_pendingAudioTrackId > 0 ? _pendingAudioTrackId : _currentAudioId);
             return;
         }
-        if (audioId == _currentAudioId)
+        var selectionAction = AudioTrackMenuPolicy.ResolveTrackSelectionAction(
+            audioId, _currentAudioId, _switchingAudioTrack);
+        if (selectionAction == AudioTrackMenuPolicy.AudioTrackSelectionAction.CancelPendingSwitch)
         {
-            if (_switchingAudioTrack)
-            {
-                CancelPendingAudioTrackSwitch();
-                FillAudioTrackMenu(_currentAudioId);
-            }
+            CancelPendingAudioTrackSwitch();
+            FillAudioTrackMenu(_currentAudioId);
             return;
         }
+        if (selectionAction == AudioTrackMenuPolicy.AudioTrackSelectionAction.NoOp)
+            return;
 
         // 仅在热切换阶段允许连点抢占：取消上一请求令牌并递增序号，底层复用 _hotSwitchCoordinator 抢占
         var prevCts = _audioSwitchCts;
@@ -1527,6 +1528,7 @@ public partial class PlayerWindow : FluentWindow
         var prevAudioCodecs = _currentAudioCodecs;
         var prevPreferredAudioId = _preferredAudioId;
         var committed = false;
+        var rebuildMutated = false;
         try
         {
             var hadPendingSeek = _pendingSeekMs >= 0;
@@ -1564,6 +1566,7 @@ public partial class PlayerWindow : FluentWindow
                 var proxyAudioUrl = audioUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
                     ? (TryRegisterPlayCacheUrl(audioUrl) ?? audioUrl)
                     : audioUrl;
+                var mediaEpoch = _mediaEpoch;
                 var hotSwitched = await _engine!.SwitchExternalAudioAsync(
                     proxyAudioUrl,
                     audioUrl,
@@ -1571,13 +1574,20 @@ public partial class PlayerWindow : FluentWindow
                     audioCodecs,
                     sampleRate: 0,
                     cancellationToken: requestCts.Token);
-                if (_closing || gen != _loadGen || _currentCid != cid ||
-                    requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
-                    return;
+                var samePlaybackContext = !_closing && gen == _loadGen && _currentCid == cid && mediaEpoch == _mediaEpoch;
+                var supersededOrCancelled = requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested;
+                var decision = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+                    hotSwitched,
+                    samePlaybackContext,
+                    requestSeq,
+                    _audioSwitchRequestSeq,
+                    _audioSwitchCommittedSeq,
+                    requestCts.IsCancellationRequested,
+                    hasNewerSwitchInFlight: _switchingAudioTrack);
 
-                if (hotSwitched)
+                if (decision.ShouldSyncCommittedTrack)
                 {
-                    committed = true;
+                    _audioSwitchCommittedSeq = Math.Max(_audioSwitchCommittedSeq, requestSeq);
                     _audioTrackSwitchGraceUntil = Environment.TickCount64 + 1_500;
                     _currentAudioId = targetAudioId;
                     _currentAudioCodecs = audioCodecs;
@@ -1586,12 +1596,22 @@ public partial class PlayerWindow : FluentWindow
                     _listenAudioUrl = audioUrl;
                     _audioIds.Clear();
                     _audioIds.AddRange(mergedAudioIds);
+                }
+
+                if (decision.ShouldRefreshUiNow)
+                {
                     FillAudioTrackMenu(targetAudioId);
                     UpdateAudioRouteStatusText();
                     UpdatePlayButton();
+                }
 
-                    if (actualAudioId > 0 && actualAudioId != audioId)
-                        Svc.Toast.Show($"所选音轨暂不可用，已切换为 {AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId)}");
+                if (decision.ShouldShowFallbackToast && actualAudioId > 0 && actualAudioId != audioId)
+                    Svc.Toast.Show($"所选音轨暂不可用，已切换为 {AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId)}");
+
+                if (decision.ShouldReturnImmediately)
+                {
+                    if (decision.ShouldSyncCommittedTrack && !supersededOrCancelled)
+                        committed = true;
                     return;
                 }
 
@@ -1610,7 +1630,12 @@ public partial class PlayerWindow : FluentWindow
 
             // 显式切轨始终保持音视频分离源：既避免命中不含音轨 id 的 ShortVideoCache，
             // 也确保杜比全景声(30250)等外挂音轨能正常进入三路音频路由。
+            prevAudioId = _currentAudioId;
+            prevAudioCodecs = _currentAudioCodecs;
+            prevPreferredAudioId = _preferredAudioId;
+            rebuildMutated = true;
             committed = true;
+            _audioSwitchCommittedSeq = Math.Max(_audioSwitchCommittedSeq, requestSeq);
             _currentAudioId = actualAudioId;
             _currentAudioCodecs = audioCodecs;
             _preferredAudioId = targetAudioId;
@@ -1643,16 +1668,19 @@ public partial class PlayerWindow : FluentWindow
                 PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs));
             UpdatePlayButton();
         }
-        catch (OperationCanceledException) when (requestCts.IsCancellationRequested || requestSeq != _audioSwitchRequestSeq)
+        catch (OperationCanceledException) when (requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
         {
             return;
         }
         catch (Exception ex)
         {
             if (_closing || gen != _loadGen || _currentCid != cid || requestSeq != _audioSwitchRequestSeq) return;
-            _currentAudioId = prevAudioId;
-            _currentAudioCodecs = prevAudioCodecs;
-            _preferredAudioId = prevPreferredAudioId;
+            if (rebuildMutated)
+            {
+                _currentAudioId = prevAudioId;
+                _currentAudioCodecs = prevAudioCodecs;
+                _preferredAudioId = prevPreferredAudioId;
+            }
             Svc.Toast.Show("切换音轨失败: " + ex.Message);
             FillAudioTrackMenu(_currentAudioId);
             HideLoading();

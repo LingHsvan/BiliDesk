@@ -203,4 +203,173 @@ public class AudioTrackMenuAndOverrideTests
         Assert.Equal(30232, ApiClient.SelectAudioCandidate(candidates, AudioTier.Aac132, null)!.Id);
         Assert.Equal(30250, ApiClient.SelectAudioCandidate(candidates, AudioTier.Dolby, null)!.Id);
     }
+
+    [Fact]
+    public void HotSwitchCompletion_CancelledWhileWorkerCommittedB_SyncsBAndAllowsSwitchingBackToA()
+    {
+        const int trackA = 30280;
+        const int trackB = 30250;
+        int currentAudioId = trackA;
+        int menuAudioId = trackA;
+        int requestSeq = 1;
+        int committedSeq = 0;
+        bool switching = true;
+
+        // 用户在 B (seq=1) 尚未回到 UI 线程前点回当前菜单显示的 A -> 触发取消
+        Assert.Equal(
+            AudioTrackMenuPolicy.AudioTrackSelectionAction.CancelPendingSwitch,
+            AudioTrackMenuPolicy.ResolveTrackSelectionAction(trackA, currentAudioId, switching));
+        requestSeq++; // CancelPendingAudioTrackSwitch()
+        switching = false;
+        menuAudioId = currentAudioId; // 重绘回 A
+
+        // 随后 B 的续体以 hotSwitched=true 回到 UI 线程，尽管 seq=1 != 2 且 token 已取消
+        var decision = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+            hotSwitched: true,
+            isSamePlaybackContext: true,
+            requestSeq: 1,
+            currentRequestSeq: requestSeq,
+            lastCommittedSeq: committedSeq,
+            isCancellationRequested: true,
+            hasNewerSwitchInFlight: switching);
+
+        Assert.True(decision.ShouldSyncCommittedTrack);
+        Assert.True(decision.ShouldRefreshUiNow);
+        Assert.False(decision.ShouldShowFallbackToast);
+        Assert.True(decision.ShouldReturnImmediately);
+
+        if (decision.ShouldSyncCommittedTrack)
+        {
+            committedSeq = Math.Max(committedSeq, 1);
+            currentAudioId = trackB;
+        }
+        if (decision.ShouldRefreshUiNow)
+            menuAudioId = trackB;
+
+        Assert.Equal(trackB, currentAudioId);
+        Assert.Equal(trackB, menuAudioId);
+
+        // 用户再次点击 A 时，不再被误判为 NoOp，而是正常发起回切
+        Assert.Equal(
+            AudioTrackMenuPolicy.AudioTrackSelectionAction.StartNewSwitch,
+            AudioTrackMenuPolicy.ResolveTrackSelectionAction(trackA, currentAudioId, switchingAudioTrack: false));
+        Assert.Equal(
+            AudioTrackMenuPolicy.AudioTrackSelectionAction.NoOp,
+            AudioTrackMenuPolicy.ResolveTrackSelectionAction(trackB, currentAudioId, switchingAudioTrack: false));
+    }
+
+    [Fact]
+    public void HotSwitchCompletion_PreemptedByC_SyncsBWithoutClobberingCInFlight_AndRecoversMenuToBIfCFails()
+    {
+        const int trackA = 30280;
+        const int trackB = 30250;
+        const int trackC = 30251;
+        int currentAudioId = trackA;
+        int menuAudioId = trackA;
+        int committedSeq = 0;
+
+        // 用户点击 B (seq=1) 后立即抢占点击 C (seq=2，进行中)
+        Assert.Equal(
+            AudioTrackMenuPolicy.AudioTrackSelectionAction.StartNewSwitch,
+            AudioTrackMenuPolicy.ResolveTrackSelectionAction(trackC, currentAudioId, switchingAudioTrack: true));
+        int currentRequestSeq = 2;
+        bool switching = true;
+
+        // B 已在工作线程提交完成，但 C 仍在进行中 -> 必须静默同步 _currentAudioId=B，保留 C 的进行中展示
+        var decisionB = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+            hotSwitched: true,
+            isSamePlaybackContext: true,
+            requestSeq: 1,
+            currentRequestSeq: currentRequestSeq,
+            lastCommittedSeq: committedSeq,
+            isCancellationRequested: true,
+            hasNewerSwitchInFlight: switching);
+
+        Assert.True(decisionB.ShouldSyncCommittedTrack);
+        Assert.False(decisionB.ShouldRefreshUiNow);
+        Assert.False(decisionB.ShouldShowFallbackToast);
+        Assert.True(decisionB.ShouldReturnImmediately);
+
+        committedSeq = Math.Max(committedSeq, 1);
+        currentAudioId = trackB;
+
+        // 随后 C 失败且未进入 rebuildMutated -> 以最新 _currentAudioId (B) 恢复菜单，不得回退到旧轨 A
+        switching = false;
+        menuAudioId = currentAudioId;
+        Assert.Equal(trackB, currentAudioId);
+        Assert.Equal(trackB, menuAudioId);
+        Assert.False(switching);
+    }
+
+    [Fact]
+    public void HotSwitchCompletion_CFailsBeforeBLatesContinuation_SyncsBAndRefreshesMenuImmediately()
+    {
+        // C (seq=2) 先快速失败把 _switchingAudioTrack 清为 false，随后 B (seq=1) 的已提交续体到达
+        var decision = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+            hotSwitched: true,
+            isSamePlaybackContext: true,
+            requestSeq: 1,
+            currentRequestSeq: 2,
+            lastCommittedSeq: 0,
+            isCancellationRequested: true,
+            hasNewerSwitchInFlight: false);
+
+        Assert.True(decision.ShouldSyncCommittedTrack);
+        Assert.True(decision.ShouldRefreshUiNow);
+        Assert.False(decision.ShouldShowFallbackToast);
+        Assert.True(decision.ShouldReturnImmediately);
+    }
+
+    [Fact]
+    public void HotSwitchCompletion_IgnoresStaleLateCommit_ContextMismatch_AndHandlesNotSwitchedBranches()
+    {
+        // 极端调度：C (seq=2) 已先提交后，迟到的 B (seq=1) 不得覆盖 C
+        var staleCommit = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+            hotSwitched: true,
+            isSamePlaybackContext: true,
+            requestSeq: 1,
+            currentRequestSeq: 2,
+            lastCommittedSeq: 2,
+            isCancellationRequested: true,
+            hasNewerSwitchInFlight: false);
+        Assert.False(staleCommit.ShouldSyncCommittedTrack);
+        Assert.False(staleCommit.ShouldRefreshUiNow);
+        Assert.True(staleCommit.ShouldReturnImmediately);
+
+        // 切集/关窗/新 mediaEpoch：直接丢弃
+        var contextMismatch = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+            hotSwitched: true,
+            isSamePlaybackContext: false,
+            requestSeq: 1,
+            currentRequestSeq: 1,
+            lastCommittedSeq: 0,
+            isCancellationRequested: false,
+            hasNewerSwitchInFlight: true);
+        Assert.False(contextMismatch.ShouldSyncCommittedTrack);
+        Assert.False(contextMismatch.ShouldRefreshUiNow);
+        Assert.True(contextMismatch.ShouldReturnImmediately);
+
+        // hotSwitched=false：当前有效请求允许继续回退完整重建；已取消请求立即返回
+        var activeFail = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+            hotSwitched: false,
+            isSamePlaybackContext: true,
+            requestSeq: 2,
+            currentRequestSeq: 2,
+            lastCommittedSeq: 1,
+            isCancellationRequested: false,
+            hasNewerSwitchInFlight: true);
+        Assert.False(activeFail.ShouldSyncCommittedTrack);
+        Assert.False(activeFail.ShouldReturnImmediately);
+
+        var cancelledFail = AudioTrackMenuPolicy.EvaluateHotSwitchCompletion(
+            hotSwitched: false,
+            isSamePlaybackContext: true,
+            requestSeq: 1,
+            currentRequestSeq: 2,
+            lastCommittedSeq: 0,
+            isCancellationRequested: true,
+            hasNewerSwitchInFlight: true);
+        Assert.False(cancelledFail.ShouldSyncCommittedTrack);
+        Assert.True(cancelledFail.ShouldReturnImmediately);
+    }
 }

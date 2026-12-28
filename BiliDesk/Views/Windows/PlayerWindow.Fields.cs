@@ -656,6 +656,7 @@ public partial class PlayerWindow : FluentWindow
     private bool _switchingAudioTrack;
     private bool _audioTrackRebuildInFlight;
     private int _audioSwitchRequestSeq;
+    private int _audioSwitchCommittedSeq;
     private int _pendingAudioTrackId;
     private CancellationTokenSource? _audioSwitchCts;
     private bool _fillingAudioTrackMenu;

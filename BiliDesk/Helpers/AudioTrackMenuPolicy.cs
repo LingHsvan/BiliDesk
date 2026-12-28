@@ -95,4 +95,72 @@ public static class AudioTrackMenuPolicy
     /// <summary>判断控制栏音轨按钮在当前片源与控制栏宽度档位下是否应显示。</summary>
     public static bool ShouldShowButton(bool isLive, bool isLocalPlayback, int audioTrackCount, bool controlBarCompact)
         => !isLive && !isLocalPlayback && audioTrackCount > 0 && !controlBarCompact;
+
+    /// <summary>点击音轨列表项后的处理动作。</summary>
+    public enum AudioTrackSelectionAction
+    {
+        NoOp,
+        CancelPendingSwitch,
+        StartNewSwitch,
+    }
+
+    /// <summary>根据目标轨、当前已提交轨与是否存在进行中切换，决定点击音轨后的动作。</summary>
+    public static AudioTrackSelectionAction ResolveTrackSelectionAction(
+        int selectedAudioId,
+        int currentAudioId,
+        bool switchingAudioTrack)
+    {
+        if (selectedAudioId == currentAudioId)
+            return switchingAudioTrack
+                ? AudioTrackSelectionAction.CancelPendingSwitch
+                : AudioTrackSelectionAction.NoOp;
+
+        return AudioTrackSelectionAction.StartNewSwitch;
+    }
+
+    /// <summary>热切换完成返回 UI 线程后的状态同步与界面刷新决策。</summary>
+    public readonly record struct HotSwitchCompletionDecision(
+        bool ShouldSyncCommittedTrack,
+        bool ShouldRefreshUiNow,
+        bool ShouldShowFallbackToast,
+        bool ShouldReturnImmediately);
+
+    /// <summary>
+    /// 评估 <c>SwitchExternalAudioAsync</c> 返回后是否需要同步已提交轨状态。
+    /// 若工作线程已提交 B 并返回 true，即使 UI 侧刚发生取消或并发新切换抢占，只要仍处于同一播放上下文且未被更新提交超越，
+    /// 必须先同步已提交轨元数据，避免 UI 与引擎永久失配。
+    /// </summary>
+    public static HotSwitchCompletionDecision EvaluateHotSwitchCompletion(
+        bool hotSwitched,
+        bool isSamePlaybackContext,
+        int requestSeq,
+        int currentRequestSeq,
+        int lastCommittedSeq,
+        bool isCancellationRequested,
+        bool hasNewerSwitchInFlight)
+    {
+        if (!isSamePlaybackContext)
+            return new HotSwitchCompletionDecision(false, false, false, ShouldReturnImmediately: true);
+
+        bool isSupersededOrCancelled = requestSeq != currentRequestSeq || isCancellationRequested;
+        if (hotSwitched)
+        {
+            if (requestSeq <= lastCommittedSeq)
+                return new HotSwitchCompletionDecision(false, false, false, ShouldReturnImmediately: true);
+
+            bool refreshUiNow = !isSupersededOrCancelled || !hasNewerSwitchInFlight;
+            bool showFallbackToast = !isSupersededOrCancelled;
+            return new HotSwitchCompletionDecision(
+                ShouldSyncCommittedTrack: true,
+                ShouldRefreshUiNow: refreshUiNow,
+                ShouldShowFallbackToast: showFallbackToast,
+                ShouldReturnImmediately: true);
+        }
+
+        return new HotSwitchCompletionDecision(
+            ShouldSyncCommittedTrack: false,
+            ShouldRefreshUiNow: false,
+            ShouldShowFallbackToast: false,
+            ShouldReturnImmediately: isSupersededOrCancelled);
+    }
 }

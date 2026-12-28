@@ -1475,7 +1475,7 @@ public partial class PlayerWindow : FluentWindow
         // UP 主粉丝/获赞代次: 与头像同一类, 换片源时 +1, 挡掉慢到的 card 响应。
         nameof(_upStatsGen),
         // 界面交互态
-        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_audioTrackRebuildInFlight), nameof(_audioSwitchRequestSeq), nameof(_pendingAudioTrackId), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
+        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_audioTrackRebuildInFlight), nameof(_audioSwitchRequestSeq), nameof(_audioSwitchCommittedSeq), nameof(_pendingAudioTrackId), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
         nameof(_commentsLoaded), nameof(_postingComment), nameof(_longPressFired),
         // 长按快进的状态与 _longPressFired 同类(都是"这一次手势"的瞬时态): 换片必须复位。
         // _rateBeforeFastForward 也登记在这里 —— 它决定"松手恢复到几倍速",
