@@ -88,17 +88,24 @@ public class Iec61937Eac3PacketizerTests
         var pkt = new Iec61937Eac3Packetizer();
         Iec61937BurstFrame burst = default;
 
-        for (int i = 0; i < expectedCount - 1; i++)
+        for (int i = 0; i < expectedCount; i++)
         {
             var part = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: numblkscod, strmtyp: 0, length: 10, seed: (byte)i);
             Assert.False(pkt.PushPacket(part, ptsTicks: 1000 + i * 100, out burst));
         }
+        Assert.Equal(10 * expectedCount, pkt.BufferedBytes);
 
-        var last = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: numblkscod, strmtyp: 0, length: 10, seed: 0x50);
-        Assert.True(pkt.PushPacket(last, ptsTicks: 9999, out burst));
+        // E-AC-3 (bsid > 10) 默认等待下一独立帧到达再输出上一组，保留尾随附属子流
+        var nextGroup = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: numblkscod, strmtyp: 0, length: 10, seed: 0x50);
+        Assert.True(pkt.PushPacket(nextGroup, ptsTicks: 9999, out burst));
         Assert.Equal(10 * expectedCount, burst.PayloadBytes);
-        Assert.Equal(expectedCount == 1 ? 9999 : 1000, burst.PtsTicks);
+        Assert.Equal(1000, burst.PtsTicks);
         Assert.Equal(24_576, burst.Data.Length);
+        Assert.Equal(10, pkt.BufferedBytes);
+
+        Assert.True(pkt.TryFlush(out var tail));
+        Assert.Equal(10, tail.PayloadBytes);
+        Assert.Equal(9999, tail.PtsTicks);
         Assert.Equal(0, pkt.BufferedBytes);
     }
 
@@ -109,25 +116,38 @@ public class Iec61937Eac3PacketizerTests
         var indep1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 2, strmtyp: 0, length: 12); // repeat=2
         var dep1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 2, strmtyp: 1, length: 8);
         var indep2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 2, strmtyp: 0, length: 12);
+        var dep2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 2, strmtyp: 1, length: 8);
+        var indep3 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 2, strmtyp: 0, length: 12);
 
         Assert.False(pkt.PushPacket(indep1, ptsTicks: 500, out _));
         Assert.False(pkt.PushPacket(dep1, ptsTicks: 500, out _));
-        Assert.True(pkt.PushPacket(indep2, ptsTicks: 600, out var burst));
-        Assert.Equal(32, burst.PayloadBytes);
+        Assert.False(pkt.PushPacket(indep2, ptsTicks: 600, out _));
+        Assert.False(pkt.PushPacket(dep2, ptsTicks: 600, out _));
+        Assert.True(pkt.PushPacket(indep3, ptsTicks: 700, out var burst));
+        Assert.Equal(40, burst.PayloadBytes);
         Assert.Equal(500, burst.PtsTicks);
+
+        Assert.True(pkt.TryFlush(out var tail));
+        Assert.Equal(12, tail.PayloadBytes);
+        Assert.Equal(700, tail.PtsTicks);
     }
 
     [Fact]
-    public void LegacyBsidOrFscod3_EmitsImmediatelyWithoutAggregation()
+    public void LegacyBsidOrFscod3_StandardAc3EmitsImmediately_WhileEac3DefersToBoundary()
     {
         var pkt = new Iec61937Eac3Packetizer();
         var ac3 = MakeEac3Frame(bsid: 8, fscod: 0, numblkscod: 0, strmtyp: 0, length: 16);
         Assert.True(pkt.PushPacket(ac3, ptsTicks: 100, out var burst1));
         Assert.Equal(16, burst1.PayloadBytes);
+        Assert.Equal(0, pkt.BufferedBytes);
 
+        // E-AC-3 (bsid > 10) fscod=3 同样 targetRepeat=1，但启用边界延迟以保留可能紧随的附属子流
         var fscod3 = MakeEac3Frame(bsid: 16, fscod: 3, numblkscod: 0, strmtyp: 0, length: 14);
-        Assert.True(pkt.PushPacket(fscod3, ptsTicks: 200, out var burst2));
+        Assert.False(pkt.PushPacket(fscod3, ptsTicks: 200, out _));
+        Assert.Equal(14, pkt.BufferedBytes);
+        Assert.True(pkt.TryFlush(out var burst2));
         Assert.Equal(14, burst2.PayloadBytes);
+        Assert.Equal(200, burst2.PtsTicks);
     }
 
     [Fact]
@@ -186,7 +206,7 @@ public class Iec61937Eac3PacketizerTests
     }
 
     [Fact]
-    public void TrailingDependentSubstream_SwitchesToDeferredFlush_WithoutPrependingToNextFrame()
+    public void TrailingDependentSubstream_IsPreservedInInitialGroup_AndDrainedOnTryFlush()
     {
         var pkt = new Iec61937Eac3Packetizer();
         var indep1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x10);
@@ -195,20 +215,24 @@ public class Iec61937Eac3PacketizerTests
         var dep2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 1, length: 8, seed: 0x40);
         var indep3 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x50);
 
-        // 首帧独立输出，随后孤立尾随 dep1 触发延迟模式且不得拼入 indep2 头部
-        Assert.True(pkt.PushPacket(indep1, ptsTicks: 100, out var b1));
-        Assert.Equal(12, b1.PayloadBytes);
-
+        // 起播首组 E-AC-3 (bsid > 10) 默认等待下一独立帧，首个 Atmos 附属子流 dep1 完整并入首个 burst
+        Assert.False(pkt.PushPacket(indep1, ptsTicks: 100, out _));
         Assert.False(pkt.PushPacket(dep1, ptsTicks: 100, out _));
-        Assert.Equal(0, pkt.BufferedBytes);
+        Assert.Equal(20, pkt.BufferedBytes);
 
-        // 延迟模式下 indep2 + dep2 须合并为一组，并在 indep3 到达时输出
-        Assert.False(pkt.PushPacket(indep2, ptsTicks: 200, out _));
+        // indep2 到达时输出 indep1 + dep1
+        Assert.True(pkt.PushPacket(indep2, ptsTicks: 200, out var b1));
+        Assert.Equal(20, b1.PayloadBytes);
+        Assert.Equal(100, b1.PtsTicks);
+        Assert.Equal(indep1[1], b1.Data[8]);
+        Assert.Equal(indep1[0], b1.Data[9]);
+        Assert.Equal(dep1[1], b1.Data[8 + 12]);
+        Assert.Equal(dep1[0], b1.Data[9 + 12]);
+
         Assert.False(pkt.PushPacket(dep2, ptsTicks: 200, out _));
         Assert.True(pkt.PushPacket(indep3, ptsTicks: 300, out var b2));
         Assert.Equal(20, b2.PayloadBytes);
         Assert.Equal(200, b2.PtsTicks);
-        // 验证 b2 载荷首字节来自 indep2 (0x0B, 0x77 swap -> 0x77, 0x0B)，字节 2/3 来自 indep2 而非 dep1
         Assert.Equal(indep2[1], b2.Data[8]);
         Assert.Equal(indep2[0], b2.Data[9]);
         Assert.Equal(indep2[3], b2.Data[10]);
@@ -218,6 +242,46 @@ public class Iec61937Eac3PacketizerTests
         Assert.True(pkt.TryFlush(out var b3));
         Assert.Equal(12, b3.PayloadBytes);
         Assert.Equal(300, b3.PtsTicks);
+        Assert.False(pkt.TryFlush(out _));
+    }
+
+    [Fact]
+    public void Reset_PreservesFirstPostSeekDependentSubstream_AndDropsOrphanLeadingDependent()
+    {
+        var pkt = new Iec61937Eac3Packetizer();
+        var stale = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x01);
+        Assert.False(pkt.PushPacket(stale, ptsTicks: 10, out _));
+
+        pkt.Reset();
+        Assert.Equal(0, pkt.BufferedBytes);
+
+        // Seek 后首个到达的若是孤立附属子流，仍必须丢弃且绝不拼入下一独立帧头部
+        var orphanDep = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 1, length: 8, seed: 0x11);
+        Assert.False(pkt.PushPacket(orphanDep, ptsTicks: 5000, out _));
+        Assert.Equal(0, pkt.BufferedBytes);
+
+        // Seek 后首组独立帧 + Atmos 附属子流必须完整并入同一个 burst（零丢弃）
+        var seekIndep1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x22);
+        var seekDep1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 1, length: 8, seed: 0x33);
+        var seekIndep2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12, seed: 0x44);
+        var seekDep2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 1, length: 8, seed: 0x55);
+
+        Assert.False(pkt.PushPacket(seekIndep1, ptsTicks: 5100, out _));
+        Assert.False(pkt.PushPacket(seekDep1, ptsTicks: 5100, out _));
+        Assert.True(pkt.PushPacket(seekIndep2, ptsTicks: 5200, out var firstAfterSeek));
+        Assert.Equal(20, firstAfterSeek.PayloadBytes);
+        Assert.Equal(5100, firstAfterSeek.PtsTicks);
+        Assert.Equal(seekIndep1[1], firstAfterSeek.Data[8]);
+        Assert.Equal(seekIndep1[0], firstAfterSeek.Data[9]);
+        Assert.Equal(seekIndep1[3], firstAfterSeek.Data[10]);
+        Assert.Equal(seekIndep1[2], firstAfterSeek.Data[11]);
+        Assert.Equal(seekDep1[1], firstAfterSeek.Data[8 + 12]);
+        Assert.Equal(seekDep1[0], firstAfterSeek.Data[9 + 12]);
+
+        Assert.False(pkt.PushPacket(seekDep2, ptsTicks: 5200, out _));
+        Assert.True(pkt.TryFlush(out var tailAfterSeek));
+        Assert.Equal(20, tailAfterSeek.PayloadBytes);
+        Assert.Equal(5200, tailAfterSeek.PtsTicks);
         Assert.False(pkt.TryFlush(out _));
     }
 }

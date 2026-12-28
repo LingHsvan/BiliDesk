@@ -135,6 +135,7 @@ public sealed class Iec61937Eac3Packetizer
     {
         _burstPtsTicks = ptsTicks;
         _independentFrames = 0;
+        _deferUntilNextIndependent = bsid > 10;
         if (bsid > 10 && fscod != 3)
         {
             int numblkscod = (data[4] & 0x30) >> 4;

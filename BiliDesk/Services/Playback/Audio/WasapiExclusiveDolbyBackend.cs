@@ -205,6 +205,36 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
     }
 
+    /// <summary>在音频流到达末尾时排空封包器中残留的最后一组完整 E-AC-3 数据并入队输出。</summary>
+    public bool FlushEndOfStream()
+    {
+        if (_disposed || !_running)
+            return false;
+
+        lock (_packetGate)
+        {
+            if (_disposed || !_running)
+                return false;
+
+            if (!_packetizer.TryFlush(out var tailBurst))
+                return false;
+
+            if (!_anchored && tailBurst.PtsTicks >= 0)
+            {
+                _anchored = true;
+                _clock?.ResetAnchor(tailBurst.PtsTicks);
+            }
+
+            lock (_queueGate)
+            {
+                _queue.Enqueue(tailBurst);
+                if (_queue.Count >= MaxQueuedBursts)
+                    _queueHasSpace.Reset();
+            }
+            return true;
+        }
+    }
+
     public Task<bool> StartAsync(AudioRouteRequest request, CancellationToken cancellationToken = default)
     {
         if (_disposed || cancellationToken.IsCancellationRequested) return Task.FromResult(false);

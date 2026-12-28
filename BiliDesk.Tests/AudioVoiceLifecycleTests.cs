@@ -270,4 +270,152 @@ public class AudioVoiceLifecycleTests
         Assert.Empty(FlyleafPlayerEngine.ResolveEffectiveNativeTrackIds(Array.Empty<int>(), true, true, 0));
         Assert.Equal([2], FlyleafPlayerEngine.ResolveEffectiveNativeTrackIds([2], false, true, 0));
     }
+
+    [Fact]
+    public void InitializationFailure_LatchesSameDeviceAndFormat_AndSkipsRepeatedDecoderRecovery()
+    {
+        var lifecycle = new AudioVoiceLifecycle();
+        int fullRebuildCalls = 0;
+
+        Assert.Throws<InvalidOperationException>(() =>
+            lifecycle.Initialize(
+                isOpened: true,
+                fromFormatChanged: false,
+                decoderActive: true,
+                targetFormat: Aac48kFloat,
+                requestedDeviceId: "dev-a",
+                forceFullRebuild: false,
+                onReuseAll: () => { },
+                onRecreateSourceVoice: _ => { },
+                onFullRebuild: (_, _) =>
+                {
+                    fullRebuildCalls++;
+                    throw new InvalidOperationException("no audio device");
+                }));
+
+        Assert.False(lifecycle.IsDeviceReady);
+        Assert.True(lifecycle.HasFailedInitialization);
+        Assert.Equal("dev-a", lifecycle.FailedDeviceId);
+        Assert.Equal(Aac48kFloat, lifecycle.FailedFormat);
+        Assert.Equal(1, fullRebuildCalls);
+        Assert.True(lifecycle.IsInitializationFailedFor("DEV-A", Aac48kFloat));
+        Assert.False(lifecycle.IsInitializationFailedFor("dev-b", Aac48kFloat));
+        Assert.False(lifecycle.IsInitializationFailedFor("dev-a", HiRes96kPcm));
+
+        // 连续逐帧调用 EnsureInitializedFromDecoder：命中相同 (deviceId, format) 必须跳过，不再重试
+        for (int i = 0; i < 5; i++)
+        {
+            var plan = lifecycle.EnsureInitializedFromDecoder(
+                isOpened: true,
+                enabled: true,
+                decoderActive: true,
+                decoderFormat: Aac48kFloat,
+                requestedDeviceId: "dev-a",
+                onReuseAll: () => { },
+                onRecreateSourceVoice: _ => { },
+                onFullRebuild: (_, _) => fullRebuildCalls++);
+            Assert.Equal(AudioVoiceInitPlan.Skip, plan);
+        }
+        Assert.Equal(1, fullRebuildCalls);
+
+        // 1) 切换设备后恢复可初始化并清除失败锁存
+        var recoveredByDevice = lifecycle.EnsureInitializedFromDecoder(
+            isOpened: true,
+            enabled: true,
+            decoderActive: true,
+            decoderFormat: Aac48kFloat,
+            requestedDeviceId: "dev-b",
+            onReuseAll: () => { },
+            onRecreateSourceVoice: _ => { },
+            onFullRebuild: (_, _) => fullRebuildCalls++);
+        Assert.Equal(AudioVoiceInitPlan.FullRebuild, recoveredByDevice);
+        Assert.False(lifecycle.HasFailedInitialization);
+        Assert.True(lifecycle.IsDeviceReady);
+        Assert.Equal(2, fullRebuildCalls);
+    }
+
+    [Fact]
+    public void InitializationFailure_OnRecreateFallback_RecoversOnFormatChangeClearOrReset()
+    {
+        var lifecycle = new AudioVoiceLifecycle();
+        int fullRebuildCalls = 0;
+        int recreateCalls = 0;
+
+        // 先以 dev-a / 48k 建立活动引擎
+        lifecycle.Initialize(
+            isOpened: true,
+            fromFormatChanged: true,
+            decoderActive: true,
+            targetFormat: Aac48kFloat,
+            requestedDeviceId: "dev-a",
+            forceFullRebuild: false,
+            onReuseAll: () => { },
+            onRecreateSourceVoice: _ => { },
+            onFullRebuild: (_, _) => fullRebuildCalls++);
+        Assert.Equal(1, fullRebuildCalls);
+
+        // 切换至 96k：RecreateSourceVoice 与回退 FullRebuild 均失败 -> 锁存 dev-a / 96k
+        Assert.Throws<InvalidOperationException>(() =>
+            lifecycle.Initialize(
+                isOpened: true,
+                fromFormatChanged: true,
+                decoderActive: true,
+                targetFormat: HiRes96kPcm,
+                requestedDeviceId: "dev-a",
+                forceFullRebuild: false,
+                onReuseAll: () => { },
+                onRecreateSourceVoice: _ =>
+                {
+                    recreateCalls++;
+                    throw new InvalidOperationException("recreate failed");
+                },
+                onFullRebuild: (_, _) =>
+                {
+                    fullRebuildCalls++;
+                    throw new InvalidOperationException("rebuild failed");
+                }));
+        Assert.Equal(1, recreateCalls);
+        Assert.Equal(2, fullRebuildCalls);
+        Assert.False(lifecycle.IsDeviceReady);
+        Assert.True(lifecycle.HasFailedInitialization);
+        Assert.Equal("dev-a", lifecycle.FailedDeviceId);
+        Assert.Equal(HiRes96kPcm, lifecycle.FailedFormat);
+
+        // 相同设备与格式被锁存跳过
+        Assert.Equal(
+            AudioVoiceInitPlan.Skip,
+            lifecycle.EnsureInitializedFromDecoder(true, true, true, HiRes96kPcm, "dev-a", () => { }, _ => { }, (_, _) => fullRebuildCalls++));
+        Assert.Equal(2, fullRebuildCalls);
+
+        // 切换音轨格式 (48k != 96k) 恢复可初始化
+        Assert.Equal(
+            AudioVoiceInitPlan.FullRebuild,
+            lifecycle.EnsureInitializedFromDecoder(true, true, true, Aac48kFloat, "dev-a", () => { }, _ => { }, (_, _) => fullRebuildCalls++));
+        Assert.Equal(3, fullRebuildCalls);
+        Assert.False(lifecycle.HasFailedInitialization);
+
+        // 再次失败后显式 ClearFailureLatch 恢复
+        Assert.Throws<InvalidOperationException>(() =>
+            lifecycle.Initialize(true, true, true, Aac48kFloat, "dev-a", true, () => { }, _ => { }, (_, _) => throw new InvalidOperationException("boom")));
+        Assert.True(lifecycle.HasFailedInitialization);
+        lifecycle.ClearFailureLatch();
+        Assert.False(lifecycle.HasFailedInitialization);
+        Assert.Equal(
+            AudioVoiceInitPlan.FullRebuild,
+            lifecycle.EnsureInitializedFromDecoder(true, true, true, Aac48kFloat, "dev-a", () => { }, _ => { }, (_, _) => fullRebuildCalls++));
+        Assert.Equal(4, fullRebuildCalls);
+
+        // 再次失败后 Reset 清除活动态与失败锁存
+        Assert.Throws<InvalidOperationException>(() =>
+            lifecycle.Initialize(true, true, true, HiRes96kPcm, "dev-a", true, () => { }, _ => { }, (_, _) => throw new InvalidOperationException("boom2")));
+        Assert.True(lifecycle.HasFailedInitialization);
+        lifecycle.Reset();
+        Assert.False(lifecycle.HasFailedInitialization);
+        Assert.Equal(string.Empty, lifecycle.FailedDeviceId);
+        Assert.Equal(default, lifecycle.FailedFormat);
+        Assert.Equal(
+            AudioVoiceInitPlan.FullRebuild,
+            lifecycle.EnsureInitializedFromDecoder(true, true, true, HiRes96kPcm, "dev-a", () => { }, _ => { }, (_, _) => fullRebuildCalls++));
+        Assert.Equal(5, fullRebuildCalls);
+    }
 }

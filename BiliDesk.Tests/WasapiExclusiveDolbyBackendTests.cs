@@ -56,7 +56,8 @@ public class WasapiExclusiveDolbyBackendTests
         using var backend = new WasapiExclusiveDolbyBackend();
         backend.EnableTestSession(48_000);
 
-        for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+        // E-AC-3 (bsid > 10) 保留 1 组边界缓存，推入 QueueCapacity + 1 个包使队列恰好入满 QueueCapacity 个 burst
+        for (ushort i = 0; i <= WasapiExclusiveDolbyBackend.QueueCapacity; i++)
         {
             var pkt = MakeEac3SingleBurstPacket(i, ptsTicks: i * 320_000L);
             Assert.True(backend.OnRawAudioPacket(in pkt));
@@ -81,8 +82,8 @@ public class WasapiExclusiveDolbyBackendTests
 
         Assert.True(await waitTask.WaitAsync(TimeSpan.FromSeconds(2)));
 
-        // 再压入第 65 帧，全部剩余 64 帧须严格按 FIFO 顺序输出 (seq 1..64)
-        var extra = MakeEac3SingleBurstPacket((ushort)WasapiExclusiveDolbyBackend.QueueCapacity, ptsTicks: 64 * 320_000L);
+        // 再压入第 66 帧，将缓存中的 seq=64 冲入队列，全部剩余 64 帧须严格按 FIFO 顺序输出 (seq 1..64)
+        var extra = MakeEac3SingleBurstPacket((ushort)(WasapiExclusiveDolbyBackend.QueueCapacity + 1), ptsTicks: 65 * 320_000L);
         Assert.True(backend.OnRawAudioPacket(in extra));
         Assert.Equal(WasapiExclusiveDolbyBackend.QueueCapacity, backend.QueuedBurstCount);
 
@@ -101,7 +102,7 @@ public class WasapiExclusiveDolbyBackendTests
         using (var backend = new WasapiExclusiveDolbyBackend())
         {
             backend.EnableTestSession(48_000);
-            for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+            for (ushort i = 0; i <= WasapiExclusiveDolbyBackend.QueueCapacity; i++)
             {
                 var pkt = MakeEac3SingleBurstPacket(i);
                 Assert.True(backend.OnRawAudioPacket(in pkt));
@@ -118,7 +119,7 @@ public class WasapiExclusiveDolbyBackendTests
         using (var backend = new WasapiExclusiveDolbyBackend())
         {
             backend.EnableTestSession(48_000);
-            for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+            for (ushort i = 0; i <= WasapiExclusiveDolbyBackend.QueueCapacity; i++)
             {
                 var pkt = MakeEac3SingleBurstPacket(i);
                 Assert.True(backend.OnRawAudioPacket(in pkt));
@@ -134,7 +135,7 @@ public class WasapiExclusiveDolbyBackendTests
         using (var backend = new WasapiExclusiveDolbyBackend())
         {
             backend.EnableTestSession(48_000);
-            for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+            for (ushort i = 0; i <= WasapiExclusiveDolbyBackend.QueueCapacity; i++)
             {
                 var pkt = MakeEac3SingleBurstPacket(i);
                 Assert.True(backend.OnRawAudioPacket(in pkt));
@@ -287,7 +288,7 @@ public class WasapiExclusiveDolbyBackendTests
         using var backend = new WasapiExclusiveDolbyBackend();
         backend.EnableTestSession(48_000);
 
-        for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+        for (ushort i = 0; i <= WasapiExclusiveDolbyBackend.QueueCapacity; i++)
         {
             var pkt = MakeEac3SingleBurstPacket(i, ptsTicks: i * 320_000L);
             Assert.True(backend.OnRawAudioPacket(in pkt));
@@ -493,9 +494,11 @@ public class WasapiExclusiveDolbyBackendTests
         Assert.True(clock.IsDiscontinuous);
         Assert.Equal(500_000_000L, clock.GetPositionTicks());
 
-        // 首包到达完成正式锚定后，不得再被 ReanchorClockIfUnanchored 覆盖
+        // 首组到达并在下一独立帧推进完成正式锚定后，不得再被 ReanchorClockIfUnanchored 覆盖
         var firstPkt = MakeEac3SingleBurstPacket(1, ptsTicks: 502_000_000L);
+        var secondPkt = MakeEac3SingleBurstPacket(2, ptsTicks: 505_000_000L);
         Assert.True(backend.OnRawAudioPacket(in firstPkt));
+        Assert.True(backend.OnRawAudioPacket(in secondPkt));
         clock.IsDiscontinuous = false;
         Assert.Equal(502_000_000L, clock.GetPositionTicks());
 
@@ -512,5 +515,56 @@ public class WasapiExclusiveDolbyBackendTests
         // Dispose 后拒绝
         backend.Dispose();
         Assert.False(backend.ReanchorClockIfUnanchored(10.0));
+    }
+
+    [Fact]
+    public void FlushEndOfStream_DrainsLastEac3GroupWithDependentSubstream_AndAnchorsAndIsIdempotent()
+    {
+        var clockSource = new FakeWasapiClockSource { PositionBytes = 0 };
+        var clock = new WasapiExclusiveAudioClock(clockSource, () => 0, deferHwOrigin: true) { IsActive = true };
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock);
+
+        var indepData = new byte[] { 0x0B, 0x77, 0x00, 0x00, 0x30, 0x80, 0x12, 0x34 };
+        var depData = new byte[] { 0x0B, 0x77, 0x40, 0x00, 0x30, 0x80 };
+        var indepPkt = new RawAudioPacket(indepData, 10_000_000L, 10_000_000L, 320_000, 10_000_000L, 1, 10_000_000, AVCodecID.Eac3, 48_000, 6);
+        var depPkt = new RawAudioPacket(depData, 10_000_000L, 10_000_000L, 0, 10_000_000L, 1, 10_000_000, AVCodecID.Eac3, 48_000, 6);
+
+        Assert.True(backend.OnRawAudioPacket(in indepPkt));
+        Assert.True(backend.OnRawAudioPacket(in depPkt));
+        Assert.Equal(0, backend.QueuedBurstCount);
+
+        // 流尾排空应将 indep + dep 完整尾组入队并完成时钟锚定
+        Assert.True(backend.FlushEndOfStream());
+        Assert.Equal(1, backend.QueuedBurstCount);
+        Assert.Equal(10_000_000L, clock.GetPositionTicks());
+
+        var outBuf = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
+        backend.RenderIntoBufferForTest(outBuf);
+        Assert.Equal((ushort)(indepData.Length + depData.Length), BinaryPrimitives.ReadUInt16LittleEndian(outBuf.AsSpan(6, 2)));
+        Assert.Equal(indepData[1], outBuf[Iec61937Eac3Packetizer.BurstHeaderSize]);
+        Assert.Equal(indepData[0], outBuf[Iec61937Eac3Packetizer.BurstHeaderSize + 1]);
+        Assert.Equal(depData[3], outBuf[Iec61937Eac3Packetizer.BurstHeaderSize + indepData.Length + 2]);
+        Assert.Equal(depData[2], outBuf[Iec61937Eac3Packetizer.BurstHeaderSize + indepData.Length + 3]);
+
+        // 幂等：再次调用返回 false
+        Assert.False(backend.FlushEndOfStream());
+
+        // 队列恰好剩 1 槽位时 FlushEndOfStream 入队需同步关闭背压信号
+        for (ushort i = 0; i < WasapiExclusiveDolbyBackend.QueueCapacity; i++)
+        {
+            var pkt = MakeEac3SingleBurstPacket(i, ptsTicks: (i + 2) * 320_000L);
+            Assert.True(backend.OnRawAudioPacket(in pkt));
+        }
+        Assert.Equal(WasapiExclusiveDolbyBackend.QueueCapacity - 1, backend.QueuedBurstCount);
+        Assert.True(backend.HasQueueSpaceForTest);
+        Assert.True(backend.FlushEndOfStream());
+        Assert.Equal(WasapiExclusiveDolbyBackend.QueueCapacity, backend.QueuedBurstCount);
+        Assert.False(backend.HasQueueSpaceForTest);
+
+        backend.Stop();
+        Assert.False(backend.FlushEndOfStream());
+        backend.Dispose();
+        Assert.False(backend.FlushEndOfStream());
     }
 }
