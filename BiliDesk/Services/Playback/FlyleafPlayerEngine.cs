@@ -974,7 +974,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     internal void SetRawAudioPacketTap(
         RawAudioPacketTap? tap,
         Action? onFlushed = null,
-        Func<CancellationToken, bool>? backpressureWait = null)
+        Func<CancellationToken, bool>? backpressureWait = null,
+        Action? onEndOfStream = null)
     {
         _player.AudioDecoder.RawPacketTap = tap;
         _player.AudioDecoder.RawPacketBackpressureWait = backpressureWait;
@@ -988,8 +989,19 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             _rawPacketFlushedHandler = onFlushed;
             _player.AudioDecoder.RawPacketFlushed += onFlushed;
         }
+        if (_rawPacketEndOfStreamHandler != null)
+        {
+            _player.AudioDecoder.RawPacketEndOfStream -= _rawPacketEndOfStreamHandler;
+            _rawPacketEndOfStreamHandler = null;
+        }
+        if (onEndOfStream != null)
+        {
+            _rawPacketEndOfStreamHandler = onEndOfStream;
+            _player.AudioDecoder.RawPacketEndOfStream += onEndOfStream;
+        }
     }
     private Action? _rawPacketFlushedHandler;
+    private Action? _rawPacketEndOfStreamHandler;
 
     private sealed class ExternalAudioClockAdapter(IAudioClock inner) : IExternalAudioClock
     {
@@ -1248,7 +1260,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         }
 
         if (attachRawTap && backend is WasapiExclusiveDolbyBackend wasapi)
-            SetRawAudioPacketTap(wasapi.OnRawAudioPacket, wasapi.OnRawAudioFlushed, wasapi.WaitForQueueCapacity);
+            SetRawAudioPacketTap(
+                wasapi.OnRawAudioPacket,
+                wasapi.OnRawAudioFlushed,
+                wasapi.WaitForQueueCapacity,
+                () => wasapi.FlushEndOfStream());
         _player.ExternalClockResyncHandler = routeKind == AudioRouteKind.WinRtDolbyAtmos
             ? HandleExternalClockResyncRequest
             : null;
@@ -3198,6 +3214,24 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             });
     }
 
+    internal static void FinalizeProbeFallbackWinRtCommit(
+        bool shouldResumePlayback,
+        Action pauseWinRt,
+        Action applyAudioSettings,
+        Action clearProbePauseTracker,
+        Action enableResumeExternalOnBufferingComplete,
+        Action playPlayer)
+    {
+        pauseWinRt();
+        applyAudioSettings();
+        if (shouldResumePlayback)
+        {
+            clearProbePauseTracker();
+            enableResumeExternalOnBufferingComplete();
+            playPlayer();
+        }
+    }
+
     private bool SwitchExternalAudioWithPassthroughProbe(
         PlaybackMediaSource newSource,
         PlaybackLoadOptions options,
@@ -3404,23 +3438,24 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                                 commitMute = _mute;
                                 commitSpeed = double.IsFinite(_desiredSpeed) && _desiredSpeed > 0 ? _desiredSpeed : 1.0;
                             }
-                            winrt.SetVolume(commitVolume);
-                            winrt.SetMute(commitMute);
-                            winrt.SetPlaybackRate(commitSpeed);
-                            _player.Speed = commitSpeed;
-                            RefreshAudioTrackIds();
                             var (extRouteName, extBadge) = ResolveAudioRouteState(AudioRouteKind.WinRtDolbyAtmos, decision);
-                            SetAudioRouteState(extRouteName, extBadge);
-                            if (wasPlaying && !_seekCoordinator.UserPaused && CanRollbackCancelledSwitch(version, ticket.Version))
-                            {
-                                _probePauseTracker.Clear();
-                                _seekCoordinator.SetResumeExternalOnBufferingComplete(true);
-                                _player.Play();
-                            }
-                            else
-                            {
-                                winrt.Pause();
-                            }
+                            FinalizeProbeFallbackWinRtCommit(
+                                shouldResumePlayback: wasPlaying && !_seekCoordinator.UserPaused && CanRollbackCancelledSwitch(version, ticket.Version),
+                                pauseWinRt: () => winrt.Pause(),
+                                applyAudioSettings: () =>
+                                {
+                                    winrt.SetVolume(commitVolume);
+                                    winrt.SetMute(commitMute);
+                                    winrt.SetPlaybackRate(commitSpeed);
+                                    _player.Speed = commitSpeed;
+                                    _player.Audio.Volume = (int)Math.Clamp(Math.Round(commitVolume), 0, 100);
+                                    _player.Audio.Mute = commitMute;
+                                    RefreshAudioTrackIds();
+                                    SetAudioRouteState(extRouteName, extBadge);
+                                },
+                                clearProbePauseTracker: () => _probePauseTracker.Clear(),
+                                enableResumeExternalOnBufferingComplete: () => _seekCoordinator.SetResumeExternalOnBufferingComplete(true),
+                                playPlayer: () => _player.Play());
                             return true;
                         }
                     }

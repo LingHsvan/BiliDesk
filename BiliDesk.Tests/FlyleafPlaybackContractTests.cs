@@ -1077,4 +1077,47 @@ public class FlyleafPlaybackContractTests
         Assert.NotNull(failLastError);
         Assert.Equal(1, failAttempts);
     }
+
+    [Fact]
+    public void FinalizeProbeFallbackWinRtCommit_PausesWinRtBeforeUnmuteAndPlayerPlay()
+    {
+        var resumeSteps = new System.Collections.Generic.List<string>();
+        FlyleafPlayerEngine.FinalizeProbeFallbackWinRtCommit(
+            shouldResumePlayback: true,
+            pauseWinRt: () => resumeSteps.Add("pause-winrt"),
+            applyAudioSettings: () => resumeSteps.Add("apply-settings"),
+            clearProbePauseTracker: () => resumeSteps.Add("clear-probe-tracker"),
+            enableResumeExternalOnBufferingComplete: () => resumeSteps.Add("set-resume-on-buffering"),
+            playPlayer: () => resumeSteps.Add("player-play"));
+        Assert.Equal(
+            ["pause-winrt", "apply-settings", "clear-probe-tracker", "set-resume-on-buffering", "player-play"],
+            resumeSteps);
+
+        var pausedSteps = new System.Collections.Generic.List<string>();
+        FlyleafPlayerEngine.FinalizeProbeFallbackWinRtCommit(
+            shouldResumePlayback: false,
+            pauseWinRt: () => pausedSteps.Add("pause-winrt"),
+            applyAudioSettings: () => pausedSteps.Add("apply-settings"),
+            clearProbePauseTracker: () => pausedSteps.Add("clear-probe-tracker"),
+            enableResumeExternalOnBufferingComplete: () => pausedSteps.Add("set-resume-on-buffering"),
+            playPlayer: () => pausedSteps.Add("player-play"));
+        Assert.Equal(["pause-winrt", "apply-settings"], pausedSteps);
+    }
+
+    [Theory]
+    [InlineData(FlyleafLib.MediaFramework.Status.Ended, true, true)]
+    [InlineData(FlyleafLib.MediaFramework.Status.Ended, false, false)]
+    [InlineData(FlyleafLib.MediaFramework.Status.Stopped, true, false)]
+    [InlineData(FlyleafLib.MediaFramework.Status.Stopping, true, false)]
+    [InlineData(FlyleafLib.MediaFramework.Status.Paused, true, false)]
+    [InlineData(FlyleafLib.MediaFramework.Status.Running, true, false)]
+    public void AudioDecoder_ShouldRaiseRawPacketEndOfStream_OnlyWhenEndedWithTap(
+        FlyleafLib.MediaFramework.Status status,
+        bool hasRawPacketTap,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldRaiseRawPacketEndOfStream(status, hasRawPacketTap));
+    }
 }
