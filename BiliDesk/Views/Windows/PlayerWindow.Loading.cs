@@ -2344,7 +2344,7 @@ public partial class PlayerWindow : FluentWindow
             {
                 _listenResumeMs = 0;
                 ShowLoading("正在切换到听视频…");
-                started = PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs));
+                started = PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs, startSeekExact: startMs > 0));
             }
             else
             {
@@ -2355,7 +2355,7 @@ public partial class PlayerWindow : FluentWindow
                     _isListenMode = false;
                     ApplyListenMode(false);
                 }
-                started = PlayMedia(BuildMedia(url, playAudio, startMs));
+                started = PlayMedia(BuildMedia(url, playAudio, startMs, startSeekExact: startMs > 0));
             }
             if (started && resumeValid)
             {

@@ -60,7 +60,7 @@ public partial class PlayerWindow
         }
     }
 
-    /// <summary>播放位置(毫秒)：不可用返回 -1。常规赋值走关键帧快跳（exact: false）。</summary>
+    /// <summary>播放位置(毫秒)：不可用返回 -1。提交态跳转走精确帧定位（exact: true；直播流在引擎内自动忽略精确标志）。</summary>
     private long EngineTimeMs
     {
         get
@@ -73,7 +73,7 @@ public partial class PlayerWindow
         {
             var e = _engine;
             if (e == null || value < 0) return;
-            try { e.Seek(value / 1000.0, exact: false); } catch { }
+            try { e.Seek(value / 1000.0, exact: true); } catch { }
         }
     }
 

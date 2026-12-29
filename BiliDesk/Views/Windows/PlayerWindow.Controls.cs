@@ -1663,9 +1663,9 @@ public partial class PlayerWindow : FluentWindow
 
             try { EngineStop(); } catch { }
             if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
-                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs));
+                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs, startSeekExact: startMs > 0));
             else
-                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs));
+                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs, startSeekExact: startMs > 0));
             UpdatePlayButton();
         }
         catch (OperationCanceledException) when (requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
@@ -1798,9 +1798,9 @@ public partial class PlayerWindow : FluentWindow
             // 聆听态下切清晰度: 仍然只播音轨(不该突然出画面再切回去)。
             // 没有可用音轨时退回整路播放, 至少不会什么都不播。
             if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
-                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs));
+                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs, startSeekExact: startMs > 0));
             else
-                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs));
+                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs, startSeekExact: startMs > 0));
             UpdatePlayButton();
         }
         catch (Exception ex)

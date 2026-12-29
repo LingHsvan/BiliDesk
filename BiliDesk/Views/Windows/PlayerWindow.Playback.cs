@@ -99,7 +99,7 @@ public partial class PlayerWindow : FluentWindow
             // 新 input 的统计从 0 开始: 下一拍检测器要重新取基线, 不能拿旧 input 的计数比。
             _lastVoutSampleAt = -1;
             _lastAudioSampleAt = -1;
-            await RebuildMediaAndSeek(target, loadingText: ResumeRecoveringText, retryOnFailure: true);
+            await RebuildMediaAndSeek(target, loadingText: ResumeRecoveringText, retryOnFailure: true, exactStartSeek: target > 0);
         }
         catch (Exception ex)
         {
@@ -448,7 +448,7 @@ public partial class PlayerWindow : FluentWindow
                     ClearSeekWatchdog(hideBuffering: false);
                     WritePlayerDebug(
                         $"[Seek] 落点弹回别处(time={time}ms target={bounceTarget}ms from={bounceFrom}ms) → 重建 Media\n");
-                    _ = RebuildMediaAndSeek(bounceTarget);
+                    _ = RebuildMediaAndSeek(bounceTarget, exactStartSeek: bounceTarget > 0);
                     return;
                 }
             }
@@ -561,7 +561,7 @@ public partial class PlayerWindow : FluentWindow
                     var target = _pendingSeekMs;
                     ShowLoading("正在跳转…");
                     ClearSeekWatchdog(hideBuffering: false);
-                    _ = RebuildMediaAndSeek(target);
+                    _ = RebuildMediaAndSeek(target, exactStartSeek: target > 0);
                 }
                 else
                 {
@@ -1284,7 +1284,7 @@ public partial class PlayerWindow : FluentWindow
             }
 
             await RebuildMediaAndSeek(posMs, loadingText: VoutRecoveringText,
-                retryOnFailure: true);
+                retryOnFailure: true, exactStartSeek: posMs > 0);
             // 新 input 的统计从 0 开始, 下一拍立即重新取基线。
             _lastVoutSampleAt = -1;
         }
@@ -1561,7 +1561,7 @@ public partial class PlayerWindow : FluentWindow
             }
 
             var resume = posMs > 0 ? posMs : (_lastKnownMs > 0 ? _lastKnownMs : 0);
-            await RebuildMediaAndSeek(resume, loadingText: AudioRecoveringText, retryOnFailure: true);
+            await RebuildMediaAndSeek(resume, loadingText: AudioRecoveringText, retryOnFailure: true, exactStartSeek: resume > 0);
             // 新 input 的统计从 0 开始, 下一拍立即重新取基线。
             _lastAudioSampleAt = -1;
         }
@@ -1775,7 +1775,7 @@ public partial class PlayerWindow : FluentWindow
             // 立刻收掉自动连播倒计时(它那条仍留在队列里, 下次播完还会再提示)。
             CancelAutoPlayCountdown();
             WritePlayerDebug($"[Seek] 已播完, 进度条跳转 → 重建 Media(目标 {targetMs}ms)\n");
-            _ = RebuildMediaAndSeek(targetMs);
+            _ = RebuildMediaAndSeek(targetMs, exactStartSeek: targetMs > 0);
             return;
         }
 
@@ -1790,7 +1790,7 @@ public partial class PlayerWindow : FluentWindow
                 $"[Seek] {SeekStabilityPolicy.BurstWindowMs / 1000}s 内已原地跳转 " +
                 $"{SeekStabilityPolicy.InPlaceSeeksBeforeRebuild} 次 → 重建 input 到 {targetMs}ms\n");
             ClearSeekWatchdog(hideBuffering: false);
-            _ = RebuildMediaAndSeek(targetMs, loadingText: "正在跳转…", retryOnFailure: true);
+            _ = RebuildMediaAndSeek(targetMs, loadingText: "正在跳转…", retryOnFailure: true, exactStartSeek: targetMs > 0);
             return;
         }
 
@@ -2319,7 +2319,7 @@ public partial class PlayerWindow : FluentWindow
                 // 先换文案再清看门狗并保持遮罩可见: 避免淡出/淡入造成闪屏。
                 ShowLoading("正在跳转…");
                 ClearSeekWatchdog(hideBuffering: false);
-                _ = RebuildMediaAndSeek(target);
+                _ = RebuildMediaAndSeek(target, exactStartSeek: target > 0);
                 return;
             }
 
