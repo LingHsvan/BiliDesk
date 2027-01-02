@@ -186,4 +186,53 @@ public class StallRecoveryPolicyTests
         Assert.Equal(StallRecoveryAction.Rebuild, p.Tick(18_000, true, true));
         Assert.Equal(2, p.Rebuilds);
     }
+
+    [Fact]
+    public void 放弃后稳定推进达标_归还预算并恢复自愈()
+    {
+        // (a) 带位置锚点：越过重建点 +5s 并稳定推进 3s
+        var p1 = new StallRecoveryPolicy();
+        p1.Tick(0, true, true, posMs: 57_533);
+        Assert.Equal(StallRecoveryAction.Rebuild, p1.Tick(10_000, true, true, posMs: 57_533));
+        Assert.Equal(StallRecoveryAction.Rebuild, p1.Tick(18_000, true, true, posMs: 57_533));
+        Assert.Equal(StallRecoveryAction.Rebuild, p1.Tick(33_000, true, true, posMs: 57_533));
+        Assert.Equal(StallRecoveryAction.GiveUp, p1.Tick(58_000, true, true, posMs: 57_533));
+        Assert.True(p1.GaveUp);
+        Assert.Equal(3, p1.Rebuilds);
+
+        p1.OnAdvance(60_000, 62_533);
+        p1.OnAdvance(62_999, 65_532);
+        Assert.True(p1.GaveUp);
+        Assert.Equal(3, p1.Rebuilds);
+
+        p1.OnAdvance(63_000, 65_533);
+        Assert.False(p1.GaveUp);
+        Assert.Equal(0, p1.Rebuilds);
+
+        // 恢复预算后再次卡顿可重新进入 Rebuild
+        p1.Tick(100_000, true, true, posMs: 120_000);
+        Assert.Equal(StallRecoveryAction.Rebuild, p1.Tick(110_000, true, true, posMs: 120_000));
+
+        // (b) 无位置锚点：持续稳定推进 12s 且前进 >= 10s
+        var p2 = new StallRecoveryPolicy();
+        p2.Tick(0, true, true);
+        Assert.Equal(StallRecoveryAction.Rebuild, p2.Tick(10_000, true, true));
+        Assert.Equal(StallRecoveryAction.Rebuild, p2.Tick(18_000, true, true));
+        Assert.Equal(StallRecoveryAction.Rebuild, p2.Tick(33_000, true, true));
+        Assert.Equal(StallRecoveryAction.GiveUp, p2.Tick(58_000, true, true));
+        Assert.True(p2.GaveUp);
+        Assert.Equal(3, p2.Rebuilds);
+
+        p2.OnAdvance(60_000, 50_000);
+        p2.OnAdvance(71_999, 61_999);
+        Assert.True(p2.GaveUp);
+        Assert.Equal(3, p2.Rebuilds);
+
+        p2.OnAdvance(72_000, 62_000);
+        Assert.False(p2.GaveUp);
+        Assert.Equal(0, p2.Rebuilds);
+
+        p2.Tick(100_000, true, true);
+        Assert.Equal(StallRecoveryAction.Rebuild, p2.Tick(110_000, true, true));
+    }
 }

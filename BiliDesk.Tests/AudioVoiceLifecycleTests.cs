@@ -121,6 +121,45 @@ public class AudioVoiceLifecycleTests
     }
 
     [Fact]
+    public void ReuseAll_WhenCallbackThrows_FallsBackToFullRebuild()
+    {
+        var lifecycle = new AudioVoiceLifecycle();
+        int reuseCalls = 0;
+        int fullRebuildCalls = 0;
+
+        lifecycle.Initialize(
+            isOpened: true,
+            fromFormatChanged: true,
+            decoderActive: true,
+            targetFormat: Aac48kFloat,
+            requestedDeviceId: "dev-1",
+            forceFullRebuild: false,
+            onReuseAll: () => reuseCalls++,
+            onRecreateSourceVoice: _ => { },
+            onFullRebuild: (_, _) => fullRebuildCalls++);
+
+        var fallbackPlan = lifecycle.Initialize(
+            isOpened: true,
+            fromFormatChanged: true,
+            decoderActive: true,
+            targetFormat: Aac48kFloat,
+            requestedDeviceId: "dev-1",
+            forceFullRebuild: false,
+            onReuseAll: () =>
+            {
+                reuseCalls++;
+                throw new InvalidOperationException("simulated reuse failure");
+            },
+            onRecreateSourceVoice: _ => { },
+            onFullRebuild: (_, _) => fullRebuildCalls++);
+
+        Assert.Equal(AudioVoiceInitPlan.FullRebuild, fallbackPlan);
+        Assert.Equal(1, reuseCalls);
+        Assert.Equal(2, fullRebuildCalls);
+        Assert.True(lifecycle.IsDeviceReady);
+    }
+
+    [Fact]
     public void DifferentFormatSwitch_RecreatesOnlySourceVoice_AndFallsBackToFullRebuildOnError()
     {
         var lifecycle = new AudioVoiceLifecycle();
@@ -599,6 +638,10 @@ public class AudioVoiceLifecycleTests
             5, 5, FlyleafLib.MediaFramework.Status.Stopping, disposed: false, hasAudioStream: true));
         Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
             5, 5, FlyleafLib.MediaFramework.Status.Stopped, disposed: false, hasAudioStream: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 5, FlyleafLib.MediaFramework.Status.Pausing, disposed: false, hasAudioStream: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 5, FlyleafLib.MediaFramework.Status.Paused, disposed: false, hasAudioStream: true));
         Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
             5, 5, FlyleafLib.MediaFramework.Status.Running, disposed: true, hasAudioStream: true));
         Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(

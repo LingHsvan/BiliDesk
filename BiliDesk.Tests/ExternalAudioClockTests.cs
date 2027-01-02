@@ -303,11 +303,13 @@ public class ExternalAudioClockTests
         qpc += TimeSpan.FromMilliseconds(100).Ticks;
         Assert.Equal(TimeSpan.FromMilliseconds(60_100).Ticks, clock.GetPositionTicks());
 
-        // 再次 Seek 到 90s，超过 2s 超时窗口后允许采信真实 Position
+        // 再次 Seek 到 90s：2.5s 时仍处于统一 4s 超时窗口内继续屏蔽；满 4s 后允许采信真实 Position
         long target2 = TimeSpan.FromSeconds(90).Ticks;
         clock.NotifySeek(target2);
         provider.Position = TimeSpan.FromSeconds(62);
         qpc += TimeSpan.FromMilliseconds(2_500).Ticks;
+        Assert.Equal(target2, clock.GetPositionTicks());
+        qpc += (WinRtAudioClock.SeekPendingTimeoutTicks - TimeSpan.FromMilliseconds(2_500).Ticks) + 1;
         Assert.Equal(TimeSpan.FromSeconds(62).Ticks, clock.GetPositionTicks());
     }
 
@@ -542,8 +544,13 @@ public class ExternalAudioClockTests
         long target = TimeSpan.FromSeconds(45).Ticks;
         clock.NotifySeek(target);
 
-        // 超过 2s 超时窗口且会话仍停在 0：绝不回退到 0 误导外部同步
+        // 2.5s 时仍处于统一 4s 超时窗口内，未锁存超时状态
         qpc += TimeSpan.FromMilliseconds(2_500).Ticks;
+        Assert.Equal(target, clock.GetPositionTicks());
+        Assert.False(clock.IsSeekTimedOutUnconverged);
+
+        // 超过统一 4s 超时窗口且会话仍停在 0：绝不回退到 0 误导外部同步
+        qpc += (WinRtAudioClock.SeekPendingTimeoutTicks - TimeSpan.FromMilliseconds(2_500).Ticks) + 1;
         Assert.Equal(target, clock.GetPositionTicks());
         Assert.True(clock.IsSeekTimedOutUnconverged);
 
@@ -552,7 +559,78 @@ public class ExternalAudioClockTests
         Assert.Equal(target, clock.GetPositionTicks());
         Assert.True(clock.IsSeekTimedOutUnconverged);
 
-        // 会话开始推进到真实非零位置后立即解除并硬对齐
+        // 会话开始推进到目标附近（44s，落入收敛容差内）后解除并硬对齐
+        provider.Position = TimeSpan.FromSeconds(44);
+        qpc += TimeSpan.FromMilliseconds(200).Ticks;
+        Assert.Equal(TimeSpan.FromSeconds(44).Ticks, clock.GetPositionTicks());
+        Assert.False(clock.IsSeekTimedOutUnconverged);
+        Assert.True(clock.IsDiscontinuous);
+    }
+
+    [Fact]
+    public void WinRtClock_SeekTimeoutUnifiedWithStateMachine_AndNotifySeekTimedOutPreservesZeroLatch()
+    {
+        Assert.Equal(
+            WinRtAudioClock.SeekPendingTimeoutTicks,
+            WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks);
+        Assert.Equal(WinRtAudioClock.SeekPendingTimeoutTicks, TimeSpan.FromSeconds(4).Ticks);
+
+        long qpc = 0;
+        var provider = new FakeWinRtProvider
+        {
+            Position = TimeSpan.Zero,
+            PlaybackRate = 1.0,
+            IsPlaying = true,
+        };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+
+        long target = TimeSpan.FromSeconds(45).Ticks;
+        clock.NotifySeek(target);
+
+        // 位置停在 0 时调用超时清理：锁存 IsSeekTimedOutUnconverged 并维持目标位置
+        clock.NotifySeekTimedOut();
+        Assert.True(clock.IsSeekTimedOutUnconverged);
+        Assert.Equal(target, clock.GetPositionTicks());
+
+        // 再次调用 NotifySeekTimedOut 不得清除既有 _pendingSeekTimedOutAtZero 锁存
+        clock.NotifySeekTimedOut();
+        Assert.True(clock.IsSeekTimedOutUnconverged);
+        Assert.Equal(target, clock.GetPositionTicks());
+
+        // 只有收到真实 NotifySeekCompleted 才清除锁存
+        clock.NotifySeekCompleted();
+        Assert.False(clock.IsSeekTimedOutUnconverged);
+    }
+
+    [Fact]
+    public void WinRtClock_PendingSeekTimedOutAtZero_RequiresNearTargetOrRealSeekCompletedToClear()
+    {
+        long qpc = 0;
+        var provider = new FakeWinRtProvider
+        {
+            Position = TimeSpan.Zero,
+            PlaybackRate = 1.0,
+            IsPlaying = true,
+        };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+
+        long target = TimeSpan.FromSeconds(45).Ticks;
+        clock.NotifySeek(target);
+        qpc += WinRtAudioClock.SeekPendingTimeoutTicks + 1;
+        Assert.Equal(target, clock.GetPositionTicks());
+        Assert.True(clock.IsSeekTimedOutUnconverged);
+
+        // 任意远离目标的非零 rawTicks（50ms / 500ms / 5s）不得提前解除锁存
+        foreach (var staleMs in new[] { 50, 500, 5_000 })
+        {
+            provider.Position = TimeSpan.FromMilliseconds(staleMs);
+            qpc += TimeSpan.FromMilliseconds(200).Ticks;
+            Assert.Equal(target, clock.GetPositionTicks());
+            Assert.True(clock.IsSeekTimedOutUnconverged);
+        }
+
+        // 接近目标（44s，落入 2s 收敛容差内）后解除锁存并置 IsDiscontinuous
+        clock.IsDiscontinuous = false;
         provider.Position = TimeSpan.FromSeconds(44);
         qpc += TimeSpan.FromMilliseconds(200).Ticks;
         Assert.Equal(TimeSpan.FromSeconds(44).Ticks, clock.GetPositionTicks());

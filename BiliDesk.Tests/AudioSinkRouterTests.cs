@@ -180,6 +180,21 @@ public class AudioSinkRouterTests
     }
 
     [Fact]
+    public void DolbyWithBothRoutesDisabled_RoutesToA_WithPlainXAudio2Badge_WithoutProbing()
+    {
+        var probe = new FakeProbe(
+            new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
+            new WinRtDolbyProbeResult(true, false, DecoderDisplayName: "Dolby Access"));
+        var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: false, winrtAtmos: false));
+
+        Assert.Equal(AudioRouteKind.NativeXAudio2, decision.Route);
+        Assert.Equal("XAudio2", decision.StatusBadge);
+        Assert.Null(decision.FallbackReason);
+        Assert.Equal(0, probe.WasapiCalls);
+        Assert.Equal(0, probe.WinRtCalls);
+    }
+
+    [Fact]
     public void DolbyWithoutPassthrough_AndWithDolbyAccess_RoutesToB()
     {
         var probe = new FakeProbe(

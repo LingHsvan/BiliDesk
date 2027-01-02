@@ -397,4 +397,56 @@ public class Iec61937Eac3PacketizerTests
         Assert.Equal(24, tail.PayloadBytes);
         Assert.Equal(400, tail.PtsTicks);
     }
+
+    [Fact]
+    public void WaveFormatExtensibleIec61937_TryCreateForEac3_PopulatesEncodedMetadataAndClampsChannels()
+    {
+        Assert.Equal(
+            [WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlus],
+            WaveFormatExtensibleIec61937.Eac3SubFormatPreference);
+
+        foreach (var (channels, expected) in new[] { (6, 6u), (8, 8u), (0, 1u), (-2, 1u) })
+        {
+            Assert.True(WaveFormatExtensibleIec61937.TryCreateForEac3(
+                48_000, channels, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos, out var fmt));
+            Assert.Equal(48_000u, fmt.dwEncodedSamplesPerSec);
+            Assert.Equal(expected, fmt.dwEncodedChannelCount);
+            Assert.Equal(0u, fmt.dwAverageBytesPerSec);
+            Assert.Equal((ushort)16, fmt.wValidBitsPerSample);
+            Assert.Equal(WaveFormatExtensibleIec61937.SpeakerFrontLeftRight, fmt.dwChannelMask);
+        }
+
+        foreach (var badRate in new[] { 0, -48_000 })
+        {
+            Assert.False(WaveFormatExtensibleIec61937.TryCreateForEac3(
+                badRate, 6, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlus, out var badFmt));
+            Assert.Equal(default, badFmt);
+        }
+    }
+
+    [Fact]
+    public void PushPacket_RecordsDropCountersAndInvokesDiagnosticCallback()
+    {
+        var diagnostics = new System.Collections.Generic.List<string>();
+        var pkt = new Iec61937Eac3Packetizer(diagnostics.Add);
+
+        // 单包超限：递增 DroppedOversizedPackets 并记录诊断
+        var oversized = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: Iec61937Eac3Packetizer.MaxPayloadBytes + 1);
+        Assert.False(pkt.PushPacket(oversized, ptsTicks: 100, out _));
+        Assert.Equal(1, pkt.DroppedOversizedPackets);
+        Assert.Equal(0, pkt.DroppedDependentOverflowPackets);
+        Assert.Single(diagnostics);
+        Assert.Contains("超限", diagnostics[0]);
+
+        // 缓存溢出附属子流：递增 DroppedDependentOverflowPackets 并记录诊断
+        var big = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 0, length: 24_000);
+        var depOverflow = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 1, length: 1_000);
+        Assert.False(pkt.PushPacket(big, ptsTicks: 200, out _));
+        Assert.True(pkt.PushPacket(depOverflow, ptsTicks: 300, out var flushed));
+        Assert.Equal(24_000, flushed.PayloadBytes);
+        Assert.Equal(1, pkt.DroppedOversizedPackets);
+        Assert.Equal(1, pkt.DroppedDependentOverflowPackets);
+        Assert.Equal(2, diagnostics.Count);
+        Assert.Contains("附属子流", diagnostics[1]);
+    }
 }

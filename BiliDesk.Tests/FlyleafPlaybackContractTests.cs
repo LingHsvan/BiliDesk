@@ -796,8 +796,10 @@ public class FlyleafPlaybackContractTests
         Assert.Contains(@"third_party\Flyleaf\LICENSE.txt", publishScript);
         Assert.Contains(@"Licenses\Flyleaf-LGPL-3.0.txt", publishScript);
 
-        // 4) 安装包脚本校验全部 7 个 FFmpeg 核心库与全部必需 LGPL 许可文件
+        // 4) 安装包脚本校验全部 7 个 FFmpeg 核心库与全部必需 LGPL 许可文件，且仅检测 x64 运行时
         var iss = File.ReadAllText(Path.Combine(root, "Publish", "installer.iss"));
+        Assert.DoesNotContain("{pf32}", iss, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"{pf}\dotnet\shared\Microsoft.WindowsDesktop.App", iss, StringComparison.OrdinalIgnoreCase);
         foreach (var pat in new[] { "avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll", "avdevice*.dll", "avfilter*.dll" })
             Assert.Contains(pat, iss);
         Assert.Contains("LICENSE.txt", iss);
@@ -852,35 +854,15 @@ public class FlyleafPlaybackContractTests
             var wrongHash = new string('0', 64);
 
             // 1) 错误 SHA-256 必须失败并保留既有目录
-            var badPsi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "pwsh",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{zipPath}\" -DestDir \"{destDir}\" -ExpectedSha256 {wrongHash}",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            };
-            using (var badProc = System.Diagnostics.Process.Start(badPsi)!)
-            {
-                Assert.True(badProc.WaitForExit(15_000));
-                Assert.NotEqual(0, badProc.ExitCode);
-            }
+            var badResult = RunPowerShell(
+                $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{zipPath}\" -DestDir \"{destDir}\" -ExpectedSha256 {wrongHash}");
+            Assert.NotEqual(0, badResult.ExitCode);
             Assert.True(File.Exists(sentinelPath));
 
             // 2) 正确 SHA-256 应通过 staging 原子替换目录并移除旧哨兵 DLL
-            var okPsi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "pwsh",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{zipPath}\" -DestDir \"{destDir}\" -ExpectedSha256 {validHash}",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            };
-            using (var okProc = System.Diagnostics.Process.Start(okPsi)!)
-            {
-                Assert.True(okProc.WaitForExit(15_000));
-                Assert.Equal(0, okProc.ExitCode);
-            }
+            var okResult = RunPowerShell(
+                $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{zipPath}\" -DestDir \"{destDir}\" -ExpectedSha256 {validHash}");
+            Assert.True(okResult.ExitCode == 0, okResult.Stderr);
             Assert.False(File.Exists(sentinelPath));
             Assert.True(File.Exists(Path.Combine(destDir, "avcodec-63.dll")));
             Assert.True(File.Exists(Path.Combine(destDir, "avdevice-63.dll")));
@@ -900,38 +882,18 @@ public class FlyleafPlaybackContractTests
             System.IO.Compression.ZipFile.CreateFromDirectory(noLicSrc, noLicZip);
             var noLicHash = Convert.ToHexString(
                 System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(noLicZip)));
-            var noLicPsi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "pwsh",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{noLicZip}\" -DestDir \"{destDir}\" -ExpectedSha256 {noLicHash}",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            };
-            using (var noLicProc = System.Diagnostics.Process.Start(noLicPsi)!)
-            {
-                Assert.True(noLicProc.WaitForExit(15_000));
-                Assert.NotEqual(0, noLicProc.ExitCode);
-            }
+            var noLicResult = RunPowerShell(
+                $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{noLicZip}\" -DestDir \"{destDir}\" -ExpectedSha256 {noLicHash}");
+            Assert.NotEqual(0, noLicResult.ExitCode);
             Assert.Equal("top-level-lgpl-3.0", File.ReadAllText(Path.Combine(destDir, "LICENSE.txt")));
 
             // 4) 作为子脚本被 & 调用时（已存在早退路径与 -Force 完整部署路径）不得通过 exit 0 提前终止父脚本
             foreach (var extraArgs in new[] { "", "-Force " })
             {
-                var callerPsi = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = "pwsh",
-                    Arguments = $"-NoProfile -Command \"& '{scriptPath.Replace("'", "''")}' {extraArgs}-LocalArchivePath '{zipPath.Replace("'", "''")}' -DestDir '{destDir.Replace("'", "''")}' -ExpectedSha256 '{validHash}'; Write-Output 'AFTER_DOWNLOAD_SCRIPT'\"",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                };
-                using var callerProc = System.Diagnostics.Process.Start(callerPsi)!;
-                var callerStdout = callerProc.StandardOutput.ReadToEnd();
-                var callerStderr = callerProc.StandardError.ReadToEnd();
-                Assert.True(callerProc.WaitForExit(15_000), callerStderr);
-                Assert.Equal(0, callerProc.ExitCode);
-                Assert.Contains("AFTER_DOWNLOAD_SCRIPT", callerStdout, StringComparison.Ordinal);
+                var callerResult = RunPowerShell(
+                    $"-NoProfile -Command \"& '{scriptPath.Replace("'", "''")}' {extraArgs}-LocalArchivePath '{zipPath.Replace("'", "''")}' -DestDir '{destDir.Replace("'", "''")}' -ExpectedSha256 '{validHash}'; Write-Output 'AFTER_DOWNLOAD_SCRIPT'\"");
+                Assert.True(callerResult.ExitCode == 0, callerResult.Stderr);
+                Assert.Contains("AFTER_DOWNLOAD_SCRIPT", callerResult.Stdout, StringComparison.Ordinal);
             }
         }
         finally
@@ -1396,12 +1358,76 @@ public class FlyleafPlaybackContractTests
         Assert.DoesNotContain("后重试", lockedNull);
     }
 
+    private static string ResolvePowerShellExecutable()
+    {
+        foreach (var candidate in new[] { "pwsh", "powershell" })
+        {
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = candidate,
+                    Arguments = "-NoProfile -Command \"$PSVersionTable.PSVersion.ToString()\"",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                };
+                using var proc = System.Diagnostics.Process.Start(psi);
+                if (proc == null)
+                    continue;
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                var stderrTask = proc.StandardError.ReadToEndAsync();
+                if (proc.WaitForExit(5_000))
+                {
+                    stdoutTask.GetAwaiter().GetResult();
+                    stderrTask.GetAwaiter().GetResult();
+                    if (proc.ExitCode == 0)
+                        return candidate;
+                }
+                else
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                }
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+            }
+        }
+        return "powershell";
+    }
+
+    private static (int ExitCode, string Stdout, string Stderr) RunPowerShell(string arguments, int timeoutMs = 30_000)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = ResolvePowerShellExecutable(),
+            Arguments = arguments,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        using var proc = System.Diagnostics.Process.Start(psi)!;
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        bool exited = proc.WaitForExit(timeoutMs);
+        if (!exited)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            var partialErr = stderrTask.Wait(2_000) ? stderrTask.Result : string.Empty;
+            Assert.Fail($"PowerShell 进程执行超时 ({timeoutMs}ms): {partialErr}");
+        }
+        string stdout = stdoutTask.GetAwaiter().GetResult();
+        string stderr = stderrTask.GetAwaiter().GetResult();
+        return (proc.ExitCode, stdout, stderr);
+    }
+
     [Fact]
     public void PlayerWindow_HasNoSynchronousUiThreadEngineStopCalls()
     {
         var root = FindRepoRoot();
         var windowsDir = Path.Combine(root, "BiliDesk", "Views", "Windows");
         var hits = new System.Collections.Generic.List<string>();
+        var legacyStopHits = new System.Collections.Generic.List<string>();
         foreach (var file in Directory.EnumerateFiles(windowsDir, "PlayerWindow*.cs", SearchOption.TopDirectoryOnly))
         {
             var fileName = Path.GetFileName(file);
@@ -1415,12 +1441,65 @@ public class FlyleafPlaybackContractTests
                 var code = commentIdx >= 0 ? trimmed[..commentIdx] : trimmed;
                 if (code.Contains("EngineStop(", StringComparison.Ordinal))
                     hits.Add($"{fileName}:{i + 1}");
+                if (code.Contains("StopPlayerAsync(", StringComparison.Ordinal))
+                    legacyStopHits.Add($"{fileName}:{i + 1}");
             }
         }
 
-        // EngineStop( 只允许出现在方法定义处 (PlayerWindow.Engine.cs) 与后台包装 StopPlayerAsync (PlayerWindow.Listen.cs)
-        Assert.Equal(2, hits.Count);
+        // EngineStop( 只允许出现在方法定义处 (PlayerWindow.Engine.cs)；旧 StopPlayerAsync( 已全面迁移至 StopPlayerGuardedAsync
+        Assert.Single(hits);
         Assert.Contains(hits, h => h.StartsWith("PlayerWindow.Engine.cs:", StringComparison.Ordinal));
-        Assert.Contains(hits, h => h.StartsWith("PlayerWindow.Listen.cs:", StringComparison.Ordinal));
+        Assert.Empty(legacyStopHits);
+    }
+
+    [Fact]
+    public void FlyleafBootstrap_EnsureStartedCore_RetainsExplicitErrorWhenStartDoesNotThrowButEngineNotLoaded()
+    {
+        bool started = false;
+        Exception? lastError = null;
+        int startCalls = 0;
+
+        bool firstOk = FlyleafBootstrap.EnsureStartedCore(
+            ref started,
+            ref lastError,
+            isEngineLoaded: () => false,
+            resolvePath: () => @"C:\fake\ffmpeg",
+            probeRuntime: path => (path, Array.Empty<string>()),
+            startEngine: _ => startCalls++);
+
+        Assert.False(firstOk);
+        Assert.True(started);
+        Assert.Equal(1, startCalls);
+        var ex = Assert.IsType<InvalidOperationException>(lastError);
+        Assert.Contains("未抛异常", ex.Message);
+
+        // 二次调用因 started=true 且 lastError!=null 直接短路，不再重复调用 startEngine
+        bool secondOk = FlyleafBootstrap.EnsureStartedCore(
+            ref started,
+            ref lastError,
+            isEngineLoaded: () => false,
+            resolvePath: () => @"C:\fake\ffmpeg",
+            probeRuntime: path => (path, Array.Empty<string>()),
+            startEngine: _ => startCalls++);
+
+        Assert.False(secondOk);
+        Assert.Equal(1, startCalls);
+        Assert.Same(ex, lastError);
+    }
+
+    [Fact]
+    public void ApiClient_RememberAudioCodec_EvictsOldestFifoWithoutClearingAll()
+    {
+        var prefix = $"https://fifo-test.invalid/{Guid.NewGuid():N}/";
+        for (int i = 0; i < 70; i++)
+            BiliDesk.Services.ApiClient.RememberAudioCodec($"{prefix}{i}", $"ec-3-{i}");
+
+        // 最旧 6 条 (0..5) 应被 FIFO 淘汰
+        for (int i = 0; i < 6; i++)
+            Assert.Null(BiliDesk.Services.ApiClient.GetCachedAudioCodec($"{prefix}{i}"));
+
+        // 最新 64 条 (6..69) 应完整保留
+        for (int i = 6; i < 70; i++)
+            Assert.Equal($"ec-3-{i}", BiliDesk.Services.ApiClient.GetCachedAudioCodec($"{prefix}{i}"));
     }
 }

@@ -1685,4 +1685,174 @@ public class WinRtDolbyPlaybackSyncTests
         Assert.Equal(3, expiryCount);
         Assert.Equal(1, resumeCount);
     }
+
+    [Fact]
+    public void ForceExpireSeek_ClearsMatchingGenerationBefore4sDeadline_AndAllowsNextSeekAndPlay()
+    {
+        long qpc = 0;
+        var expiries = new System.Collections.Generic.List<WinRtDolbyAudioBackend.PlaybackStateMachine.SeekTimeoutExpiryResult>();
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc, expiries.Add);
+
+        long target1 = TimeSpan.FromSeconds(30).Ticks;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(target1, out var gen1));
+        Assert.True(sm.RequestPlay(out bool seekingBefore));
+        Assert.True(seekingBefore);
+
+        // 2.5s（尚未到达 4s 截止时间）
+        qpc += TimeSpan.FromMilliseconds(2_500).Ticks;
+        Assert.True(sm.SeekInFlight);
+
+        // 错误代次必须被忽略
+        Assert.False(sm.ForceExpireSeek(gen1 + 99).Expired);
+        Assert.True(sm.SeekInFlight);
+        Assert.Empty(expiries);
+
+        // 匹配代次强制清理在途 Seek 并触发过期回调
+        var expired = sm.ForceExpireSeek(gen1);
+        Assert.True(expired.Expired);
+        Assert.True(expired.NotifyClockSeekCompleted);
+        Assert.True(expired.ShouldResumePlay);
+        Assert.Null(expired.CoalescedTargetTicks);
+        Assert.False(sm.SeekInFlight);
+        Assert.Single(expiries);
+
+        // 清理后后续 RequestPlay 不再被卡在 seeking，后续 RequestSeek 可直接 Dispatch
+        Assert.True(sm.RequestPlay(out bool seekingAfter));
+        Assert.False(seekingAfter);
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(40).Ticks, out var genA));
+
+        // 存在合并目标时，ForceExpireSeek 回传 CoalescedTargetTicks 与新代次而不清空 pending 目标
+        long coalescedTarget = TimeSpan.FromSeconds(55).Ticks;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Coalesce, sm.RequestSeek(coalescedTarget));
+        var coalescedExpired = sm.ForceExpireSeek(genA);
+        Assert.True(coalescedExpired.Expired);
+        Assert.False(coalescedExpired.NotifyClockSeekCompleted);
+        Assert.False(coalescedExpired.ShouldResumePlay);
+        Assert.Equal(coalescedTarget, coalescedExpired.CoalescedTargetTicks);
+        Assert.True(coalescedExpired.DispatchedGeneration > genA);
+        Assert.Null(sm.PendingSeekTargetTicks);
+        Assert.True(sm.SeekInFlight);
+    }
+
+    [Fact]
+    public void TryExpireSeekTimeout_PreservesAndDispatchesCoalescedPendingSeekTarget()
+    {
+        long qpc = 0;
+        var expiries = new System.Collections.Generic.List<WinRtDolbyAudioBackend.PlaybackStateMachine.SeekTimeoutExpiryResult>();
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc, expiries.Add);
+        sm.RequestPlay(out _);
+
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(30).Ticks, out var gen1));
+        long coalescedTarget = TimeSpan.FromSeconds(75).Ticks;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Coalesce, sm.RequestSeek(coalescedTarget));
+        Assert.Equal(coalescedTarget, sm.PendingSeekTargetTicks);
+
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks;
+        var expired = sm.TryExpireSeekTimeout();
+        Assert.True(expired.Expired);
+        Assert.Equal(coalescedTarget, expired.CoalescedTargetTicks);
+        Assert.True(expired.DispatchedGeneration > gen1);
+        Assert.False(expired.NotifyClockSeekCompleted);
+        Assert.False(expired.ShouldResumePlay);
+        Assert.Null(sm.PendingSeekTargetTicks);
+        Assert.True(sm.SeekInFlight);
+        Assert.Single(expiries);
+
+        // 新代次正常完成清理
+        var completed = sm.OnSeekCompleted(MediaPlaybackState.Playing, completedGeneration: expired.DispatchedGeneration, actualPositionTicks: coalescedTarget);
+        Assert.False(completed.IsStale);
+        Assert.True(completed.NotifyClockSeekCompleted);
+        Assert.False(sm.SeekInFlight);
+    }
+
+    [Theory]
+    [InlineData(150, 70, 75)]       // 0.15s: epsilon = min(250ms, 75ms) = 75ms -> min=75ms
+    [InlineData(1_000, 740, 750)]   // 1.0s:  epsilon = 250ms -> min=750ms
+    [InlineData(2_000, 1_740, 1_750)] // 2.0s: epsilon = 250ms -> min=1750ms
+    public void PrewarmProgressTracker_GuardsShortTargetsBetween50msAnd2s(int targetMs, int belowMs, int acceptedMs)
+    {
+        WinRtDolbyAudioBackend.PrewarmProgressTracker tracker = default;
+        long target = TimeSpan.FromMilliseconds(targetMs).Ticks;
+
+        Assert.False(tracker.Evaluate(false, MediaPlaybackState.Playing, TimeSpan.FromMilliseconds(belowMs).Ticks, target));
+        Assert.False(tracker.HasBaseline);
+
+        Assert.False(tracker.Evaluate(false, MediaPlaybackState.Playing, TimeSpan.FromMilliseconds(acceptedMs).Ticks, target));
+        Assert.True(tracker.HasBaseline);
+
+        Assert.True(tracker.Evaluate(false, MediaPlaybackState.Playing, TimeSpan.FromMilliseconds(acceptedMs + 15).Ticks, target));
+
+        // <= 50ms 目标允许直接从 0 建立基线
+        WinRtDolbyAudioBackend.PrewarmProgressTracker tinyTracker = default;
+        long tinyTarget = TimeSpan.FromMilliseconds(50).Ticks;
+        Assert.False(tinyTracker.Evaluate(false, MediaPlaybackState.Playing, 0, tinyTarget));
+        Assert.True(tinyTracker.HasBaseline);
+        Assert.True(tinyTracker.Evaluate(false, MediaPlaybackState.Playing, TimeSpan.FromMilliseconds(15).Ticks, tinyTarget));
+    }
+
+    [Fact]
+    public void EndSeekStallNudge_GenerationChangedDuringDelay_ArmsDeferredPlayAndReturnsTrue()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+        Assert.True(sm.RequestPlay(out _));
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(30).Ticks, out var gen1));
+        Assert.True(sm.TryBeginSeekStallNudge(gen1));
+        Assert.True(sm.PrewarmInternalPauseActive);
+
+        // 模拟 delay(30) 期间旧 Seek 超时并派发新代次 gen2
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks + 1;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.TimeoutDispatch, sm.RequestSeek(TimeSpan.FromSeconds(60).Ticks, out var gen2));
+        Assert.True(gen2 > gen1);
+
+        Assert.True(sm.EndSeekStallNudge(gen1, aborted: false));
+        Assert.False(sm.PrewarmInternalPauseActive);
+
+        var completed = sm.OnSeekCompleted(MediaPlaybackState.Paused, completedGeneration: gen2, actualPositionTicks: TimeSpan.FromSeconds(60).Ticks);
+        Assert.False(completed.IsStale);
+        Assert.True(completed.ShouldResumeDeferredPlay);
+    }
+
+    [Fact]
+    public void UpdatePlaybackAdvanceTracking_IgnoresTransientZeroSamplesForNonZeroExpectedStart()
+    {
+        long baseline = -1;
+        bool advanced = false;
+
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(0, ref baseline, ref advanced, expectedStartMs: 30_000);
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(50, ref baseline, ref advanced, expectedStartMs: 30_000);
+        Assert.Equal(-1, baseline);
+        Assert.False(advanced);
+
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(30_000, ref baseline, ref advanced, expectedStartMs: 30_000);
+        Assert.Equal(30_000, baseline);
+        Assert.False(advanced);
+
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(30_060, ref baseline, ref advanced, expectedStartMs: 30_000);
+        Assert.True(advanced);
+    }
+
+    [Fact]
+    public void ShouldDeferStallForExternalAudio_CapsAligningDeferralAtMaxDuration()
+    {
+        long aligningSince = -1;
+        long start = 10_000;
+        long maxDefer = BiliDesk.Views.PlayerWindow.MaxExternalAudioAlignDeferMs;
+
+        Assert.True(BiliDesk.Views.PlayerWindow.ShouldDeferStallForExternalAudio(
+            true, start, 0, true, ref aligningSince));
+        Assert.Equal(start, aligningSince);
+
+        Assert.True(BiliDesk.Views.PlayerWindow.ShouldDeferStallForExternalAudio(
+            true, start + maxDefer - 1, 0, true, ref aligningSince));
+
+        // 达到硬封顶 8s 后停止延缓
+        Assert.False(BiliDesk.Views.PlayerWindow.ShouldDeferStallForExternalAudio(
+            true, start + maxDefer, 0, true, ref aligningSince));
+
+        // 退出对齐状态后复位起始时间戳
+        Assert.False(BiliDesk.Views.PlayerWindow.ShouldDeferStallForExternalAudio(
+            false, start + maxDefer + 100, 0, true, ref aligningSince));
+        Assert.Equal(-1, aligningSince);
+    }
 }
