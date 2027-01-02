@@ -258,4 +258,43 @@ public class DemuxerPtsDiscontinuityGuardTests
         Assert.Equal(DemuxerPtsDiscontinuityAction.RecoverSeek, guard.Evaluate(120_000 * Ms, 21 * Ms, isLive: false).Action);
         Assert.Equal(2, guard.RecoveryCount);
     }
+
+    [Fact]
+    public void ShortFragmentsUnder1500Ms_ConsecutiveBoundaries_AllRecover_WhileStuckAnchorStillDeduplicates()
+    {
+        DemuxerPtsDiscontinuityGuard guard = default;
+
+        // 建立高位历史索引 145s
+        guard.OnSeek(145_000 * Ms);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.Accept, guard.Evaluate(145_000 * Ms, 42 * Ms, isLive: false).Action);
+
+        // 回跳到 35s
+        guard.OnSeek(35_000 * Ms);
+
+        // 第 1 个 1.0s 短分片: 35.0s..35.958s -> 跳 145s 触发第 1 次恢复 (~36.0s)
+        FeedSequential(ref guard, 35_000, 35_958, 42);
+        var rec1 = guard.Evaluate(145_000 * Ms, 42 * Ms, isLive: false);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.RecoverSeek, rec1.Action);
+        Assert.InRange(rec1.SeekTargetTicks, 36_000 * Ms, 36_100 * Ms);
+        Assert.Equal(1, guard.RecoveryCount);
+
+        // 模拟恢复落地后继续播第 2 个 1.0s 短分片 (< 1.5s): 36.0s..36.958s -> 必须再次触发第 2 次恢复 (~37.0s)
+        FeedSequential(ref guard, 36_000, 36_958, 42);
+        var rec2 = guard.Evaluate(145_000 * Ms, 42 * Ms, isLive: false);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.RecoverSeek, rec2.Action);
+        Assert.InRange(rec2.SeekTargetTicks, 37_000 * Ms, 37_100 * Ms);
+        Assert.Equal(2, guard.RecoveryCount);
+
+        // 模拟恢复落地后继续播第 3 个 0.5s 短分片 (< 1.5s): 37.0s..37.458s -> 必须再次触发第 3 次恢复 (~37.5s)
+        FeedSequential(ref guard, 37_000, 37_458, 42);
+        var rec3 = guard.Evaluate(145_000 * Ms, 42 * Ms, isLive: false);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.RecoverSeek, rec3.Action);
+        Assert.InRange(rec3.SeekTargetTicks, 37_500 * Ms, 37_600 * Ms);
+        Assert.Equal(3, guard.RecoveryCount);
+
+        // 第 3 次恢复未能推进，下一包仍停在 145s -> 保留防死循环语义，直接 Accept
+        var stuck = guard.Evaluate(145_000 * Ms, 42 * Ms, isLive: false);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.Accept, stuck.Action);
+        Assert.Equal(3, guard.RecoveryCount);
+    }
 }

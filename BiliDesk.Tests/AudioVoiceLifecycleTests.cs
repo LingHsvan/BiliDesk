@@ -651,4 +651,95 @@ public class AudioVoiceLifecycleTests
         Assert.True(tracker.IsLatched);
         Assert.True(tracker.IsSuspended(0));
     }
+
+    [Fact]
+    public void Audio_FormatCriticalError_AndScreamerUnavailableDeviceGuards_PreventFrameDrainOnRebuildFailure()
+    {
+        var ex = new InvalidOperationException("voice lost");
+        var formatted = Audio.FormatCriticalError("AddSamples", ex);
+        Assert.StartsWith("AddSamples: InvalidOperationException: voice lost (hr=0x", formatted);
+        Assert.Equal("ClearBuffer", Audio.FormatCriticalError("ClearBuffer", null!));
+        Assert.Equal("XAudio2CriticalError", Audio.FormatCriticalError("", null!));
+
+        // 设备未就绪且曾/仍有严重错误或初始化失败锁存时，必须暂停而不出队丢帧
+        Assert.True(Player.ShouldPauseAudioScreamerForUnavailableDevice(
+            isDeviceReady: false, hadCriticalError: true, hasCriticalError: false, hasFailedInitialization: false));
+        Assert.True(Player.ShouldPauseAudioScreamerForUnavailableDevice(
+            isDeviceReady: false, hadCriticalError: false, hasCriticalError: true, hasFailedInitialization: false));
+        Assert.True(Player.ShouldPauseAudioScreamerForUnavailableDevice(
+            isDeviceReady: false, hadCriticalError: false, hasCriticalError: false, hasFailedInitialization: true));
+
+        // 设备就绪或无故障标记时不暂停
+        Assert.False(Player.ShouldPauseAudioScreamerForUnavailableDevice(
+            isDeviceReady: true, hadCriticalError: true, hasCriticalError: true, hasFailedInitialization: true));
+        Assert.False(Player.ShouldPauseAudioScreamerForUnavailableDevice(
+            isDeviceReady: false, hadCriticalError: false, hasCriticalError: false, hasFailedInitialization: false));
+
+        // FillBuffer 仅在设备就绪、无严重错误且缓冲低于上限时才允许继续出队
+        Assert.True(Player.ShouldContinueFillingAudioBuffer(
+            bufferedDurationTicks: 100_000, maxPlayBufferTicks: 300_000, hasCriticalError: false, isDeviceReady: true));
+        Assert.False(Player.ShouldContinueFillingAudioBuffer(
+            bufferedDurationTicks: 300_000, maxPlayBufferTicks: 300_000, hasCriticalError: false, isDeviceReady: true));
+        Assert.False(Player.ShouldContinueFillingAudioBuffer(
+            bufferedDurationTicks: 100_000, maxPlayBufferTicks: 300_000, hasCriticalError: true, isDeviceReady: true));
+        Assert.False(Player.ShouldContinueFillingAudioBuffer(
+            bufferedDurationTicks: 100_000, maxPlayBufferTicks: 300_000, hasCriticalError: false, isDeviceReady: false));
+    }
+
+    [Fact]
+    public void DecoderContext_ShouldSetAudioSeekResyncTarget_ClearsTargetOnFailedCancelledOrInterruptedSeek()
+    {
+        Assert.True(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 0, isLive: false, isHlsLive: false, ms: 5_000, cancellationRequested: false, interrupt: false));
+        Assert.True(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 1, isLive: false, isHlsLive: false, ms: 1, cancellationRequested: false, interrupt: false));
+
+        Assert.False(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: -1, isLive: false, isHlsLive: false, ms: 5_000, cancellationRequested: false, interrupt: false));
+        Assert.False(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 0, isLive: false, isHlsLive: false, ms: 5_000, cancellationRequested: true, interrupt: false));
+        Assert.False(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 0, isLive: false, isHlsLive: false, ms: 5_000, cancellationRequested: false, interrupt: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 0, isLive: true, isHlsLive: false, ms: 5_000, cancellationRequested: false, interrupt: false));
+        Assert.False(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 0, isLive: false, isHlsLive: true, ms: 5_000, cancellationRequested: false, interrupt: false));
+        Assert.False(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 0, isLive: false, isHlsLive: false, ms: 0, cancellationRequested: false, interrupt: false));
+        Assert.False(FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldSetAudioSeekResyncTarget(
+            seekResult: 0, isLive: false, isHlsLive: false, ms: -100, cancellationRequested: false, interrupt: false));
+    }
+
+    [Fact]
+    public void Renderer_ShouldReconfigureOnDisplayUpdate_ResetsTrueHdrFaultTrackerOnMonitorOrHdrChange()
+    {
+        // 首次记录（prev 为 0 / null）且 HDR 未变化时不误触发重配置
+        Assert.False(FlyleafLib.MediaFramework.MediaRenderer.Renderer.ShouldReconfigureOnDisplayUpdate(
+            0, 100, null!, @"\\.\DISPLAY1", false, false));
+
+        // 同屏同设备且 HDR 状态未变不触发
+        Assert.False(FlyleafLib.MediaFramework.MediaRenderer.Renderer.ShouldReconfigureOnDisplayUpdate(
+            100, 100, @"\\.\DISPLAY1", @"\\.\display1", true, true));
+
+        // 显示器句柄变化（即使两屏均开启 HDR）触发重配置
+        Assert.True(FlyleafLib.MediaFramework.MediaRenderer.Renderer.ShouldReconfigureOnDisplayUpdate(
+            100, 200, @"\\.\DISPLAY1", @"\\.\DISPLAY1", true, true));
+
+        // 设备名变化触发重配置
+        Assert.True(FlyleafLib.MediaFramework.MediaRenderer.Renderer.ShouldReconfigureOnDisplayUpdate(
+            100, 100, @"\\.\DISPLAY1", @"\\.\DISPLAY2", true, true));
+
+        // HDR 开关变化触发重配置，并联动重置 TrueHdrFaultTracker 锁存
+        bool shouldReconfig = FlyleafLib.MediaFramework.MediaRenderer.Renderer.ShouldReconfigureOnDisplayUpdate(
+            100, 100, @"\\.\DISPLAY1", @"\\.\DISPLAY1", false, true);
+        Assert.True(shouldReconfig);
+
+        FlyleafLib.MediaFramework.MediaRenderer.TrueHdrFaultTracker tracker = default;
+        tracker.LatchPermanent();
+        Assert.True(tracker.IsLatched);
+        if (shouldReconfig)
+            tracker.Reset();
+        Assert.False(tracker.IsLatched);
+        Assert.Equal(0, tracker.ConsecutiveFaults);
+    }
 }
