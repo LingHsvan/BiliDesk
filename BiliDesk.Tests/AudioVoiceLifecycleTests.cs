@@ -506,4 +506,149 @@ public class AudioVoiceLifecycleTests
         detector.Reset();
         Assert.Equal(0, detector.RecoveryCount);
     }
+
+    [Fact]
+    public void Player_WaitForAudioScreamerStop_ReturnsTrueOnExit_AndFalseOnTimeout()
+    {
+        // 1) 未在运行：立即返回 true，不睡眠
+        int sleeps = 0;
+        Assert.True(Player.WaitForAudioScreamerStop(() => false, () => 0, _ => sleeps++, timeoutMs: 100));
+        Assert.Equal(0, sleeps);
+
+        // 2) 运行若干次后退出：返回 true
+        int checks = 0;
+        long now = 1_000;
+        sleeps = 0;
+        Assert.True(Player.WaitForAudioScreamerStop(
+            () => ++checks < 4,
+            () => now,
+            ms => { sleeps++; now += ms; },
+            timeoutMs: 100));
+        Assert.True(sleeps > 0);
+
+        // 3) 持续不退出超过超时上限：返回 false，不永久自旋
+        now = 10_000;
+        sleeps = 0;
+        Assert.False(Player.WaitForAudioScreamerStop(
+            () => true,
+            () => now,
+            ms => { sleeps++; now += ms; },
+            timeoutMs: 20));
+        Assert.Equal(10, sleeps);
+    }
+
+    [Theory]
+    [InlineData(true, true, false, true)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, true)]
+    public void Player_IsAudioStreamLive_ChecksVideoDemuxerWhenEmbedded(
+        bool onVideoDemuxer,
+        bool videoDemuxerLive,
+        bool audioDemuxerLive,
+        bool expected)
+    {
+        Assert.Equal(expected, Player.IsAudioStreamLive(onVideoDemuxer, videoDemuxerLive, audioDemuxerLive));
+    }
+
+    [Fact]
+    public void AudioDecoder_EvaluateRawTapPostWait_AndDecodedFramePostWait_GuardFlushStopDisposeAndTapDetached()
+    {
+        var proceed = FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+            flushEpochBefore: 3, flushEpochAfter: 3, FlyleafLib.MediaFramework.Status.Running, disposed: false, hasAudioStream: true, hasRawPacketTap: true);
+        Assert.Equal(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.Proceed, proceed);
+
+        var park = FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+            3, 3, FlyleafLib.MediaFramework.Status.Paused, disposed: false, hasAudioStream: true, hasRawPacketTap: true);
+        Assert.Equal(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.ParkPendingRawPacket, park);
+
+        var parkPausing = FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+            3, 3, FlyleafLib.MediaFramework.Status.Pausing, disposed: false, hasAudioStream: true, hasRawPacketTap: true);
+        Assert.Equal(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.ParkPendingRawPacket, parkPausing);
+
+        Assert.Equal(
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.DropStaleOrStopped,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+                3, 4, FlyleafLib.MediaFramework.Status.Running, disposed: false, hasAudioStream: true, hasRawPacketTap: true));
+        Assert.Equal(
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.DropStaleOrStopped,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+                3, 3, FlyleafLib.MediaFramework.Status.Running, disposed: false, hasAudioStream: true, hasRawPacketTap: false));
+        Assert.Equal(
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.DropStaleOrStopped,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+                3, 3, FlyleafLib.MediaFramework.Status.Running, disposed: true, hasAudioStream: true, hasRawPacketTap: true));
+        Assert.Equal(
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.DropStaleOrStopped,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+                3, 3, FlyleafLib.MediaFramework.Status.Running, disposed: false, hasAudioStream: false, hasRawPacketTap: true));
+        Assert.Equal(
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.DropStaleOrStopped,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+                3, 3, FlyleafLib.MediaFramework.Status.Stopping, disposed: false, hasAudioStream: true, hasRawPacketTap: true));
+        Assert.Equal(
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResyncWaitOutcome.DropStaleOrStopped,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.EvaluateRawTapPostWait(
+                3, 3, FlyleafLib.MediaFramework.Status.Stopped, disposed: false, hasAudioStream: true, hasRawPacketTap: true));
+
+        Assert.True(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 5, FlyleafLib.MediaFramework.Status.Running, disposed: false, hasAudioStream: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 6, FlyleafLib.MediaFramework.Status.Running, disposed: false, hasAudioStream: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 5, FlyleafLib.MediaFramework.Status.Stopping, disposed: false, hasAudioStream: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 5, FlyleafLib.MediaFramework.Status.Stopped, disposed: false, hasAudioStream: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 5, FlyleafLib.MediaFramework.Status.Running, disposed: true, hasAudioStream: true));
+        Assert.False(FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldContinueDecodedFrameAfterResyncWait(
+            5, 5, FlyleafLib.MediaFramework.Status.Running, disposed: false, hasAudioStream: false));
+    }
+
+    [Fact]
+    public void TrueHdrFaultTracker_RecoversAfterBackoff_LatchesAfterMaxFaults_AndResetsOnSuccessOrReset()
+    {
+        FlyleafLib.MediaFramework.MediaRenderer.TrueHdrFaultTracker tracker = default;
+
+        // 1) 第 1 次瞬态故障：退避 2000ms，未锁存，且 TryConsumeRecoveryRetry 仅触发一次
+        Assert.False(tracker.RecordTransientFault(nowMs: 1_000));
+        Assert.Equal(1, tracker.ConsecutiveFaults);
+        Assert.False(tracker.IsLatched);
+        Assert.True(tracker.HasPendingRecovery);
+        Assert.True(tracker.IsSuspended(2_999));
+        Assert.False(tracker.TryConsumeRecoveryRetry(2_999));
+        Assert.False(tracker.IsSuspended(3_000));
+        Assert.True(tracker.TryConsumeRecoveryRetry(3_000));
+        Assert.False(tracker.TryConsumeRecoveryRetry(3_000));
+
+        // 2) 成功后清零计数
+        tracker.RecordSuccess();
+        Assert.Equal(0, tracker.ConsecutiveFaults);
+        Assert.False(tracker.HasPendingRecovery);
+
+        // 3) 连续第 1/2/3 次故障：2s -> 4s -> 第 3 次锁存
+        Assert.False(tracker.RecordTransientFault(nowMs: 10_000));
+        Assert.True(tracker.IsSuspended(11_999));
+        Assert.False(tracker.IsSuspended(12_000));
+
+        Assert.False(tracker.RecordTransientFault(nowMs: 12_000));
+        Assert.True(tracker.IsSuspended(15_999));
+        Assert.False(tracker.IsSuspended(16_000));
+
+        Assert.True(tracker.RecordTransientFault(nowMs: 16_000));
+        Assert.True(tracker.IsLatched);
+        Assert.True(tracker.IsSuspended(1_000_000));
+        Assert.False(tracker.TryConsumeRecoveryRetry(1_000_000));
+
+        // 4) Reset 清除锁存与计数
+        tracker.Reset();
+        Assert.False(tracker.IsLatched);
+        Assert.Equal(0, tracker.ConsecutiveFaults);
+        Assert.False(tracker.IsSuspended(0));
+
+        // 5) LatchPermanent 立即锁存
+        tracker.LatchPermanent();
+        Assert.True(tracker.IsLatched);
+        Assert.True(tracker.IsSuspended(0));
+    }
 }

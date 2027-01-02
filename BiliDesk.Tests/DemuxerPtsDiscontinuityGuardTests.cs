@@ -219,4 +219,43 @@ public class DemuxerPtsDiscontinuityGuardTests
     {
         Assert.Equal(expected, Demuxer.SupportsFragmentDiscontinuityRecovery(demuxerName!));
     }
+
+    [Fact]
+    public void AudioExactBoundarySeekFailed_ResetsAnchorWithoutSpuriousRewindSkipOrLoop()
+    {
+        DemuxerPtsDiscontinuityGuard guard = default;
+
+        guard.OnSeek(120_000 * Ms);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.Accept, guard.Evaluate(120_000 * Ms, 21 * Ms, isLive: false).Action);
+
+        guard.OnSeek(35_000 * Ms);
+        FeedSequential(ref guard, 35_000, 39_979, 21);
+
+        var rec = guard.Evaluate(120_000 * Ms, 21 * Ms, isLive: false);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.RecoverSeek, rec.Action);
+        Assert.True(guard.RecoveryPending);
+        Assert.Equal(1, guard.RecoveryCount);
+
+        // 二次精确寻址失败：复位连续锚点与 recoveryPending，保留高位索引与已尝试标记
+        guard.OnExactBoundarySeekFailed();
+        Assert.False(guard.RecoveryPending);
+        Assert.Equal(DemuxerPtsDiscontinuityGuard.NoPts, guard.LastPtsTicks);
+        Assert.True(guard.HasBackwardSeekBelowHighWater);
+        Assert.Equal(120_000 * Ms, guard.HighWaterPtsTicks);
+
+        // 随后实际流若停在旧分片附近：直接 Accept 并重新锚定，绝不误触发 SkipRewoundToForward
+        var afterFail = guard.Evaluate(35_000 * Ms, 21 * Ms, isLive: false);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.Accept, afterFail.Action);
+        Assert.Equal(35_000 * Ms, guard.LastPtsTicks);
+
+        // 在同一锚点 (~40s) 内不再死循环重试，推进到下一分片 (~45s) 后仍可继续恢复
+        FeedSequential(ref guard, 35_021, 39_979, 21);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.Accept, guard.Evaluate(120_000 * Ms, 21 * Ms, isLive: false).Action);
+        Assert.Equal(1, guard.RecoveryCount);
+
+        guard.OnAnchorReset();
+        FeedSequential(ref guard, 40_000, 44_979, 21);
+        Assert.Equal(DemuxerPtsDiscontinuityAction.RecoverSeek, guard.Evaluate(120_000 * Ms, 21 * Ms, isLive: false).Action);
+        Assert.Equal(2, guard.RecoveryCount);
+    }
 }

@@ -447,7 +447,7 @@ public class ExternalAudioClockTests
             Status.Playing, false, false, true, audioEnabled: false, false, false, false, false, false, false, true, false);
         Assert.Equal(default, disabled);
 
-        // 2) 外置时钟已清空、Playing 态且管线/设备/Screamer 均未启动 -> 三项全拉起
+        // 2) 外置时钟已清空、Playing 态且管线/设备/Screamer 均未启动 -> 先拉起解复用解码与设备初始化，设备未就绪前不启动 Screamer
         var fullWake = Player.PlanEnsureNativeAudioStarted(
             Status.Playing,
             requiresBuffering: false,
@@ -464,7 +464,26 @@ public class ExternalAudioClockTests
             screamerAudioRunning: false);
         Assert.True(fullWake.StartDemuxerAndDecoder);
         Assert.True(fullWake.EnsureAudioDeviceInitialized);
-        Assert.True(fullWake.StartAudioScreamer);
+        Assert.False(fullWake.StartAudioScreamer);
+
+        // 2b) 设备就绪后 -> 计划启动 Screamer
+        var readyWake = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing,
+            requiresBuffering: false,
+            externalAudioActive: false,
+            audioOpenedRealtime: true,
+            audioEnabled: true,
+            audioDecoderDisposed: false,
+            audioDecoderRunning: false,
+            onVideoDemuxer: false,
+            audioDemuxerDisposed: false,
+            audioDemuxerRunning: false,
+            audioDeviceReady: true,
+            videoOpened: true,
+            screamerAudioRunning: false);
+        Assert.True(readyWake.StartDemuxerAndDecoder);
+        Assert.False(readyWake.EnsureAudioDeviceInitialized);
+        Assert.True(readyWake.StartAudioScreamer);
 
         // 3) 仅 AudioDemuxer 停止 -> 仍拉起解复用与解码
         var demuxerStopped = Player.PlanEnsureNativeAudioStarted(
