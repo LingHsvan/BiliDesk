@@ -68,6 +68,12 @@ public interface IPlayerEngine : IDisposable
         int sampleRate = 48_000,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 异步执行音频链路软重置（区分“用户禁轨”与“音频自愈软重置”）：
+    /// 路由 A 后台持锁重建 XAudio2、路由 B 重同步 WinRT 会话、路由 C 保持 WASAPI 直通重建。
+    /// </summary>
+    Task<bool> SoftResetAudioAsync(CancellationToken cancellationToken = default);
+
     void Stop();
 
     long ReadEstimatedFrameNumber();

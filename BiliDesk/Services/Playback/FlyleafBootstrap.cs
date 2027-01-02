@@ -98,8 +98,15 @@ public static class FlyleafBootstrap
 
             started = true;
             startEngine(ffmpegPath);
-            lastError = null;
-            return isEngineLoaded();
+            if (isEngineLoaded())
+            {
+                lastError = null;
+                return true;
+            }
+
+            lastError = new InvalidOperationException(
+                $"Flyleaf Engine.Start 未抛异常但引擎未能进入就绪状态 (ffmpegPath='{ffmpegPath}')");
+            return false;
         }
         catch (Exception ex)
         {

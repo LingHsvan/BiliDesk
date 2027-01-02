@@ -145,8 +145,6 @@ public sealed class StallRecoveryPolicy
             return;
         }
 
-        if (_gaveUp) return;
-
         if (posMs >= 0)
         {
             // 若发生关键帧吸附回弹/明显倒退, 重新计算稳定推进窗口

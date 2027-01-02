@@ -361,7 +361,9 @@ public sealed class VideoPreviewService
         private WriteableBitmap? _frame;
         private int _uiPumpQueued;
         private int _teardownStarted;
+        private int _renderExited;
         private int _openFailedNotified;
+        private Timer? _teardownTimeoutTimer;
         private volatile bool _disposed;
         private bool _runtimeRegistered;
 
@@ -523,6 +525,9 @@ public sealed class VideoPreviewService
                 }
                 if (ShouldNotifyPreviewOpenFailed(failedToOpen, _disposed))
                     NotifyOpenFailed();
+                Interlocked.Exchange(ref _renderExited, 1);
+                var timer = Interlocked.Exchange(ref _teardownTimeoutTimer, null);
+                try { timer?.Dispose(); } catch { }
             }
         }
 
@@ -595,12 +600,23 @@ public sealed class VideoPreviewService
                 }
             }
             var renderThread = _renderThread;
-            if (renderThread.IsAlive && renderThread != Thread.CurrentThread)
+            if (Volatile.Read(ref _renderExited) == 0 && renderThread.IsAlive && renderThread != Thread.CurrentThread)
             {
-                Task.Run(() => WaitForRenderThreadExit(
-                    renderThread,
-                    TeardownJoinTimeoutMs,
-                    msg => App.ReportError(new TimeoutException(msg))));
+                // 使用无阻塞定时器替代 ThreadPool 反复同步 Join(5000)，避免快速悬停/移开耗尽线程池
+                var timer = new Timer(_ =>
+                {
+                    var old = Interlocked.Exchange(ref _teardownTimeoutTimer, null);
+                    try { old?.Dispose(); } catch { }
+                    if (Volatile.Read(ref _renderExited) == 0 && renderThread.IsAlive)
+                        App.ReportError(new TimeoutException($"[VideoPreview] 渲染线程在 {TeardownJoinTimeoutMs}ms 内未退出"));
+                }, null, TeardownJoinTimeoutMs, Timeout.Infinite);
+                var prev = Interlocked.Exchange(ref _teardownTimeoutTimer, timer);
+                try { prev?.Dispose(); } catch { }
+                if (Volatile.Read(ref _renderExited) != 0 || !renderThread.IsAlive)
+                {
+                    var created = Interlocked.Exchange(ref _teardownTimeoutTimer, null);
+                    try { created?.Dispose(); } catch { }
+                }
             }
         }
     }
