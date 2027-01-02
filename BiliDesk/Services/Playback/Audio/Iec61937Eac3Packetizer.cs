@@ -91,6 +91,10 @@ public sealed class Iec61937Eac3Packetizer
                 _filledBytes = data.Length;
                 _independentFrames = 1;
             }
+            else if (bsid <= 10)
+            {
+                _deferUntilNextIndependent = false;
+            }
             burst = prevFrame;
             return true;
         }
@@ -100,10 +104,21 @@ public sealed class Iec61937Eac3Packetizer
 
         if (_filledBytes + data.Length > MaxPayloadBytes)
         {
-            if (_filledBytes > 0 && _independentFrames >= _targetRepeat)
+            if (_filledBytes > 0 && _independentFrames > 0)
             {
                 var prevFrame = BuildBurstFrame(_buffer.AsSpan(0, _filledBytes), _burstPtsTicks);
                 ClearBurstBuffer();
+                if (!isDependentSubstream && data.Length <= MaxPayloadBytes)
+                {
+                    BeginNewGroup(data, ptsTicks, bsid, fscod);
+                    data.CopyTo(_buffer);
+                    _filledBytes = data.Length;
+                    _independentFrames = 1;
+                }
+                else
+                {
+                    _deferUntilNextIndependent = false;
+                }
                 burst = prevFrame;
                 return true;
             }
@@ -117,6 +132,10 @@ public sealed class Iec61937Eac3Packetizer
         // 仅在独立帧（bsid <= 10 或 strmtyp != 1）时累加计数；附属 Atmos/7.1 子流并入当前聚合缓存。
         if (!isDependentSubstream)
             _independentFrames++;
+
+        // E-AC-3 (bsid > 10) 切回标准 AC-3 (bsid <= 10) 时复位延迟标志，避免首包滞留。
+        if (bsid <= 10)
+            _deferUntilNextIndependent = false;
 
         if (_independentFrames < _targetRepeat)
             return false;

@@ -59,6 +59,8 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     internal int QueuedBurstCount { get { lock (_queueGate) return _queue.Count; } }
     internal bool IsRunningForTest => _running;
     internal bool HasQueueSpaceForTest => _queueHasSpace.IsSet;
+    internal int FlushEpochForTest => Volatile.Read(ref _flushEpoch);
+    internal long UnderrunSilenceRemainderForTest { get { lock (_queueGate) return _underrunSilenceBytesRemainder; } }
 
     public event Action<string>? Faulted;
 
@@ -70,6 +72,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             _anchored = false;
             lock (_queueGate)
             {
+                _underrunSilenceBytesRemainder = 0;
                 _queue.Clear();
                 Interlocked.Increment(ref _flushEpoch);
                 _queueHasSpace.Set();
@@ -77,7 +80,6 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
         _negotiatedSampleRate = negotiatedSampleRate;
         _negotiatedBytesPerSec = negotiatedSampleRate == 44_100 ? 705_600u : 768_000u;
-        _underrunSilenceBytesRemainder = 0;
         _clock = clock;
         _audioClient = audioClient;
         _bufferFrames = Iec61937Eac3Packetizer.FrameSizeBytes / WaveFormatExtensibleIec61937.DefaultBlockAlign;
@@ -108,6 +110,9 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     }
 
     internal void SignalFaultForTest(string reason) => SignalFault(reason);
+
+    internal void RecordUnderrunSilenceBytesForTest(int bytes, int expectedEpoch)
+        => RecordUnderrunSilenceBytes(bytes, expectedEpoch);
 
     /// <summary>等待直通发送队列出现空闲槽位，供 AudioDecoder 在获取 lockCodecCtx 前施加背压。</summary>
     public bool WaitForQueueCapacity(CancellationToken cancellationToken)
@@ -195,9 +200,9 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         {
             _packetizer.Reset();
             _anchored = false;
-            Interlocked.Exchange(ref _underrunSilenceBytesRemainder, 0);
             lock (_queueGate)
             {
+                _underrunSilenceBytesRemainder = 0;
                 _queue.Clear();
                 Interlocked.Increment(ref _flushEpoch);
                 _queueHasSpace.Set();
@@ -235,6 +240,119 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
     }
 
+    private void SignalFaultIfNotDisposed(string reason)
+    {
+        if (_disposed) return;
+        SignalFault(reason);
+    }
+
+    private static void SafeReleaseCom<T>(ref T? comObj) where T : class
+    {
+        var current = comObj;
+        comObj = null;
+        if (current != null && Marshal.IsComObject(current))
+        {
+            try { Marshal.ReleaseComObject(current); } catch { }
+        }
+    }
+
+    private static void ReleaseLocalResources(
+        ref IComAudioClock? audioClockCom,
+        ref IAudioRenderClient? renderClient,
+        ref IAudioClient? audioClient,
+        ref IMMDevice? device,
+        ref IMMDeviceEnumerator? enumerator,
+        ref AutoResetEvent? bufferEvent)
+    {
+        SafeReleaseCom(ref audioClockCom);
+        SafeReleaseCom(ref renderClient);
+        SafeReleaseCom(ref audioClient);
+        SafeReleaseCom(ref device);
+        SafeReleaseCom(ref enumerator);
+        var ev = bufferEvent;
+        bufferEvent = null;
+        try { ev?.Dispose(); } catch { }
+    }
+
+    internal static int SetEventHandleSafe(IAudioClient client, AutoResetEvent bufferEvent)
+    {
+        var handle = bufferEvent.SafeWaitHandle;
+        bool addedRef = false;
+        try
+        {
+            handle.DangerousAddRef(ref addedRef);
+            return client.SetEventHandle(handle.DangerousGetHandle());
+        }
+        finally
+        {
+            if (addedRef)
+                handle.DangerousRelease();
+        }
+    }
+
+    internal bool TryPublishInitializedResources(
+        ref IMMDeviceEnumerator? enumerator,
+        ref IMMDevice? device,
+        ref IAudioClient? audioClient,
+        ref IAudioRenderClient? renderClient,
+        ref IComAudioClock? audioClockCom,
+        ref AutoResetEvent? bufferEvent,
+        ref WasapiExclusiveAudioClock? clock,
+        uint bufferFrames,
+        int sampleRate,
+        uint bytesPerSec,
+        Guid subFormat,
+        CancellationToken cancellationToken,
+        Action? startRenderThread = null)
+    {
+        // 统一锁序 _stateGate -> _renderIoGate，与 Dispose() -> CleanupCom() 严格互斥发布到实例字段。
+        lock (_stateGate)
+        {
+            lock (_renderIoGate)
+            {
+                if (_disposed || cancellationToken.IsCancellationRequested)
+                    return false;
+
+                _enumerator = enumerator;
+                enumerator = null;
+                _device = device;
+                device = null;
+                _audioClient = audioClient;
+                audioClient = null;
+                _renderClient = renderClient;
+                renderClient = null;
+                _audioClockCom = audioClockCom;
+                audioClockCom = null;
+                _bufferEvent = bufferEvent;
+                bufferEvent = null;
+                _clock = clock;
+                clock = null;
+                _bufferFrames = bufferFrames;
+                _negotiatedSampleRate = sampleRate;
+                _negotiatedBytesPerSec = bytesPerSec;
+                _negotiatedSubFormat = subFormat;
+                _running = true;
+                _paused = true;
+
+                if (startRenderThread != null)
+                {
+                    startRenderThread();
+                }
+                else
+                {
+                    _renderThread = new Thread(RenderLoop)
+                    {
+                        IsBackground = true,
+                        Priority = ThreadPriority.Highest,
+                        Name = "BiliDesk.WasapiIec61937",
+                    };
+                    _renderThread.Start();
+                }
+                return true;
+            }
+        }
+    }
+
     public Task<bool> StartAsync(AudioRouteRequest request, CancellationToken cancellationToken = default)
     {
         if (_disposed || cancellationToken.IsCancellationRequested) return Task.FromResult(false);
@@ -243,40 +361,54 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         int sampleRate = request.SampleRate > 0 ? request.SampleRate : 48_000;
         if (sampleRate != 48_000 && sampleRate != 44_100)
         {
-            SignalFault($"采样率 {sampleRate}Hz 不支持 HDMI IEC 61937 直通");
+            SignalFaultIfNotDisposed($"采样率 {sampleRate}Hz 不支持 HDMI IEC 61937 直通");
             return Task.FromResult(false);
         }
+
+        IMMDeviceEnumerator? localEnumerator = null;
+        IMMDevice? localDevice = null;
+        IAudioClient? localAudioClient = null;
+        IAudioRenderClient? localRenderClient = null;
+        IComAudioClock? localAudioClockCom = null;
+        AutoResetEvent? localBufferEvent = null;
+        WasapiExclusiveAudioClock? localClock = null;
 
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed) return Task.FromResult(false);
+
             var enumType = Type.GetTypeFromCLSID(WasapiGuids.ClsidMMDeviceEnumerator);
             if (enumType == null)
             {
-                SignalFault("无法定位 MMDeviceEnumerator COM 类");
+                SignalFaultIfNotDisposed("无法定位 MMDeviceEnumerator COM 类");
                 return Task.FromResult(false);
             }
 
-            _enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType)!;
+            localEnumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType)!;
             cancellationToken.ThrowIfCancellationRequested();
-            if (_enumerator.GetDefaultAudioEndpoint(WasapiConstants.E_RENDER, WasapiConstants.E_CONSOLE, out _device) < 0 || _device == null)
+            if (_disposed) return Task.FromResult(false);
+
+            if (localEnumerator.GetDefaultAudioEndpoint(WasapiConstants.E_RENDER, WasapiConstants.E_CONSOLE, out localDevice) < 0 || localDevice == null)
             {
-                SignalFault("未找到默认音频输出设备");
-                CleanupCom();
+                SignalFaultIfNotDisposed("未找到默认音频输出设备");
                 return Task.FromResult(false);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed) return Task.FromResult(false);
+
             var iidAc = WasapiGuids.IidIAudioClient;
-            if (_device.Activate(ref iidAc, WasapiConstants.CLSCTX_ALL, IntPtr.Zero, out var acObj) < 0 || acObj is not IAudioClient client)
+            if (localDevice.Activate(ref iidAc, WasapiConstants.CLSCTX_ALL, IntPtr.Zero, out var acObj) < 0 || acObj is not IAudioClient client)
             {
-                SignalFault("无法激活 IAudioClient");
-                CleanupCom();
+                SignalFaultIfNotDisposed("无法激活 IAudioClient");
                 return Task.FromResult(false);
             }
-            _audioClient = client;
+            localAudioClient = client;
 
             WaveFormatExtensibleIec61937 chosenFormat = default;
+            Guid localSubFormat = default;
+            uint localBytesPerSec = 768_000;
             bool negotiated = false;
             int fmtSize = Marshal.SizeOf<WaveFormatExtensibleIec61937>();
             IntPtr fmtPtr = Marshal.AllocHGlobal(fmtSize);
@@ -285,17 +417,17 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 foreach (var subFormat in WaveFormatExtensibleIec61937.Eac3SubFormatPreference)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (_disposed) return Task.FromResult(false);
                     if (!WaveFormatExtensibleIec61937.TryCreateForEac3(sampleRate, request.Channels > 0 ? request.Channels : 6, subFormat, out var candidate))
                         continue;
                     Marshal.StructureToPtr(candidate, fmtPtr, false);
-                    int hr = client.IsFormatSupported(WasapiConstants.AUDCLNT_SHAREMODE_EXCLUSIVE, fmtPtr, out var closest);
+                    int hr = localAudioClient.IsFormatSupported(WasapiConstants.AUDCLNT_SHAREMODE_EXCLUSIVE, fmtPtr, out var closest);
                     if (closest != IntPtr.Zero) Marshal.FreeCoTaskMem(closest);
                     if (hr == 0)
                     {
                         chosenFormat = candidate;
-                        _negotiatedSubFormat = subFormat;
-                        _negotiatedSampleRate = sampleRate;
-                        _negotiatedBytesPerSec = candidate.nAvgBytesPerSec;
+                        localSubFormat = subFormat;
+                        localBytesPerSec = candidate.nAvgBytesPerSec;
                         negotiated = true;
                         break;
                     }
@@ -303,39 +435,39 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
 
                 if (!negotiated)
                 {
-                    SignalFault("当前输出设备不支持 E-AC-3 Atmos/DD+ IEC 61937 独占模式");
-                    CleanupCom();
+                    SignalFaultIfNotDisposed("当前输出设备不支持 E-AC-3 Atmos/DD+ IEC 61937 独占模式");
                     return Task.FromResult(false);
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
+                if (_disposed) return Task.FromResult(false);
                 Marshal.StructureToPtr(chosenFormat, fmtPtr, false);
-                client.GetDevicePeriod(out long defaultPeriod, out long minPeriod);
+                localAudioClient.GetDevicePeriod(out long defaultPeriod, out long minPeriod);
                 // 32ms ~ 64ms 缓冲，对齐 24576 字节帧周期（192kHz × 4B/frame = 768,000 B/s → 1 帧 = 32ms）
                 long preferredDuration = Math.Max(minPeriod, 320_000L * 2);
                 long fallbackDuration = defaultPeriod > 0 ? Math.Max(minPeriod, defaultPeriod) : minPeriod;
                 long bufferDuration = preferredDuration;
 
-                int initHr = InitializeWithAlignment(ref client, iidAc, chosenFormat.nSamplesPerSec, fmtPtr, ref bufferDuration);
+                int initHr = InitializeWithAlignment(localDevice, ref localAudioClient, iidAc, chosenFormat.nSamplesPerSec, fmtPtr, ref bufferDuration);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (_disposed) return Task.FromResult(false);
                 if ((initHr == AudclntEBufferSizeError || initHr == AudclntEInvalidDevicePeriod) &&
                     fallbackDuration > 0 && fallbackDuration != preferredDuration)
                 {
                     bufferDuration = fallbackDuration;
-                    if (!ReactivateAudioClient(ref client, iidAc))
+                    if (!ReactivateAudioClient(localDevice, ref localAudioClient, iidAc))
                     {
-                        SignalFault("回退 defaultPeriod 后重新激活 IAudioClient 失败");
-                        CleanupCom();
+                        SignalFaultIfNotDisposed("回退 defaultPeriod 后重新激活 IAudioClient 失败");
                         return Task.FromResult(false);
                     }
                     cancellationToken.ThrowIfCancellationRequested();
-                    initHr = InitializeWithAlignment(ref client, iidAc, chosenFormat.nSamplesPerSec, fmtPtr, ref bufferDuration);
+                    if (_disposed) return Task.FromResult(false);
+                    initHr = InitializeWithAlignment(localDevice, ref localAudioClient, iidAc, chosenFormat.nSamplesPerSec, fmtPtr, ref bufferDuration);
                 }
 
                 if (initHr < 0)
                 {
-                    SignalFault($"IAudioClient 独占初始化失败: 0x{initHr:X8}");
-                    CleanupCom();
+                    SignalFaultIfNotDisposed($"IAudioClient 独占初始化失败: 0x{initHr:X8}");
                     return Task.FromResult(false);
                 }
             }
@@ -345,105 +477,115 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            _bufferEvent = new AutoResetEvent(false);
-            if (_audioClient.SetEventHandle(_bufferEvent.SafeWaitHandle.DangerousGetHandle()) < 0)
+            if (_disposed || localAudioClient == null) return Task.FromResult(false);
+
+            localBufferEvent = new AutoResetEvent(false);
+            if (SetEventHandleSafe(localAudioClient, localBufferEvent) < 0)
             {
-                SignalFault("SetEventHandle 失败");
-                CleanupCom();
+                SignalFaultIfNotDisposed("SetEventHandle 失败");
                 return Task.FromResult(false);
             }
 
-            int bufSizeHr = _audioClient.GetBufferSize(out _bufferFrames);
-            if (bufSizeHr < 0 || _bufferFrames == 0)
+            int bufSizeHr = localAudioClient.GetBufferSize(out uint localBufferFrames);
+            if (bufSizeHr < 0 || localBufferFrames == 0)
             {
-                SignalFault(bufSizeHr < 0 ? $"GetBufferSize 失败: 0x{bufSizeHr:X8}" : "WASAPI 缓冲帧数为 0");
-                CleanupCom();
+                SignalFaultIfNotDisposed(bufSizeHr < 0 ? $"GetBufferSize 失败: 0x{bufSizeHr:X8}" : "WASAPI 缓冲帧数为 0");
                 return Task.FromResult(false);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed) return Task.FromResult(false);
+
             var iidRc = WasapiGuids.IidIAudioRenderClient;
-            if (_audioClient.GetService(ref iidRc, out var rcObj) < 0 || rcObj is not IAudioRenderClient rc)
+            if (localAudioClient.GetService(ref iidRc, out var rcObj) < 0 || rcObj is not IAudioRenderClient rc)
             {
-                SignalFault("获取 IAudioRenderClient 失败");
-                CleanupCom();
+                SignalFaultIfNotDisposed("获取 IAudioRenderClient 失败");
                 return Task.FromResult(false);
             }
-            _renderClient = rc;
+            localRenderClient = rc;
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed) return Task.FromResult(false);
+
             var iidClk = WasapiGuids.IidIAudioClock;
-            if (_audioClient.GetService(ref iidClk, out var clkObj) < 0 || clkObj is not IComAudioClock clk)
+            if (localAudioClient.GetService(ref iidClk, out var clkObj) < 0 || clkObj is not IComAudioClock clk)
             {
-                SignalFault("获取 IAudioClock 失败");
-                CleanupCom();
+                SignalFaultIfNotDisposed("获取 IAudioClock 失败");
                 return Task.FromResult(false);
             }
-            _audioClockCom = clk;
-            _clock = new WasapiExclusiveAudioClock(new ComAudioClockSource(clk), deferHwOrigin: true) { IsActive = true };
-            _clock.SetPaused(true);
+            localAudioClockCom = clk;
+            localClock = new WasapiExclusiveAudioClock(new ComAudioClockSource(clk), deferHwOrigin: true) { IsActive = true };
+            localClock.SetPaused(true);
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed) return Task.FromResult(false);
+
             // 预填一帧静音数据，避免部分 HDMI 驱动首帧 underflow；保持暂停态直至 Play() 显式启动硬件流
-            int prefillHr = rc.GetBuffer(_bufferFrames, out var prefillPtr);
+            int prefillHr = localRenderClient.GetBuffer(localBufferFrames, out var prefillPtr);
             if (prefillHr < 0)
             {
-                SignalFault($"WASAPI 首帧预填 GetBuffer 失败: 0x{prefillHr:X8}");
-                CleanupCom();
+                SignalFaultIfNotDisposed($"WASAPI 首帧预填 GetBuffer 失败: 0x{prefillHr:X8}");
                 return Task.FromResult(false);
             }
-            FillSilence(prefillPtr, checked((int)(_bufferFrames * WaveFormatExtensibleIec61937.DefaultBlockAlign)));
-            int prefillRelHr = rc.ReleaseBuffer(_bufferFrames, 0);
+            FillSilence(prefillPtr, checked((int)(localBufferFrames * WaveFormatExtensibleIec61937.DefaultBlockAlign)));
+            int prefillRelHr = localRenderClient.ReleaseBuffer(localBufferFrames, 0);
             if (prefillRelHr < 0)
             {
-                SignalFault($"WASAPI 首帧预填 ReleaseBuffer 失败: 0x{prefillRelHr:X8}");
-                CleanupCom();
+                SignalFaultIfNotDisposed($"WASAPI 首帧预填 ReleaseBuffer 失败: 0x{prefillRelHr:X8}");
                 return Task.FromResult(false);
             }
 
-            if (_disposed || cancellationToken.IsCancellationRequested)
-            {
-                CleanupCom();
-                return Task.FromResult(false);
-            }
-
-            _running = true;
-            _paused = true;
-            _renderThread = new Thread(RenderLoop)
-            {
-                IsBackground = true,
-                Priority = ThreadPriority.Highest,
-                Name = "BiliDesk.WasapiIec61937",
-            };
-            _renderThread.Start();
-            return Task.FromResult(true);
+            bool published = TryPublishInitializedResources(
+                ref localEnumerator,
+                ref localDevice,
+                ref localAudioClient,
+                ref localRenderClient,
+                ref localAudioClockCom,
+                ref localBufferEvent,
+                ref localClock,
+                localBufferFrames,
+                sampleRate,
+                localBytesPerSec,
+                localSubFormat,
+                cancellationToken);
+            return Task.FromResult(published);
         }
         catch (OperationCanceledException)
         {
-            CleanupCom();
             return Task.FromResult(false);
         }
         catch (Exception ex)
         {
-            SignalFault($"WASAPI 独占直通启动失败: {ex.Message}");
-            CleanupCom();
+            if (!_disposed && !cancellationToken.IsCancellationRequested)
+                SignalFault($"WASAPI 独占直通启动失败: {ex.Message}");
             return Task.FromResult(false);
+        }
+        finally
+        {
+            localClock?.Detach();
+            ReleaseLocalResources(
+                ref localAudioClockCom,
+                ref localRenderClient,
+                ref localAudioClient,
+                ref localDevice,
+                ref localEnumerator,
+                ref localBufferEvent);
         }
     }
 
-    private bool ReactivateAudioClient(ref IAudioClient client, Guid iidAc)
+    private static bool ReactivateAudioClient(IMMDevice device, ref IAudioClient? client, Guid iidAc)
     {
-        try { Marshal.ReleaseComObject(client); } catch { }
-        _audioClient = null;
-        if (_device == null || _device.Activate(ref iidAc, WasapiConstants.CLSCTX_ALL, IntPtr.Zero, out var acObj) < 0 || acObj is not IAudioClient next)
+        SafeReleaseCom(ref client);
+        if (device.Activate(ref iidAc, WasapiConstants.CLSCTX_ALL, IntPtr.Zero, out var acObj) < 0 || acObj is not IAudioClient next)
             return false;
-        _audioClient = next;
         client = next;
         return true;
     }
 
-    private int InitializeWithAlignment(ref IAudioClient client, Guid iidAc, uint carrierSampleRate, IntPtr fmtPtr, ref long bufferDuration)
+    private static int InitializeWithAlignment(IMMDevice device, ref IAudioClient? client, Guid iidAc, uint carrierSampleRate, IntPtr fmtPtr, ref long bufferDuration)
     {
+        if (client == null) return AudclntEBufferSizeError;
+
         int initHr = client.Initialize(
             WasapiConstants.AUDCLNT_SHAREMODE_EXCLUSIVE,
             WasapiConstants.AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -460,7 +602,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             return getBufHr < 0 ? getBufHr : AudclntEBufferSizeError;
 
         bufferDuration = (long)((10_000_000.0 * alignedFrames / carrierSampleRate) + 0.5);
-        if (!ReactivateAudioClient(ref client, iidAc))
+        if (!ReactivateAudioClient(device, ref client, iidAc) || client == null)
             return AudclntEBufferSizeError;
 
         return client.Initialize(
@@ -502,6 +644,8 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
 
     private bool ExecuteRenderIteration(IAudioRenderClient rc)
     {
+        string? faultReason = null;
+        bool ok = true;
         try
         {
             lock (_renderIoGate)
@@ -514,27 +658,31 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                     return true;
                 if (hr < 0)
                 {
-                    SignalFault($"WASAPI GetBuffer 失败: 0x{hr:X8}");
-                    return false;
+                    faultReason = $"WASAPI GetBuffer 失败: 0x{hr:X8}";
+                    ok = false;
                 }
-
-                int bytesToWrite = checked((int)(_bufferFrames * WaveFormatExtensibleIec61937.DefaultBlockAlign));
-                FillOutputBuffer(dataPtr, bytesToWrite);
-                int relHr = rc.ReleaseBuffer(_bufferFrames, 0);
-                if (relHr < 0)
+                else
                 {
-                    SignalFault($"WASAPI ReleaseBuffer 失败: 0x{relHr:X8}");
-                    return false;
+                    int bytesToWrite = checked((int)(_bufferFrames * WaveFormatExtensibleIec61937.DefaultBlockAlign));
+                    FillOutputBuffer(dataPtr, bytesToWrite);
+                    int relHr = rc.ReleaseBuffer(_bufferFrames, 0);
+                    if (relHr < 0)
+                    {
+                        faultReason = $"WASAPI ReleaseBuffer 失败: 0x{relHr:X8}";
+                        ok = false;
+                    }
                 }
-
-                return true;
             }
         }
         catch (Exception ex)
         {
-            SignalFault($"WASAPI 独占渲染线程异常: {ex.Message}");
-            return false;
+            faultReason = $"WASAPI 独占渲染线程异常: {ex.Message}";
+            ok = false;
         }
+
+        if (faultReason != null)
+            SignalFault(faultReason);
+        return ok;
     }
 
     private void FillSilence(IntPtr dstPtr, int bytesToWrite)
@@ -574,6 +722,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             if (burst == null || offset >= burst.Length)
             {
                 bool hasNext = false;
+                int underrunEpoch = currentEpoch;
                 Iec61937BurstFrame next = default;
                 lock (_queueGate)
                 {
@@ -586,6 +735,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                         continue;
                     }
 
+                    underrunEpoch = epochNow;
                     hasNext = _queue.TryDequeue(out next);
                     if (_queue.Count < MaxQueuedBursts)
                         _queueHasSpace.Set();
@@ -603,7 +753,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                     // 短暂欠载写静音帧以维持 HDMI 功放锁定，并向时钟扣除静音时长防止音画永久偏移
                     int chunk = Math.Min(bytesToWrite - written, _silenceBurst.Length);
                     Marshal.Copy(_silenceBurst, 0, dstPtr + written, chunk);
-                    RecordUnderrunSilenceBytes(chunk);
+                    RecordUnderrunSilenceBytes(chunk, underrunEpoch);
                     written += chunk;
                     continue;
                 }
@@ -616,25 +766,36 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
     }
 
-    private void RecordUnderrunSilenceBytes(int bytes)
+    private void RecordUnderrunSilenceBytes(int bytes, int expectedEpoch)
     {
         if (bytes <= 0 || _negotiatedBytesPerSec == 0) return;
-        long total = Interlocked.Add(ref _underrunSilenceBytesRemainder, bytes);
-        long ticks = (long)((UInt128)total * 10_000_000UL / _negotiatedBytesPerSec);
-        if (ticks <= 0) return;
-        long consumed = (long)((UInt128)ticks * _negotiatedBytesPerSec / 10_000_000UL);
-        Interlocked.Add(ref _underrunSilenceBytesRemainder, -consumed);
-        _clock?.RecordUnderrunSilence(ticks);
+        lock (_queueGate)
+        {
+            if (_flushEpoch != expectedEpoch)
+                return;
+
+            long total = _underrunSilenceBytesRemainder + bytes;
+            long ticks = (long)((UInt128)total * 10_000_000UL / _negotiatedBytesPerSec);
+            if (ticks <= 0)
+            {
+                _underrunSilenceBytesRemainder = total;
+                return;
+            }
+            long consumed = (long)((UInt128)ticks * _negotiatedBytesPerSec / 10_000_000UL);
+            _underrunSilenceBytesRemainder = Math.Max(0, total - consumed);
+            _clock?.RecordUnderrunSilence(ticks);
+        }
     }
 
-    private void RestartAudioClientLocked(IAudioClient ac, string errorPrefix)
+    private void RestartAudioClientLocked(IAudioClient ac, string errorPrefix, out string? faultReason)
     {
+        faultReason = null;
         try
         {
             int hr = ac.Start();
             if (hr < 0 && hr != AudclntENotStopped)
             {
-                SignalFault($"{errorPrefix}失败: 0x{hr:X8}");
+                faultReason = $"{errorPrefix}失败: 0x{hr:X8}";
                 return;
             }
             _clock?.SetPaused(false);
@@ -643,12 +804,13 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
         catch (Exception ex)
         {
-            SignalFault($"{errorPrefix}异常: {ex.Message}");
+            faultReason = $"{errorPrefix}异常: {ex.Message}";
         }
     }
 
     public void Play()
     {
+        string? faultReason = null;
         // 统一锁序 _stateGate -> _renderIoGate，防止 CleanupCom 在 RestartAudioClientLocked 执行期间提前释放 COM RCW
         lock (_stateGate)
         {
@@ -657,9 +819,11 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 if (_disposed || !_running || !_paused) return;
                 var ac = _audioClient;
                 if (ac == null) return;
-                RestartAudioClientLocked(ac, "IAudioClient.Start ");
+                RestartAudioClientLocked(ac, "IAudioClient.Start ", out faultReason);
             }
         }
+        if (faultReason != null)
+            SignalFault(faultReason);
     }
 
     public void Pause()
@@ -677,6 +841,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
 
     public void Seek(double seconds)
     {
+        string? faultReason = null;
         lock (_stateGate)
         {
             bool wasPaused = _paused;
@@ -690,9 +855,11 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 if (double.IsFinite(seconds) && seconds >= 0)
                     _clock?.ResetAnchor((long)Math.Round(seconds * 10_000_000.0));
                 if (!wasPaused && _running && !_disposed && _audioClient is { } ac)
-                    RestartAudioClientLocked(ac, "Seek 后重启 IAudioClient.Start ");
+                    RestartAudioClientLocked(ac, "Seek 后重启 IAudioClient.Start ", out faultReason);
             }
         }
+        if (faultReason != null)
+            SignalFault(faultReason);
     }
 
     /// <summary>
@@ -748,21 +915,21 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     {
         _clock?.Detach();
         AutoResetEvent? ev;
-        // 统一锁序 _stateGate -> _renderIoGate，与 Play/Pause/Seek/Stop 互斥释放并置空 COM 对象
+        // 统一锁序 _stateGate -> _renderIoGate，与 StartAsync 发布/Play/Pause/Seek/Stop 互斥释放并置空 COM 对象
         lock (_stateGate)
         {
             lock (_renderIoGate)
             {
-                if (_audioClockCom != null) { try { Marshal.ReleaseComObject(_audioClockCom); } catch { } _audioClockCom = null; }
-                if (_renderClient != null) { try { Marshal.ReleaseComObject(_renderClient); } catch { } _renderClient = null; }
-                if (_audioClient != null) { try { Marshal.ReleaseComObject(_audioClient); } catch { } _audioClient = null; }
-                if (_device != null) { try { Marshal.ReleaseComObject(_device); } catch { } _device = null; }
-                if (_enumerator != null) { try { Marshal.ReleaseComObject(_enumerator); } catch { } _enumerator = null; }
+                SafeReleaseCom(ref _audioClockCom);
+                SafeReleaseCom(ref _renderClient);
+                SafeReleaseCom(ref _audioClient);
+                SafeReleaseCom(ref _device);
+                SafeReleaseCom(ref _enumerator);
                 ev = _bufferEvent;
                 _bufferEvent = null;
             }
         }
-        ev?.Dispose();
+        try { ev?.Dispose(); } catch { }
     }
 
     public void Dispose()

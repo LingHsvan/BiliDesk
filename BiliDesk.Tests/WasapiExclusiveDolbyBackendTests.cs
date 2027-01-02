@@ -567,4 +567,325 @@ public class WasapiExclusiveDolbyBackendTests
         backend.Dispose();
         Assert.False(backend.FlushEndOfStream());
     }
+
+    private sealed class EventHandleCaptureAudioClient : IAudioClient
+    {
+        public IntPtr CapturedHandle { get; private set; }
+        public int Initialize(int shareMode, uint streamFlags, long hnsBufferDuration, long hnsPeriodicity, IntPtr pFormat, IntPtr audioSessionGuid) => 0;
+        public int GetBufferSize(out uint pNumBufferFrames) { pNumBufferFrames = 6144; return 0; }
+        public int GetStreamLatency(out long phnsLatency) { phnsLatency = 0; return 0; }
+        public int GetCurrentPadding(out uint pNumPaddingFrames) { pNumPaddingFrames = 0; return 0; }
+        public int IsFormatSupported(int shareMode, IntPtr pFormat, out IntPtr ppClosestMatch) { ppClosestMatch = IntPtr.Zero; return 0; }
+        public int GetMixFormat(out IntPtr ppDeviceFormat) { ppDeviceFormat = IntPtr.Zero; return 0; }
+        public int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod) { phnsDefaultDevicePeriod = 0; phnsMinimumDevicePeriod = 0; return 0; }
+        public int Start() => 0;
+        public int Stop() => 0;
+        public int Reset() => 0;
+        public int SetEventHandle(IntPtr eventHandle) { CapturedHandle = eventHandle; return 0; }
+        public int GetService(ref Guid riid, out object ppv) { ppv = null!; return unchecked((int)0x80004002); }
+    }
+
+    [Fact]
+    public async Task StartAsync_AfterDispose_ReturnsFalseWithoutFaulting()
+    {
+        var backend = new WasapiExclusiveDolbyBackend();
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+
+        backend.Dispose();
+
+        var validReq = new AudioRouteRequest
+        {
+            AudioTrackId = 30250,
+            AudioCodecs = "ec-3",
+            SampleRate = 48_000,
+            Channels = 6,
+            PassthroughEnabled = true,
+        };
+        var invalidRateReq = validReq with { SampleRate = 32_000 };
+
+        Assert.False(await backend.StartAsync(validReq, CancellationToken.None));
+        Assert.False(await backend.StartAsync(invalidRateReq, CancellationToken.None));
+        Assert.Equal(0, faultCount);
+    }
+
+    [Fact]
+    public void TryPublishInitializedResources_RejectsDisposedAndCanceled_AndSetEventHandleSafeBalancesRefCount()
+    {
+        var backend = new WasapiExclusiveDolbyBackend();
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDevice? device = null;
+        IAudioClient? audioClient = new EventHandleCaptureAudioClient();
+        IAudioRenderClient? renderClient = null;
+        IComAudioClock? clockCom = null;
+        AutoResetEvent? ev = new(false);
+        WasapiExclusiveAudioClock? clock = null;
+
+        try
+        {
+            Assert.Equal(0, WasapiExclusiveDolbyBackend.SetEventHandleSafe(audioClient, ev));
+            Assert.NotEqual(IntPtr.Zero, ((EventHandleCaptureAudioClient)audioClient).CapturedHandle);
+
+            // 取消令牌：拒绝发布并保留本地引用交由调用方释放
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            int threadStarts = 0;
+            Assert.False(backend.TryPublishInitializedResources(
+                ref enumerator, ref device, ref audioClient, ref renderClient, ref clockCom, ref ev, ref clock,
+                bufferFrames: 6144, sampleRate: 48_000, bytesPerSec: 768_000, Guid.Empty, cts.Token,
+                startRenderThread: () => threadStarts++));
+            Assert.Equal(0, threadStarts);
+            Assert.NotNull(ev);
+            Assert.False(backend.IsRunningForTest);
+
+            // 已销毁：拒绝发布且不触发 Faulted
+            backend.Dispose();
+            Assert.False(backend.TryPublishInitializedResources(
+                ref enumerator, ref device, ref audioClient, ref renderClient, ref clockCom, ref ev, ref clock,
+                bufferFrames: 6144, sampleRate: 48_000, bytesPerSec: 768_000, Guid.Empty, CancellationToken.None,
+                startRenderThread: () => threadStarts++));
+            Assert.Equal(0, threadStarts);
+            Assert.NotNull(ev);
+            Assert.False(backend.IsRunningForTest);
+            Assert.Equal(0, faultCount);
+        }
+        finally
+        {
+            ev?.Dispose();
+        }
+        Assert.Throws<ObjectDisposedException>(() => ev.WaitOne(0));
+    }
+
+    [Fact]
+    public async Task TryPublishInitializedResources_ConcurrentWithDispose_NeverFaultsOrLeaksRunningState()
+    {
+        var enteredStart = new ManualResetEventSlim(false);
+        var releaseStart = new ManualResetEventSlim(false);
+        var blockingAc = new FakeAudioClient(() =>
+        {
+            enteredStart.Set();
+            Assert.True(releaseStart.Wait(TimeSpan.FromSeconds(5)));
+            return 0;
+        });
+
+        var backend = new WasapiExclusiveDolbyBackend();
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+        backend.EnableTestSession(48_000, clock: null, audioClient: blockingAc);
+        backend.Pause();
+
+        // 持锁阻塞 Dispose，使并发 TryPublishInitializedResources 与 Dispose 在 _stateGate -> _renderIoGate 上严格串行
+        var playTask = Task.Run(() => backend.Play());
+        Assert.True(enteredStart.Wait(TimeSpan.FromSeconds(2)));
+
+        var disposeTask = Task.Run(() => backend.Dispose());
+        await Task.Delay(50);
+
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDevice? device = null;
+        IAudioClient? audioClient = new EventHandleCaptureAudioClient();
+        IAudioRenderClient? renderClient = null;
+        IComAudioClock? clockCom = null;
+        AutoResetEvent? ev = new(false);
+        WasapiExclusiveAudioClock? clock = null;
+        int threadStarts = 0;
+
+        var publishTask = Task.Run(() => backend.TryPublishInitializedResources(
+            ref enumerator, ref device, ref audioClient, ref renderClient, ref clockCom, ref ev, ref clock,
+            bufferFrames: 6144, sampleRate: 48_000, bytesPerSec: 768_000, Guid.Empty, CancellationToken.None,
+            startRenderThread: () => threadStarts++));
+
+        await Task.Delay(50);
+        Assert.False(disposeTask.IsCompleted);
+        Assert.False(publishTask.IsCompleted);
+
+        releaseStart.Set();
+        await Task.WhenAll(playTask, disposeTask, publishTask).WaitAsync(TimeSpan.FromSeconds(5));
+
+        bool published = await publishTask;
+        if (!published)
+        {
+            Assert.Equal(0, threadStarts);
+            Assert.NotNull(ev);
+            ev!.Dispose();
+        }
+        else
+        {
+            // 若 publish 先拿到锁，随后 Dispose 必须已完成清理并关闭事件句柄
+            Assert.Null(ev);
+        }
+
+        Assert.False(backend.IsRunningForTest);
+        Assert.Equal(0, faultCount);
+    }
+
+    private sealed class FullFakeRenderClient(
+        Func<uint, (int hr, IntPtr ptr)> onGetBuffer,
+        Func<uint, uint, int>? onReleaseBuffer = null) : IAudioRenderClient
+    {
+        public int GetBuffer(uint numFramesRequested, out IntPtr ppData)
+        {
+            var res = onGetBuffer(numFramesRequested);
+            ppData = res.ptr;
+            return res.hr;
+        }
+
+        public int ReleaseBuffer(uint numFramesWritten, uint dwFlags)
+            => onReleaseBuffer != null ? onReleaseBuffer(numFramesWritten, dwFlags) : 0;
+    }
+
+    [Fact]
+    public void RunRenderIteration_FaultedCallback_DispatchedOutsideRenderIoGate()
+    {
+        // GetBuffer 返回错误码
+        using (var backend = new WasapiExclusiveDolbyBackend())
+        {
+            backend.EnableTestSession(48_000);
+            bool pauseCompletedInCallback = false;
+            backend.Faulted += _ =>
+            {
+                pauseCompletedInCallback = Task.Run(() => backend.Pause()).Wait(TimeSpan.FromSeconds(2));
+            };
+
+            var rc = new FullFakeRenderClient(_ => (unchecked((int)0x88890004), IntPtr.Zero));
+            backend.RunRenderIterationForTest(rc, bufferFrames: 6144);
+            Assert.True(pauseCompletedInCallback);
+            Assert.False(backend.IsRunningForTest);
+        }
+
+        // ReleaseBuffer 返回错误码
+        using (var backend = new WasapiExclusiveDolbyBackend())
+        {
+            backend.EnableTestSession(48_000);
+            bool pauseCompletedInCallback = false;
+            backend.Faulted += _ =>
+            {
+                pauseCompletedInCallback = Task.Run(() => backend.Pause()).Wait(TimeSpan.FromSeconds(2));
+            };
+
+            var buf = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
+            var pin = System.Runtime.InteropServices.GCHandle.Alloc(buf, System.Runtime.InteropServices.GCHandleType.Pinned);
+            try
+            {
+                var rc = new FullFakeRenderClient(
+                    _ => (0, pin.AddrOfPinnedObject()),
+                    (_, _) => unchecked((int)0x88890004));
+                backend.RunRenderIterationForTest(rc, bufferFrames: 6144);
+            }
+            finally
+            {
+                pin.Free();
+            }
+
+            Assert.True(pauseCompletedInCallback);
+            Assert.False(backend.IsRunningForTest);
+        }
+    }
+
+    [Fact]
+    public void Play_And_Seek_FaultedCallback_DispatchedOutsideStateAndRenderIoGates()
+    {
+        // Play 启动失败时 Faulted 回调在锁外派发（跨线程 Pause/Dispose 不死锁）
+        {
+            var ac = new FakeAudioClient(() => unchecked((int)0x88890004));
+            var backend = new WasapiExclusiveDolbyBackend();
+            backend.EnableTestSession(48_000, clock: null, audioClient: ac);
+            backend.Pause();
+
+            bool disposeCompletedInCallback = false;
+            backend.Faulted += _ =>
+            {
+                disposeCompletedInCallback = Task.Run(() => backend.Dispose()).Wait(TimeSpan.FromSeconds(2));
+            };
+
+            backend.Play();
+            Assert.True(disposeCompletedInCallback);
+            Assert.False(backend.IsRunningForTest);
+        }
+
+        // Seek 重启失败时 Faulted 回调在锁外派发（跨线程 Pause 不死锁）
+        using (var backend = new WasapiExclusiveDolbyBackend())
+        {
+            var ac = new FakeAudioClient(() => unchecked((int)0x88890004));
+            backend.EnableTestSession(48_000, clock: null, audioClient: ac);
+
+            bool pauseCompletedInCallback = false;
+            backend.Faulted += _ =>
+            {
+                pauseCompletedInCallback = Task.Run(() => backend.Pause()).Wait(TimeSpan.FromSeconds(2));
+            };
+
+            backend.Seek(4.0);
+            Assert.True(pauseCompletedInCallback);
+            Assert.False(backend.IsRunningForTest);
+        }
+    }
+
+    [Fact]
+    public async Task RecordUnderrunSilenceBytes_IgnoresStaleEpoch_AndRemainderNeverNegative()
+    {
+        var clockSource = new FakeWasapiClockSource { PositionBytes = 0 };
+        var clock = new WasapiExclusiveAudioClock(clockSource, () => 0, deferHwOrigin: true) { IsActive = true };
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock);
+
+        int epochBeforeFlush = backend.FlushEpochForTest;
+        clock.ResetAnchor(0);
+        Assert.Equal(0L, clock.GetPositionTicks()); // 锁存硬件基线 0
+        clockSource.PositionBytes = 768_000;
+        backend.OnRawAudioFlushed();
+        int epochAfterFlush = backend.FlushEpochForTest;
+        Assert.NotEqual(epochBeforeFlush, epochAfterFlush);
+
+        // 陈旧 epoch 的欠载静音扣减必须被丢弃，时钟与余数均不受影响
+        backend.RecordUnderrunSilenceBytesForTest(Iec61937Eac3Packetizer.FrameSizeBytes, epochBeforeFlush);
+        Assert.Equal(0L, backend.UnderrunSilenceRemainderForTest);
+        Assert.Equal(10_000_000L, clock.GetPositionTicks());
+
+        // 当前 epoch 的正常扣减生效且余数非负
+        backend.RecordUnderrunSilenceBytesForTest(Iec61937Eac3Packetizer.FrameSizeBytes, epochAfterFlush);
+        Assert.True(backend.UnderrunSilenceRemainderForTest >= 0);
+        Assert.Equal(10_000_000L - 320_000L, clock.GetPositionTicks());
+
+        // 并发欠载渲染与 Flush 压测：余数始终 >= 0 且不抛异常
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+        var errors = new List<Exception>();
+        var errLock = new object();
+        void RecordErr(Exception ex) { lock (errLock) errors.Add(ex); }
+
+        var renderer = Task.Run(() =>
+        {
+            var outBuf = new byte[4096];
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    backend.RenderIntoBufferForTest(outBuf);
+                    if (backend.UnderrunSilenceRemainderForTest < 0)
+                        RecordErr(new InvalidOperationException($"余数为负: {backend.UnderrunSilenceRemainderForTest}"));
+                }
+            }
+            catch (Exception ex) { RecordErr(ex); }
+        });
+
+        var flusher = Task.Run(() =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    backend.OnRawAudioFlushed();
+                    Thread.SpinWait(20);
+                }
+            }
+            catch (Exception ex) { RecordErr(ex); }
+        });
+
+        await Task.WhenAll(renderer, flusher);
+        Assert.Empty(errors);
+        Assert.True(backend.UnderrunSilenceRemainderForTest >= 0);
+    }
 }

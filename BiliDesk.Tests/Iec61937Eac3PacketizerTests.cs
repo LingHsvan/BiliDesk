@@ -284,4 +284,88 @@ public class Iec61937Eac3PacketizerTests
         Assert.Equal(5200, tailAfterSeek.PtsTicks);
         Assert.False(pkt.TryFlush(out _));
     }
+
+    [Fact]
+    public void PushPacket_OverflowWithBufferedData_FlushesPreviousAndPreservesNewValidPacket()
+    {
+        var pkt = new Iec61937Eac3Packetizer();
+        // numblkscod=1 -> repeat=3
+        var f1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 0, length: 12_000, seed: 0x10);
+        var f2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 0, length: 12_000, seed: 0x20);
+        var f3 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 0, length: 1_000, seed: 0x30);
+
+        Assert.False(pkt.PushPacket(f1, ptsTicks: 100, out _));
+        Assert.False(pkt.PushPacket(f2, ptsTicks: 200, out _));
+        Assert.Equal(24_000, pkt.BufferedBytes);
+
+        // 24,000 + 1,000 > MaxPayloadBytes(24,568)：应先输出已聚合的 24,000B，再保留合法的 f3 开启新一组
+        Assert.True(pkt.PushPacket(f3, ptsTicks: 300, out var flushed));
+        Assert.Equal(24_000, flushed.PayloadBytes);
+        Assert.Equal(100, flushed.PtsTicks);
+        Assert.Equal(1_000, pkt.BufferedBytes);
+
+        Assert.True(pkt.TryFlush(out var tail));
+        Assert.Equal(1_000, tail.PayloadBytes);
+        Assert.Equal(300, tail.PtsTicks);
+        Assert.Equal(f3[7], tail.Data[Iec61937Eac3Packetizer.BurstHeaderSize + 6]);
+        Assert.Equal(f3[6], tail.Data[Iec61937Eac3Packetizer.BurstHeaderSize + 7]);
+    }
+
+    [Fact]
+    public void PushPacket_OverflowWithOversizedOrDependentPacket_FlushesPreviousWithoutCorruptingNextGroup()
+    {
+        // 单包超限非法输入：空缓存直接丢弃
+        var emptyPkt = new Iec61937Eac3Packetizer();
+        var oversized = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: Iec61937Eac3Packetizer.MaxPayloadBytes + 1);
+        Assert.False(emptyPkt.PushPacket(oversized, ptsTicks: 1, out _));
+        Assert.Equal(0, emptyPkt.BufferedBytes);
+
+        // 缓存已有数据时来超限单包：刷出前一组，丢弃非法单包
+        var pkt = new Iec61937Eac3Packetizer();
+        var valid = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 0, length: 120);
+        Assert.False(pkt.PushPacket(valid, ptsTicks: 42, out _));
+        Assert.True(pkt.PushPacket(oversized, ptsTicks: 99, out var flushed));
+        Assert.Equal(120, flushed.PayloadBytes);
+        Assert.Equal(42, flushed.PtsTicks);
+        Assert.Equal(0, pkt.BufferedBytes);
+
+        // 缓存溢出时来附属子流：刷出前一组，不得把附属子流当成新一组头部
+        var pktDep = new Iec61937Eac3Packetizer();
+        var big1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 0, length: 24_000);
+        var depOverflow = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 1, strmtyp: 1, length: 1_000);
+        Assert.False(pktDep.PushPacket(big1, ptsTicks: 50, out _));
+        Assert.True(pktDep.PushPacket(depOverflow, ptsTicks: 60, out var flushedDep));
+        Assert.Equal(24_000, flushedDep.PayloadBytes);
+        Assert.Equal(50, flushedDep.PtsTicks);
+        Assert.Equal(0, pktDep.BufferedBytes);
+    }
+
+    [Fact]
+    public void PushPacket_SwitchFromEac3ToStandardAc3_ResetsDeferFlagAndEmitsCleanly()
+    {
+        // 1) 未满组的 E-AC-3 切入标准 AC-3：复位 _deferUntilNextIndependent，凑够 repeat 后立即输出
+        var pkt1 = new Iec61937Eac3Packetizer();
+        var eac3Part = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 2, strmtyp: 0, length: 12); // repeat=2
+        var ac3 = MakeEac3Frame(bsid: 8, fscod: 0, numblkscod: 0, strmtyp: 0, length: 16);
+        Assert.False(pkt1.PushPacket(eac3Part, ptsTicks: 100, out _));
+        Assert.True(pkt1.PushPacket(ac3, ptsTicks: 200, out var combined));
+        Assert.Equal(28, combined.PayloadBytes);
+        Assert.Equal(0, pkt1.BufferedBytes);
+
+        // 2) 已满组待延迟的 E-AC-3 切到标准 AC-3：先输出 E-AC-3，随后新 AC-3 不再被延迟标志滞留
+        var pkt2 = new Iec61937Eac3Packetizer();
+        var eac3Full = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 12); // repeat=1
+        var ac3First = MakeEac3Frame(bsid: 8, fscod: 0, numblkscod: 0, strmtyp: 0, length: 16);
+        var ac3Second = MakeEac3Frame(bsid: 8, fscod: 0, numblkscod: 0, strmtyp: 0, length: 18);
+        Assert.False(pkt2.PushPacket(eac3Full, ptsTicks: 300, out _));
+        Assert.True(pkt2.PushPacket(ac3First, ptsTicks: 400, out var outEac3));
+        Assert.Equal(12, outEac3.PayloadBytes);
+        Assert.Equal(300, outEac3.PtsTicks);
+        Assert.True(pkt2.PushPacket(ac3Second, ptsTicks: 500, out var outAc3First));
+        Assert.Equal(16, outAc3First.PayloadBytes);
+        Assert.Equal(400, outAc3First.PtsTicks);
+        Assert.True(pkt2.TryFlush(out var outAc3Second));
+        Assert.Equal(18, outAc3Second.PayloadBytes);
+        Assert.Equal(500, outAc3Second.PtsTicks);
+    }
 }
