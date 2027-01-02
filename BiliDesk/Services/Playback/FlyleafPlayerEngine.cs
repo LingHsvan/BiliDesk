@@ -1015,6 +1015,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private int _activeMediaLoadVersion;
     private Status _lastPlayerStatus = Status.Stopped;
     private bool _pendingPlaybackRestart;
+    private int _videoSeekInFlight;
+    private int _awaitingFirstVideoFrame;
     private bool _externalAudioTrackDisabled;
     private double _desiredSpeed = 1.0;
     private CancellationTokenSource? _loadCts;
@@ -2150,6 +2152,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                     _pendingPlaybackRestart = true;
                     _externalAudioTrackDisabled = false;
                 }
+                Interlocked.Exchange(ref _videoSeekInFlight, 0);
+                Interlocked.Exchange(ref _awaitingFirstVideoFrame, canStart && activatedBackend != null ? 1 : 0);
                 commitVolume = _volume;
                 commitMute = _mute;
                 commitSpeed = double.IsFinite(_desiredSpeed) && _desiredSpeed > 0 ? _desiredSpeed : 1.0;
@@ -2268,6 +2272,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             _endError = 0;
             _lastError = null;
         }
+        Interlocked.Exchange(ref _videoSeekInFlight, 0);
+        Interlocked.Exchange(ref _awaitingFirstVideoFrame, 0);
         EmitSnapshot();
     }
 
@@ -2290,6 +2296,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             _endError = -1;
             _lastError = error;
         }
+        Interlocked.Exchange(ref _videoSeekInFlight, 0);
+        Interlocked.Exchange(ref _awaitingFirstVideoFrame, 0);
         var info = new PlaybackEndInfo(PlaybackEndReason.Error, -1, PlaybackEndReasonText.Describe(PlaybackEndReason.Error), error);
         SafeLog("[flyleaf] 加载失败: " + error);
         SafeInvoke(() => EndFile?.Invoke(info));
@@ -4812,6 +4820,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private void OnSeekStarted(object? sender, int ms)
     {
         if (_disposed) return;
+        Interlocked.Exchange(ref _videoSeekInFlight, 1);
         _externalPausedRecoveryTracker.Reset();
         _seekCoordinator.OnSeekStarted(ms);
     }
@@ -4864,10 +4873,15 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         // Flyleaf 暂停时 PlayThread 正常退出也会触发 PlaybackStopped，不能误报为播放结束
         if (e.Success && string.IsNullOrEmpty(e.Error) && status == Status.Paused)
         {
+            Interlocked.Exchange(ref _videoSeekInFlight, 0);
+            Interlocked.Exchange(ref _awaitingFirstVideoFrame, 0);
             lock (_gate) _buffering = false;
             EmitSnapshot();
             return;
         }
+
+        Interlocked.Exchange(ref _videoSeekInFlight, 0);
+        Interlocked.Exchange(ref _awaitingFirstVideoFrame, 0);
 
         PlaybackEndReason reason;
         if (!e.Success || !string.IsNullOrEmpty(e.Error))
@@ -4953,8 +4967,12 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             hasQueuedSeeks: _player.HasPendingSeeks,
             videoPositionMs: videoMs);
 
-        if (!isStaleSeekCompletion)
+        if (!isStaleSeekCompletion || !e.Success)
+        {
+            Interlocked.Exchange(ref _videoSeekInFlight, 0);
+            Interlocked.Exchange(ref _awaitingFirstVideoFrame, 0);
             _externalPausedRecoveryTracker.Reset();
+        }
 
         bool emitRestart = false;
         lock (_gate)
@@ -4980,6 +4998,24 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         EmitSnapshot();
     }
 
+    internal static bool ShouldDeferExternalRecovery(
+        bool playerIsPlaying,
+        bool userPaused,
+        bool playerIsBuffering,
+        bool playerHasPendingSeeks,
+        bool coldWakeInFlight,
+        bool hasPendingSeekStart,
+        bool videoSeekInFlight,
+        bool awaitingFirstVideoFrame)
+        => !playerIsPlaying
+           || userPaused
+           || playerIsBuffering
+           || playerHasPendingSeeks
+           || coldWakeInFlight
+           || hasPendingSeekStart
+           || videoSeekInFlight
+           || awaitingFirstVideoFrame;
+
     private void MaybeRecoverPausedExternalBackend()
     {
         if (_disposed || Volatile.Read(ref _audioSwitchCommitInFlight) != 0)
@@ -4990,11 +5026,15 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             return;
         }
 
-        bool eligible = _player.Status == Status.Playing
-                        && !_seekCoordinator.UserPaused
-                        && !_player.IsBuffering
-                        && !_player.HasPendingSeeks
-                        && !winrt.IsColdWakeInFlight;
+        bool eligible = !ShouldDeferExternalRecovery(
+            _player.Status == Status.Playing,
+            _seekCoordinator.UserPaused,
+            _player.IsBuffering,
+            _player.HasPendingSeeks,
+            winrt.IsColdWakeInFlight,
+            _seekCoordinator.HasPendingSeekStart,
+            Volatile.Read(ref _videoSeekInFlight) != 0,
+            Volatile.Read(ref _awaitingFirstVideoFrame) != 0);
         bool bufferingFlag;
         lock (_gate) bufferingFlag = _buffering;
 
@@ -5023,15 +5063,19 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             {
                 if (_disposed
                     || Volatile.Read(ref _audioSwitchCommitInFlight) != 0
-                    || _seekCoordinator.UserPaused
-                    || _player.Status != Status.Playing
-                    || _player.IsBuffering
-                    || _player.HasPendingSeeks)
+                    || ShouldDeferExternalRecovery(
+                        _player.Status == Status.Playing,
+                        _seekCoordinator.UserPaused,
+                        _player.IsBuffering,
+                        _player.HasPendingSeeks,
+                        winrt.IsColdWakeInFlight,
+                        _seekCoordinator.HasPendingSeekStart,
+                        Volatile.Read(ref _videoSeekInFlight) != 0,
+                        Volatile.Read(ref _awaitingFirstVideoFrame) != 0))
                     return;
 
                 if (!ReferenceEquals(Volatile.Read(ref _externalBackend), winrt)
                     || winrt.IsSeekInFlight
-                    || winrt.IsColdWakeInFlight
                     || !winrt.IsPausedOrStalled)
                     return;
 

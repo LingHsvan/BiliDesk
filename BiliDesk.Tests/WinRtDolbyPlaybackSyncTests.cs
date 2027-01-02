@@ -1340,6 +1340,40 @@ public class WinRtDolbyPlaybackSyncTests
     }
 
     [Theory]
+    [InlineData(true, false, false, false, false, false, false, false, false)]
+    [InlineData(false, false, false, false, false, false, false, false, true)]
+    [InlineData(true, true, false, false, false, false, false, false, true)]
+    [InlineData(true, false, true, false, false, false, false, false, true)]
+    [InlineData(true, false, false, true, false, false, false, false, true)]
+    [InlineData(true, false, false, false, true, false, false, false, true)]
+    [InlineData(true, false, false, false, false, true, false, false, true)]
+    [InlineData(true, false, false, false, false, false, true, false, true)]
+    [InlineData(true, false, false, false, false, false, false, true, true)]
+    public void ShouldDeferExternalRecovery_BlocksPrematureAudioDuringOpenOrSeek(
+        bool playerIsPlaying,
+        bool userPaused,
+        bool playerIsBuffering,
+        bool playerHasPendingSeeks,
+        bool coldWakeInFlight,
+        bool hasPendingSeekStart,
+        bool videoSeekInFlight,
+        bool awaitingFirstVideoFrame,
+        bool expectedDefer)
+    {
+        Assert.Equal(
+            expectedDefer,
+            FlyleafPlayerEngine.ShouldDeferExternalRecovery(
+                playerIsPlaying,
+                userPaused,
+                playerIsBuffering,
+                playerHasPendingSeeks,
+                coldWakeInFlight,
+                hasPendingSeekStart,
+                videoSeekInFlight,
+                awaitingFirstVideoFrame));
+    }
+
+    [Theory]
     [InlineData(true, 1_000, 0, true, true)]        // 对齐中一律豁免
     [InlineData(false, 1_000, 3_000, false, true)]  // 起播宽限期内且未观测到推进：豁免
     [InlineData(false, 1_000, 3_000, true, false)]  // 已观测到真实推进：立即放行
