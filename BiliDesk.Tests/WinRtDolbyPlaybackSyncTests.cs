@@ -862,4 +862,245 @@ public class WinRtDolbyPlaybackSyncTests
     {
         Assert.Equal(expected, WinRtDolbyAudioBackend.HasRemainingAlignBudget(nowMs, deadlineMs));
     }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WarmPlayColdStart_CallsPlayBeforeSeek_AndWaitsForPipelineWakeBeforeSeeking()
+    {
+        var events = new System.Collections.Generic.List<string>();
+        var state = MediaPlaybackState.Paused;
+        long posTicks = 0;
+        long nowMs = 0;
+        int playCount = 0;
+
+        bool coldOk = await WinRtDolbyAudioBackend.ExecuteColdStartWarmPlayAsync(
+            isColdStart: true,
+            targetSeconds: 242.266,
+            canSeekProvider: () => true,
+            readState: () => state,
+            readPositionTicks: () => posTicks,
+            readSeekInFlight: () => false,
+            readDesiredPlaying: () => true,
+            shouldContinue: () => true,
+            play: () =>
+            {
+                playCount++;
+                events.Add($"play:{playCount}");
+                if (playCount == 1)
+                {
+                    state = MediaPlaybackState.Buffering;
+                }
+                else
+                {
+                    state = MediaPlaybackState.Playing;
+                }
+            },
+            rawPlay: () => events.Add("raw-play"),
+            rawPause: () => events.Add("raw-pause"),
+            seek: sec =>
+            {
+                events.Add($"seek:{sec:0.###}");
+                posTicks = TimeSpan.FromSeconds(sec).Ticks;
+            },
+            nowMsProvider: () => nowMs,
+            delayAsync: (ms, _) =>
+            {
+                nowMs += ms;
+                if (state == MediaPlaybackState.Playing)
+                    posTicks += TimeSpan.FromMilliseconds(20).Ticks;
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            log: msg => events.Add("log:" + msg),
+            timeout: TimeSpan.FromMilliseconds(1500),
+            cancellationToken: System.Threading.CancellationToken.None);
+
+        Assert.True(coldOk);
+        int firstPlayIdx = events.IndexOf("play:1");
+        int seekIdx = events.FindIndex(e => e.StartsWith("seek:", StringComparison.Ordinal));
+        int secondPlayIdx = events.IndexOf("play:2");
+        Assert.True(firstPlayIdx >= 0 && seekIdx > firstPlayIdx && secondPlayIdx > seekIdx);
+
+        // 对照：热态（isColdStart=false）可直接先 Seek 后 Play
+        var warmEvents = new System.Collections.Generic.List<string>();
+        var warmState = MediaPlaybackState.Paused;
+        long warmPosTicks = 0;
+        long warmNowMs = 0;
+        bool warmOk = await WinRtDolbyAudioBackend.ExecuteColdStartWarmPlayAsync(
+            isColdStart: false,
+            targetSeconds: 45.0,
+            canSeekProvider: () => true,
+            readState: () => warmState,
+            readPositionTicks: () => warmPosTicks,
+            readSeekInFlight: () => false,
+            readDesiredPlaying: () => true,
+            shouldContinue: () => true,
+            play: () =>
+            {
+                warmEvents.Add("play");
+                warmState = MediaPlaybackState.Playing;
+            },
+            rawPlay: () => warmEvents.Add("raw-play"),
+            rawPause: () => warmEvents.Add("raw-pause"),
+            seek: sec =>
+            {
+                warmEvents.Add($"seek:{sec:0.###}");
+                warmPosTicks = TimeSpan.FromSeconds(sec).Ticks;
+            },
+            nowMsProvider: () => warmNowMs,
+            delayAsync: (ms, _) =>
+            {
+                warmNowMs += ms;
+                if (warmState == MediaPlaybackState.Playing)
+                    warmPosTicks += TimeSpan.FromMilliseconds(20).Ticks;
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            log: null,
+            timeout: TimeSpan.FromMilliseconds(1500),
+            cancellationToken: System.Threading.CancellationToken.None);
+
+        Assert.True(warmOk);
+        Assert.Equal(["seek:45", "play"], warmEvents);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task PrewarmPausedNudgeTracker_EscalatesFromPlayOnly_ToPauseThenPlay_AndPositionNudge()
+    {
+        var tracker = new WinRtDolbyAudioBackend.PrewarmPausedNudgeTracker();
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, 0, out _, out var initAction));
+        Assert.Equal(WinRtDolbyAudioBackend.PausedNudgeAction.None, initAction);
+
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, 200, out var a1, out var act1));
+        Assert.Equal(1, a1);
+        Assert.Equal(WinRtDolbyAudioBackend.PausedNudgeAction.PlayOnly, act1);
+
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, 500, out var a2, out var act2));
+        Assert.Equal(2, a2);
+        Assert.Equal(WinRtDolbyAudioBackend.PausedNudgeAction.PauseThenPlay, act2);
+
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, 800, out var a3, out var act3));
+        Assert.Equal(3, a3);
+        Assert.Equal(WinRtDolbyAudioBackend.PausedNudgeAction.PauseThenPlay, act3);
+
+        Assert.True(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, 1100, out var a4, out var act4));
+        Assert.Equal(4, a4);
+        Assert.Equal(WinRtDolbyAudioBackend.PausedNudgeAction.NudgePositionThenPlay, act4);
+
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Paused, 2000, out _, out _));
+
+        // 1) PauseThenPlay 执行序列
+        var steps = new System.Collections.Generic.List<string>();
+        bool ran = await WinRtDolbyAudioBackend.ExecutePausedNudgeAsync(
+            WinRtDolbyAudioBackend.PausedNudgeAction.PauseThenPlay,
+            canSeek: true,
+            currentSeconds: 10.0,
+            fallbackTargetSeconds: 10.0,
+            canContinue: () => true,
+            rawPlay: () => steps.Add("play"),
+            rawPause: () => steps.Add("pause"),
+            seekAndPlay: s => steps.Add($"seek-and-play:{s:0.###}"),
+            delayAsync: (ms, _) =>
+            {
+                steps.Add($"delay:{ms}");
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            cancellationToken: System.Threading.CancellationToken.None);
+        Assert.True(ran);
+        Assert.Equal(["pause", "delay:30", "play"], steps);
+
+        // 2) NudgePositionThenPlay：片尾/正位置向回微调 15ms 不越界，且不额外在 Seek 在途盲调 rawPlay
+        var nudgeSteps = new System.Collections.Generic.List<string>();
+        bool nudged = await WinRtDolbyAudioBackend.ExecutePausedNudgeAsync(
+            WinRtDolbyAudioBackend.PausedNudgeAction.NudgePositionThenPlay,
+            canSeek: true,
+            currentSeconds: 338.490,
+            fallbackTargetSeconds: 338.490,
+            canContinue: () => true,
+            rawPlay: () => nudgeSteps.Add("play"),
+            rawPause: () => nudgeSteps.Add("pause"),
+            seekAndPlay: s => nudgeSteps.Add($"seek-and-play:{s:0.###}"),
+            delayAsync: (ms, _) =>
+            {
+                nudgeSteps.Add($"delay:{ms}");
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            cancellationToken: System.Threading.CancellationToken.None);
+        Assert.True(nudged);
+        Assert.Equal(["pause", "delay:25", "seek-and-play:338.475"], nudgeSteps);
+
+        // 3) 0 秒位置向前微调 15ms
+        Assert.Equal(0.015, WinRtDolbyAudioBackend.ComputePositionNudgeTargetSeconds(0.0, 0.0), precision: 3);
+
+        // 4) canContinue=false 时在让出后取消恢复
+        var cancelledSteps = new System.Collections.Generic.List<string>();
+        bool alive = true;
+        bool cancelledOk = await WinRtDolbyAudioBackend.ExecutePausedNudgeAsync(
+            WinRtDolbyAudioBackend.PausedNudgeAction.PauseThenPlay,
+            canSeek: true,
+            currentSeconds: 5.0,
+            fallbackTargetSeconds: 5.0,
+            canContinue: () => alive,
+            rawPlay: () => cancelledSteps.Add("play"),
+            rawPause: () => cancelledSteps.Add("pause"),
+            seekAndPlay: _ => cancelledSteps.Add("seek-and-play"),
+            delayAsync: (_, _) =>
+            {
+                alive = false;
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            cancellationToken: System.Threading.CancellationToken.None);
+        Assert.False(cancelledOk);
+        Assert.Equal(["pause"], cancelledSteps);
+
+        // 5) 同步兜底恢复 ExecuteStalledPlayRecovery：attempt 1..2 为 PauseThenPlay，>=3 为 NudgePositionThenPlay
+        var syncSteps = new System.Collections.Generic.List<string>();
+        Assert.True(WinRtDolbyAudioBackend.ExecuteStalledPlayRecovery(
+            attempt: 1,
+            canSeek: true,
+            currentSeconds: 20.0,
+            fallbackTargetSeconds: 20.0,
+            canContinue: () => true,
+            rawPlay: () => syncSteps.Add("play"),
+            rawPause: () => syncSteps.Add("pause"),
+            seekAndPlay: s => syncSteps.Add($"seek-and-play:{s:0.###}"),
+            sleep: ms => syncSteps.Add($"sleep:{ms}"),
+            out var syncAction1));
+        Assert.Equal(WinRtDolbyAudioBackend.PausedNudgeAction.PauseThenPlay, syncAction1);
+        Assert.Equal(["pause", "sleep:30", "play"], syncSteps);
+
+        syncSteps.Clear();
+        Assert.True(WinRtDolbyAudioBackend.ExecuteStalledPlayRecovery(
+            attempt: 3,
+            canSeek: true,
+            currentSeconds: 20.0,
+            fallbackTargetSeconds: 20.0,
+            canContinue: () => true,
+            rawPlay: () => syncSteps.Add("play"),
+            rawPause: () => syncSteps.Add("pause"),
+            seekAndPlay: s => syncSteps.Add($"seek-and-play:{s:0.###}"),
+            sleep: ms => syncSteps.Add($"sleep:{ms}"),
+            out var syncAction3));
+        Assert.Equal(WinRtDolbyAudioBackend.PausedNudgeAction.NudgePositionThenPlay, syncAction3);
+        Assert.Equal(["pause", "sleep:25", "seek-and-play:19.985"], syncSteps);
+    }
+
+    [Fact]
+    public void PlaybackStateMachine_TracksHasEnteredPlaying_AndResetsOnStop()
+    {
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine();
+        Assert.False(sm.HasEnteredPlaying);
+
+        sm.OnPlaybackStateChanged(MediaPlaybackState.Buffering);
+        Assert.False(sm.HasEnteredPlaying);
+
+        sm.OnPlaybackStateChanged(MediaPlaybackState.Playing);
+        Assert.True(sm.HasEnteredPlaying);
+
+        sm.ResetForStop();
+        Assert.False(sm.HasEnteredPlaying);
+
+        sm.NoteObservedState(MediaPlaybackState.Playing);
+        Assert.True(sm.HasEnteredPlaying);
+        sm.ResetForStop();
+        sm.OnSeekCompleted(MediaPlaybackState.Playing);
+        Assert.True(sm.HasEnteredPlaying);
+    }
 }
