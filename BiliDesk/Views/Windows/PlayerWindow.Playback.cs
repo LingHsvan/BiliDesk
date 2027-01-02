@@ -128,6 +128,7 @@ public partial class PlayerWindow : FluentWindow
     private async Task RestartFromBeginningAsync()
     {
         if (_closing || _engine == null) return;
+        var replayGen = ++_loadGen;
         // 重播时收掉自动连播倒计时, 否则几秒后画面又被换走(那一条仍留在队列里)。
         CancelAutoPlayCountdown();
         // 用户明确要从头重播: 删除本机进度, 否则下次打开又跳回旧位置。
@@ -153,7 +154,7 @@ public partial class PlayerWindow : FluentWindow
                 EnterReplayState();
                 if (_engine is FlyleafPlayerEngine fleLocal && await fleLocal.TryReplayFromEofInPlaceAsync())
                 {
-                    if (_closing) return;
+                    if (replayGen != _loadGen || _closing) return;
                     if (_progressTimer != null) _progressTimer.Interval = ProgressTickIdle;
                     _pendingSeekMs = -1;
                     _seekObservedMs = -1;
@@ -162,13 +163,15 @@ public partial class PlayerWindow : FluentWindow
                     UpdatePlayButton();
                     return;
                 }
+                if (replayGen != _loadGen || _closing) return;
                 ShowLoading("正在重新播放…");
                 if (!await StopPlayerGuardedAsync("重播(本地文件)"))
                 {
+                    if (replayGen != _loadGen || _closing) return;
                     ShowFail(PlayerKernelHungText);
                     return;
                 }
-                if (_closing) return;
+                if (replayGen != _loadGen || _closing) return;
                 PlayMedia(BuildLocalPlaybackRequest(path));
             }
             else
@@ -179,7 +182,7 @@ public partial class PlayerWindow : FluentWindow
                 if (_engine is FlyleafPlayerEngine fleRemote && !ShouldRefreshUrlBeforeRebuild()
                     && await fleRemote.TryReplayFromEofInPlaceAsync())
                 {
-                    if (_closing) return;
+                    if (replayGen != _loadGen || _closing) return;
                     if (_progressTimer != null) _progressTimer.Interval = ProgressTickIdle;
                     _pendingSeekMs = -1;
                     _seekObservedMs = -1;
@@ -188,13 +191,15 @@ public partial class PlayerWindow : FluentWindow
                     UpdatePlayButton();
                     return;
                 }
+                if (replayGen != _loadGen || _closing) return;
                 ShowLoading("正在重新播放…");
                 if (!await StopPlayerGuardedAsync("重播(远端流)"))
                 {
+                    if (replayGen != _loadGen || _closing) return;
                     ShowFail(PlayerKernelHungText);
                     return;
                 }
-                if (_closing) return;
+                if (replayGen != _loadGen || _closing) return;
                 // 聆听态下重播仍然只拉音轨: 重播是"再听一遍", 不该突然开始下视频。
                 if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
                     PlayMedia(BuildMedia(_listenAudioUrl!, null));
