@@ -74,6 +74,7 @@ if ($FixIntegrity) {
     $okAll = Set-IntegrityLevelMedium -Path $Out -Recursive
     foreach ($f in Get-ChildItem $Out -Filter *.exe) {
         $okFile = Set-IntegrityLevelMedium -Path $f.FullName
+        if (-not $okFile) { $okAll = $false }
         Write-Host ("  {0} ({1})" -f $f.Name, $(if ($okFile) { "Medium OK" } else { "失败" }))
     }
     if (-not $okAll) {

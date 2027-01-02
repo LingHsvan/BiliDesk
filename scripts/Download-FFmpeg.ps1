@@ -61,8 +61,9 @@ function Get-RelativePathCompat {
         [string]$FullPath
     )
     $base = $BaseDir.TrimEnd('\', '/')
-    if ($FullPath.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $FullPath.Substring($base.Length).TrimStart('\', '/')
+    if ($FullPath.StartsWith($base + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $FullPath.StartsWith($base + '/', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $FullPath.Substring($base.Length + 1).TrimStart('\', '/')
     }
     return [System.IO.Path]::GetFileName($FullPath)
 }
