@@ -199,4 +199,24 @@ public class DemuxerPtsDiscontinuityGuardTests
         Assert.Equal(DemuxerPtsDiscontinuityAction.Accept, guard.Evaluate(145_000 * Ms, 42 * Ms, isLive: true).Action);
         Assert.Equal(0, guard.RecoveryCount);
     }
+
+    [Theory]
+    [InlineData("mov,mp4,m4a,3gp,3g2,mj2", true)]
+    [InlineData("MOV,MP4,M4A,3GP,3G2,MJ2", true)]
+    [InlineData("mp4", true)]
+    [InlineData("Mp4", true)]
+    [InlineData("mov", true)]
+    [InlineData("Mov", true)]
+    [InlineData("matroska,webm", false)]
+    [InlineData("matroska", false)]
+    [InlineData("webm", false)]
+    [InlineData("mpegts", false)]
+    [InlineData("flv", false)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    public void SupportsFragmentDiscontinuityRecovery_OnlyAllowsMp4AndMovContainers(string? demuxerName, bool expected)
+    {
+        Assert.Equal(expected, Demuxer.SupportsFragmentDiscontinuityRecovery(demuxerName!));
+    }
 }
