@@ -151,8 +151,8 @@ public partial class PlayerWindow : FluentWindow
         if (_isLive || _isLocalPlayback || _aid <= 0 || _currentCid <= 0) return false;
         if (string.IsNullOrEmpty(_lastPlayUrl) ||
             !_lastPlayUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) return false;
-        // 正在换清晰度或换音轨: 那边会自己取流并覆盖地址, 这里别插一脚
-        if (_switchingQuality || _switchingAudioTrack) return false;
+        // 正在换清晰度或换音轨(或刚完成热切宽限期内): 那边会自己取流并覆盖地址, 这里别插一脚
+        if (_switchingQuality || _switchingAudioTrack || Environment.TickCount64 < _qualitySwitchGraceUntil) return false;
 
         if (_playUrlDeadline > 0 &&
             DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= _playUrlDeadline - UrlRefreshLeadSeconds)

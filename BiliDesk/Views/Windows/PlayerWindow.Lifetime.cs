@@ -157,6 +157,7 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private async Task TeardownAndCloseAsync()
     {
+        CancelPendingQualitySwitch();
         CancelPendingAudioTrackSwitch();
         var engine = _engine;
 
@@ -198,7 +199,8 @@ public partial class PlayerWindow : FluentWindow
         CloseCommentCard();
         // 后台合流任务要停: 窗口都没了, 下完也没地方切(而且它还在往磁盘写)
         CancelRemuxPrefetch();
-        // 关窗取消在途音轨切换，避免切换任务回调已关闭窗口状态或触发重建
+        // 关窗取消在途清晰度/音轨切换，避免切换任务回调已关闭窗口状态或触发重建
+        CancelPendingQualitySwitch();
         CancelPendingAudioTrackSwitch();
         // 全部定时器在这里统一停 —— 漏掉任何一个都会让整个窗口漏掉(见 StopAllTimers 的说明)
         StopAllTimers();

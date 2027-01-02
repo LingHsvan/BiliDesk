@@ -405,6 +405,9 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>热切换音轨完成后的短时卡顿检测宽限期(TickCount64), 避免外部时钟衔接瞬间误报 [Stall]</summary>
     private long _audioTrackSwitchGraceUntil;
 
+    /// <summary>热切换清晰度完成后的短时卡顿/冻结检测宽限期(TickCount64), 避免视频管线切换衔接瞬间误报故障</summary>
+    private long _qualitySwitchGraceUntil;
+
     /// <summary>外置音频路由起播唤醒与对齐的宽限截止时刻(TickCount64), 避免首帧后音频冷启动被误判为网络卡顿</summary>
     private long _externalAudioStartupGraceUntil;
 
@@ -664,6 +667,11 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private int _currentQn = QualityPreference.DefaultQn;
     private bool _switchingQuality;
+    private bool _qualityRebuildInFlight;
+    private int _qualitySwitchRequestSeq;
+    private int _qualitySwitchCommittedSeq;
+    private int _pendingQualityQn;
+    private CancellationTokenSource? _qualitySwitchCts;
     private bool _fillingQualityMenu;
     // --- 音轨 ---
     /// <summary>本视频已知可用的 DASH 音轨 id 列表（从高到低），音轨弹层的唯一数据源。</summary>

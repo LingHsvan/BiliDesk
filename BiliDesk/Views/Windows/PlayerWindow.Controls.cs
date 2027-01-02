@@ -1277,16 +1277,42 @@ public partial class PlayerWindow : FluentWindow
     /// </summary>
     private bool _rightGestureActive;
 
+    private string QualityLabelOf(int qn)
+    {
+        foreach (var (q, l) in _qualities)
+        {
+            if (q == qn && l.Length > 0)
+                return l;
+        }
+        return qn > 0 ? ApiClient.QnToLabel(qn) : QualityPreference.LabelOf(Svc.Settings.PreferredQualityQn);
+    }
+
+    private void CancelPendingQualitySwitch()
+    {
+        _qualitySwitchRequestSeq++;
+        var prev = _qualitySwitchCts;
+        _qualitySwitchCts = null;
+        _pendingQualityQn = 0;
+        _qualityRebuildInFlight = false;
+        _switchingQuality = false;
+        if (prev != null)
+        {
+            try { prev.Cancel(); } catch { }
+            try { prev.Dispose(); } catch { }
+        }
+    }
+
     private void SyncQualityListSelection()
     {
         if (QualityList == null) return;
         _fillingQualityMenu = true;
         try
         {
+            var syncQn = _pendingQualityQn > 0 ? _pendingQualityQn : _currentQn;
             var selected = -1;
             for (var i = 0; i < QualityList.Items.Count; i++)
             {
-                if (QualityList.Items[i] is ListBoxItem li && li.Tag is int q && q == _currentQn)
+                if (QualityList.Items[i] is ListBoxItem li && li.Tag is int q && q == syncQn)
                 {
                     selected = i;
                     break;
@@ -1302,7 +1328,7 @@ public partial class PlayerWindow : FluentWindow
 
     private void OnQualityClick(object sender, RoutedEventArgs e)
     {
-        // 点一下展开, 再点一下收起(见 HookPopupToggle)。展开前同步选中态为当前生效清晰度。
+        // 点一下展开, 再点一下收起(见 HookPopupToggle)。展开前同步选中态为当前生效或待切换清晰度。
         TogglePlayerPopup(QualityPopup, SyncQualityListSelection);
     }
 
@@ -1311,10 +1337,10 @@ public partial class PlayerWindow : FluentWindow
         if (_fillingQualityMenu || QualityPopup == null) return;
         if (QualityList.SelectedItem is not ListBoxItem li || li.Tag is not int qn) return;
         QualityPopup.IsOpen = false;
-        if (qn == _currentQn) return;
-        if (_switchingQuality)
+        if (!_isLive && _qualityRebuildInFlight)
         {
-            FillQualityMenu(_currentQn);
+            Svc.Toast.Show("清晰度正在重建中，请稍候");
+            FillQualityMenu(_pendingQualityQn > 0 ? _pendingQualityQn : _currentQn);
             return;
         }
         if (!_isLive && _switchingAudioTrack)
@@ -1323,13 +1349,44 @@ public partial class PlayerWindow : FluentWindow
             FillQualityMenu(_currentQn);
             return;
         }
-        // 直播与点播是两条完全不同的切流路径: 直播没有 cid/进度, 也不能走 DASH 重建。
+        // 直播与点播是两条完全不同的切流路径: 直播没有 cid/进度, 也不能走 DASH 无感热切。
         if (_isLive)
         {
+            if (qn == _currentQn) return;
+            if (_switchingQuality)
+            {
+                FillQualityMenu(_currentQn);
+                return;
+            }
             _ = SwitchLiveQualityAsync(qn);
             return;
         }
-        _ = SwitchQualityAsync(qn);
+
+        var selectionAction = QualityMenuPolicy.ResolveSelectionAction(qn, _currentQn, _switchingQuality);
+        if (selectionAction == QualityMenuPolicy.QualitySelectionAction.CancelPendingSwitch)
+        {
+            CancelPendingQualitySwitch();
+            FillQualityMenu(_currentQn);
+            Svc.Toast.Show("已取消清晰度切换");
+            return;
+        }
+        if (selectionAction == QualityMenuPolicy.QualitySelectionAction.NoOp)
+            return;
+
+        // 仅在无感热切预热阶段允许连点抢占：取消上一请求令牌并递增序号，底层复用 _videoHotSwitchCoordinator 抢占
+        var prevCts = _qualitySwitchCts;
+        var nextCts = new CancellationTokenSource();
+        var requestSeq = ++_qualitySwitchRequestSeq;
+        _qualitySwitchCts = nextCts;
+        _pendingQualityQn = qn;
+        _switchingQuality = true;
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch { }
+        }
+        if (QualityText != null)
+            QualityText.Text = QualityLabelOf(qn) + "…";
+        _ = SwitchQualityAsync(qn, requestSeq, nextCts);
     }
 
     // ------------------------------------------------------------ 音轨
@@ -1812,70 +1869,235 @@ public partial class PlayerWindow : FluentWindow
         }
     }
 
-    /// <summary>切换清晰度: 记住播放进度, 换流后自动恢复</summary>
-    private async Task SwitchQualityAsync(int qn)
+    /// <summary>切换清晰度: 点播 DASH 优先后台预缓冲无感热切(不弹黑屏遮罩、不断音频), 仅不支持热切时回退停流重建。</summary>
+    private async Task SwitchQualityAsync(int qn, int requestSeq, CancellationTokenSource requestCts)
     {
-        if (_closing || _switchingQuality || _switchingAudioTrack || _currentCid <= 0)
+        CancellationToken ct;
+        try { ct = requestCts.Token; }
+        catch (ObjectDisposedException) { return; }
+
+        if (_closing || _qualityRebuildInFlight || _switchingAudioTrack || _currentCid <= 0 ||
+            requestSeq != _qualitySwitchRequestSeq || ct.IsCancellationRequested)
         {
-            if (!_closing && _currentQn > 0)
-                FillQualityMenu(_currentQn);
+            if (requestSeq == _qualitySwitchRequestSeq)
+            {
+                _switchingQuality = false;
+                _pendingQualityQn = 0;
+                if (ReferenceEquals(_qualitySwitchCts, requestCts)) _qualitySwitchCts = null;
+                if (!_closing && _currentQn > 0)
+                    FillQualityMenu(_currentQn);
+            }
+            try { requestCts.Dispose(); } catch { }
             return;
         }
-        _switchingQuality = true;
+
         var gen = _loadGen;
         var bvid = _currentBvid;
         var cid = _currentCid;
+        var targetLabel = QualityLabelOf(qn);
+        var prevQn = _currentQn;
+        var prevAudioId = _currentAudioId;
+        var prevAudioCodecs = _currentAudioCodecs;
+        var prevPlayUrl = _lastPlayUrl;
+        var prevAudioUrl = _lastAudioUrl;
+        var prevListenAudioUrl = _listenAudioUrl;
+        List<(int qn, string label)>? prevQualities = null;
+        List<int>? prevAudioIds = null;
+        long prevResumeAfterSwitchMs = 0;
+        bool prevResumeIsSeekTarget = false;
+        bool prevResumeByStartTime = false;
+        int prevEofResumeCount = 0;
+        long prevLastEofResumeMs = 0;
+        var committed = false;
+        var rebuildMutated = false;
+        var showedLoading = false;
+
+        void RollbackRebuildState()
+        {
+            _currentQn = prevQn;
+            if (prevQualities != null)
+            {
+                _qualities.Clear();
+                _qualities.AddRange(prevQualities);
+            }
+            _currentAudioId = prevAudioId;
+            _currentAudioCodecs = prevAudioCodecs;
+            _lastPlayUrl = prevPlayUrl;
+            _lastAudioUrl = prevAudioUrl;
+            _listenAudioUrl = prevListenAudioUrl;
+            if (prevAudioIds != null)
+            {
+                _audioIds.Clear();
+                _audioIds.AddRange(prevAudioIds);
+            }
+            _resumeAfterSwitchMs = prevResumeAfterSwitchMs;
+            _resumeIsSeekTarget = prevResumeIsSeekTarget;
+            _resumeByStartTime = prevResumeByStartTime;
+            _eofResumeCount = prevEofResumeCount;
+            _lastEofResumeMs = prevLastEofResumeMs;
+        }
+
         try
         {
-            var hadPendingSeek = _pendingSeekMs >= 0;
-            var resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
-            ShowLoading("正在切换清晰度…");
+            Svc.Toast.Show(QualityMenuPolicy.FormatSwitchingToast(targetLabel));
 
-            // 换清晰度 = 换成另一路流: 上一档的合流立刻作废(缓存键里带 qn, 不会互相污染)
-            CancelRemuxPrefetch();
-
-            var preferredAudioId = _preferredAudioId > 0 ? _preferredAudioId : (int?)null;
+            var effectivePreferredAudioId = _preferredAudioId > 0
+                ? _preferredAudioId
+                : (_currentAudioId > 0 ? _currentAudioId : (int?)null);
             var (_, playErr, main, backups, _, qualities, actualQn, audioUrl, remux,
                  _, _, audioIds, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn,
                     Svc.Settings.PreferredAudioTier,
-                    preferredAudioId: preferredAudioId);
-            if (_closing || gen != _loadGen || _currentCid != cid) return;
+                    forceDash: true,
+                    preferredAudioId: effectivePreferredAudioId);
+            if (_closing || gen != _loadGen || _currentCid != cid ||
+                requestSeq != _qualitySwitchRequestSeq || requestCts.IsCancellationRequested)
+                return;
 
+            var url = main;
+            if (string.IsNullOrEmpty(url) && backups.Count > 0) url = backups[0];
+            if (string.IsNullOrEmpty(url))
+            {
+                // 优先显示 API 层给出的真实原因, 且保持当前清晰度继续流畅播放。
+                Svc.Toast.Show(QualityMenuPolicy.FormatSwitchFailedToast(targetLabel, playErr));
+                FillQualityMenu(_currentQn);
+                return;
+            }
+
+            var targetQn = actualQn > 0 ? actualQn : qn;
+            var mergedQualities = QualityMenuPolicy.Merge(_qualities, qualities);
+            var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
             var audioCodecs = ApiClient.GetCachedAudioCodec(audioUrl);
+
+            // 若音轨未变且当前处于点播 DASH 态，优先后台预缓冲无感热切视频流，不弹黑屏遮罩、不中断音频
+            var audioMatches = actualAudioId == 0 || _currentAudioId == 0 || actualAudioId == _currentAudioId;
+            var canTryHotSwitch = !_isListenMode && !_isLocalPlayback && _engine != null
+                                  && !string.IsNullOrEmpty(audioUrl)
+                                  && !string.IsNullOrEmpty(_lastAudioUrl)
+                                  && audioMatches;
+            if (canTryHotSwitch)
+            {
+                var proxyUrl = url.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                    ? (TryRegisterPlayCacheUrl(url) ?? url)
+                    : url;
+                var backupProxyUrls = new List<string>();
+                foreach (var backup in backups)
+                {
+                    if (backupProxyUrls.Count >= 2) break;
+                    if (string.IsNullOrEmpty(backup) || string.Equals(backup, url, StringComparison.Ordinal))
+                        continue;
+                    var backupProxy = backup.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                        ? (TryRegisterPlayCacheUrl(backup) ?? backup)
+                        : backup;
+                    if (!string.IsNullOrEmpty(backupProxy))
+                        backupProxyUrls.Add(backupProxy);
+                }
+
+                var mediaEpoch = _mediaEpoch;
+                var outcome = await _engine!.SwitchVideoStreamAsync(
+                    proxyUrl, url, backupProxyUrls, ct);
+                var samePlaybackContext = !_closing && gen == _loadGen && _currentCid == cid && mediaEpoch == _mediaEpoch;
+                var supersededOrCancelled = requestSeq != _qualitySwitchRequestSeq || ct.IsCancellationRequested;
+                var decision = QualityMenuPolicy.EvaluateHotSwitchCompletion(
+                    outcome,
+                    samePlaybackContext,
+                    requestSeq,
+                    _qualitySwitchRequestSeq,
+                    _qualitySwitchCommittedSeq,
+                    ct.IsCancellationRequested,
+                    hasNewerSwitchInFlight: _switchingQuality);
+
+                if (decision.ShouldSyncCommittedQuality)
+                {
+                    _qualitySwitchCommittedSeq = Math.Max(_qualitySwitchCommittedSeq, requestSeq);
+                    _qualitySwitchGraceUntil = Environment.TickCount64 + 2_000;
+                    _voutPolicy.Reset();
+                    _lastVoutSampleAt = -1;
+                    _currentQn = targetQn;
+                    _qualities.Clear();
+                    _qualities.AddRange(mergedQualities);
+                    _audioIds.Clear();
+                    _audioIds.AddRange(mergedAudioIds);
+                    if (_currentAudioId == 0 && actualAudioId > 0)
+                    {
+                        _currentAudioId = actualAudioId;
+                        _currentAudioCodecs = audioCodecs;
+                    }
+                    _lastPlayUrl = url;
+                    RememberPlayUrlFreshness(url, backups);
+                }
+
+                if (decision.ShouldRefreshUiNow)
+                {
+                    FillQualityMenu(outcome == VideoHotSwitchOutcome.Succeeded ? targetQn : _currentQn);
+                    if (outcome == VideoHotSwitchOutcome.Succeeded)
+                        UpdatePlayButton();
+                }
+
+                if (decision.ShouldShowSwitchedToast)
+                {
+                    var actualLabel = QualityLabelOf(targetQn);
+                    Svc.Toast.Show(QualityMenuPolicy.FormatSwitchedToast(actualLabel));
+                }
+                else if (decision.ShouldShowFailedToast)
+                {
+                    Svc.Toast.Show(QualityMenuPolicy.FormatSwitchFailedToast(targetLabel, null));
+                }
+
+                if (decision.ShouldReturnImmediately)
+                {
+                    if (decision.ShouldSyncCommittedQuality && !supersededOrCancelled)
+                        committed = true;
+                    return;
+                }
+
+                if (!QualityMenuPolicy.ShouldFallbackToFullRebuild(outcome))
+                    return;
+
+                WritePlayerDebug($"[Quality] 热切换不支持({outcome})，回退完整重建 targetQn={targetQn}\n");
+            }
+
+            if (_closing || gen != _loadGen || _currentCid != cid ||
+                requestSeq != _qualitySwitchRequestSeq || requestCts.IsCancellationRequested)
+                return;
+
+            // 回退完整重建阶段（仅 Ineligible / 本地缓存 / 听视频 / 音轨变化）: 不可抢占并显示加载遮罩
+            _qualityRebuildInFlight = true;
+            showedLoading = true;
+            ShowLoading("正在切换清晰度…");
+            CancelRemuxPrefetch();
+
             var isDolbyTrack = AudioSinkRouter.IsDolbyEac3(new AudioRouteRequest
             {
                 AudioTrackId = actualAudioId,
                 AudioCodecs = audioCodecs,
             });
             // 杜比全景声或当前视频已手动锁定音轨时跳过本地合流单文件缓存，保持音视频分离源
-            var skipShortVideoCache = isDolbyTrack || preferredAudioId.HasValue;
+            var skipShortVideoCache = isDolbyTrack || _preferredAudioId > 0;
             var local = !skipShortVideoCache ? ShortVideoCache.TryGet(bvid, actualQn) : null;
             if (local == null && !skipShortVideoCache && ShortVideoCache.WorthCaching(remux))
                 local = await PrepareShortVideoAsync(remux!, actualQn);
-            if (_closing || gen != _loadGen || _currentCid != cid) return;
+            if (_closing || gen != _loadGen || _currentCid != cid ||
+                requestSeq != _qualitySwitchRequestSeq || requestCts.IsCancellationRequested)
+                return;
 
-            var url = local ?? main;
+            url = local ?? main;
             if (string.IsNullOrEmpty(url) && backups.Count > 0) url = backups[0];
             if (string.IsNullOrEmpty(url))
             {
-                // 优先显示 API 层给出的真实原因(大会员/付费专属 / 网络失败 / 该档无源),
-                // 不要只丢一句写死的"该清晰度暂时不可用"。
-                Svc.Toast.Show(string.IsNullOrEmpty(playErr) ? "该清晰度暂时不可用" : playErr);
+                Svc.Toast.Show(QualityMenuPolicy.FormatSwitchFailedToast(targetLabel, playErr));
                 FillQualityMenu(_currentQn);
                 HideLoading();
                 return;
             }
-            var preStopHadPendingSeek = _pendingSeekMs >= 0;
-            var preStopResumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
-            if (preStopHadPendingSeek || preStopResumeMs > 0)
-            {
-                hadPendingSeek = preStopHadPendingSeek;
-                resumeMs = preStopResumeMs;
-            }
+
+            var hadPendingSeek = _pendingSeekMs >= 0;
+            var resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
             var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
             var stopped = await StopPlayerGuardedAsync("切换清晰度");
-            if (_closing || gen != _loadGen || _currentCid != cid) return;
+            if (_closing || gen != _loadGen || _currentCid != cid ||
+                requestSeq != _qualitySwitchRequestSeq || requestCts.IsCancellationRequested)
+                return;
             if (!stopped)
             {
                 HideLoading();
@@ -1895,19 +2117,29 @@ public partial class PlayerWindow : FluentWindow
                     resumeMs = postStopResumeMs;
             }
 
+            prevQn = _currentQn;
+            prevQualities = new List<(int qn, string label)>(_qualities);
+            prevAudioId = _currentAudioId;
+            prevAudioCodecs = _currentAudioCodecs;
+            prevPlayUrl = _lastPlayUrl;
+            prevAudioUrl = _lastAudioUrl;
+            prevListenAudioUrl = _listenAudioUrl;
+            prevAudioIds = new List<int>(_audioIds);
+            prevResumeAfterSwitchMs = _resumeAfterSwitchMs;
+            prevResumeIsSeekTarget = _resumeIsSeekTarget;
+            prevResumeByStartTime = _resumeByStartTime;
+            prevEofResumeCount = _eofResumeCount;
+            prevLastEofResumeMs = _lastEofResumeMs;
+            rebuildMutated = true;
+
             _currentAudioId = actualAudioId;
             _currentAudioCodecs = audioCodecs;
-            var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
             _audioIds.Clear();
             _audioIds.AddRange(mergedAudioIds);
-            FillAudioTrackMenu(actualAudioId);
-            // 菜单只增不减: ≤720P 走 durl, 它的 accept_quality 只到 720P。
-            // 直接替换会把 1080P/4K 从菜单里抹掉, 切一次低档就再也切不回去。
-            // 合并保留本视频已经见过的全部档位, 新列表只做补充。
-            var mergedQualities = QualityMenuPolicy.Merge(_qualities, qualities);
+            // 菜单只增不减: 合并保留本视频已经见过的全部档位, 新列表只做补充。
             _qualities.Clear();
             _qualities.AddRange(mergedQualities);
-            FillQualityMenu(actualQn > 0 ? actualQn : qn);
+            _currentQn = targetQn;
 
             // 起播时直接定位到切换前进度（避免从 0 起播后再二次 Seek）；> 2000ms 明确保留
             _resumeAfterSwitchMs = ResumePolicy.ResolveSwitchResumeTargetMs(resumeMs);
@@ -1915,45 +2147,70 @@ public partial class PlayerWindow : FluentWindow
             var startMs = ResumePolicy.ResolveStartSeekMs(
                 _resumeAfterSwitchMs, effectiveLength, _resumeIsSeekTarget, isLocalPlayback: local != null);
             _resumeByStartTime = startMs > 0;
-            // 新流重新计时"提前结束自救"
             _eofResumeCount = 0;
             _lastEofResumeMs = 0;
-            // 记住换过去的这一路: 之后点「重播」要回到同一个源, 而不是换回上一个清晰度
             _lastPlayUrl = url;
-            // 本地合流是单文件源: 不能带 input-slave, 否则等于给同一个文件再挂一条音轨
             _lastAudioUrl = local != null ? null : audioUrl;
-            // 「听视频」的音轨地址跟着新档位更新 —— 不清的话切完清晰度再进出聆听态,
-            // 用的还是旧档那条音轨(可能码率不同、甚至已过期)。
-            // 必须取 audioUrl 而不是 _lastAudioUrl: 后者在本地合流那条路上是 null
-            // (单文件源不挂 input-slave), 而音轨本身是好的。理由同 LoadVideoAsync 里那段。
             _listenAudioUrl = audioUrl;
-            // 地址保鲜信息随新档位一起更新(否则会拿上一条地址的 deadline 做判断)
+
+            var started = _isListenMode && !string.IsNullOrEmpty(_listenAudioUrl)
+                ? PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs, startSeekExact: startMs > 0))
+                : PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs, startSeekExact: startMs > 0));
+            if (!started)
+            {
+                RollbackRebuildState();
+                rebuildMutated = false;
+                if (!_closing)
+                {
+                    Svc.Toast.Show(QualityMenuPolicy.FormatSwitchFailedToast(targetLabel, "切换清晰度失败：无法启动目标画质"));
+                    FillQualityMenu(_currentQn);
+                    FillAudioTrackMenu(_currentAudioId);
+                }
+                UpdatePlayButton();
+                return;
+            }
+
+            committed = true;
+            _qualitySwitchCommittedSeq = Math.Max(_qualitySwitchCommittedSeq, requestSeq);
             RememberPlayUrlFreshness(url, backups);
-            // 聆听态下切清晰度: 仍然只播音轨(不该突然出画面再切回去)。
-            // 没有可用音轨时退回整路播放, 至少不会什么都不播。
-            if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
-                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs, startSeekExact: startMs > 0));
-            else
-                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs, startSeekExact: startMs > 0));
+            FillQualityMenu(targetQn);
+            FillAudioTrackMenu(actualAudioId);
             UpdatePlayButton();
+        }
+        catch (OperationCanceledException) when (requestSeq != _qualitySwitchRequestSeq || requestCts.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception ex)
         {
-            if (_closing || gen != _loadGen || _currentCid != cid) return;
+            if (_closing || gen != _loadGen || _currentCid != cid || requestSeq != _qualitySwitchRequestSeq) return;
+            if (rebuildMutated)
+                RollbackRebuildState();
             Svc.Toast.Show("切换清晰度失败: " + ex.Message);
             FillQualityMenu(_currentQn);
-            HideLoading();
+            if (showedLoading)
+                HideLoading();
         }
         finally
         {
-            _switchingQuality = false;
+            if (requestSeq == _qualitySwitchRequestSeq)
+            {
+                _switchingQuality = false;
+                _qualityRebuildInFlight = false;
+                _pendingQualityQn = 0;
+                if (ReferenceEquals(_qualitySwitchCts, requestCts))
+                    _qualitySwitchCts = null;
+                if (!committed && !_closing && gen == _loadGen && _currentCid == cid)
+                    FillQualityMenu(_currentQn);
+            }
+            try { requestCts.Dispose(); } catch { }
         }
     }
 
     /// <summary>
     /// 直播切换清晰度。
     ///
-    /// 与点播 <see cref="SwitchQualityAsync"/> 的区别:
+    /// 与点播 <see cref="SwitchQualityAsync(int, int, CancellationTokenSource)"/> 的区别:
     ///   · 直播没有 cid/总时长/进度, 重新取流后直接从当前直播位置播(服务端给的就是实时流);
     ///   · 不能停弹幕连接 —— 右侧聊天记录要连续; 只清画面上在飞的滚动弹幕(媒体时间会归零);
     ///   · 直播只有一路流(没有 DASH 音轨/合流缓存), 不碰点播那套状态。
@@ -1965,9 +2222,9 @@ public partial class PlayerWindow : FluentWindow
         _switchingQuality = true;
         var roomId = _liveRoomId;
         var liveGen = _liveConnectionGen;
+        var showedLoading = false;
         try
         {
-            ShowLoading("正在切换清晰度…");
             var (ok, err, url, actualQn, qualities, urls) =
                 await Svc.Api.GetLivePlayUrlAsync(roomId, qn);
             if (_closing || !_isLive || _liveRoomId != roomId || _liveConnectionGen != liveGen) return;
@@ -1976,9 +2233,12 @@ public partial class PlayerWindow : FluentWindow
             {
                 Svc.Toast.Show(string.IsNullOrEmpty(err) ? "该清晰度暂时不可用" : err);
                 FillQualityMenu(_currentQn);
-                HideLoading();
                 return;
             }
+
+            // 拿到有效直播地址后再显示加载遮罩并停旧流, 避免取流失败时先闪黑再恢复。
+            showedLoading = true;
+            ShowLoading("正在切换清晰度…");
 
             var stopped = await StopPlayerGuardedAsync("直播切换清晰度");
             if (_closing || !_isLive || _liveRoomId != roomId || _liveConnectionGen != liveGen) return;
@@ -2016,7 +2276,8 @@ public partial class PlayerWindow : FluentWindow
             if (_closing) return;
             Svc.Toast.Show("切换清晰度失败: " + ex.Message);
             FillQualityMenu(_currentQn);
-            HideLoading();
+            if (showedLoading)
+                HideLoading();
         }
         finally
         {

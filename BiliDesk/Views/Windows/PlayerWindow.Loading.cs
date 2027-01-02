@@ -997,6 +997,7 @@ public partial class PlayerWindow : FluentWindow
         // ShortLabelOf 写好, 这里不能改调 FillQualityMenu(0) —— 它用的是完整
         // LabelOf("自动 (最高可用)"), 会把控制栏那个小按钮撑宽。
         _qualities.Clear();
+        CancelPendingQualitySwitch();
         QualityList?.Items.Clear();
         _preferredAudioId = 0;
         _audioIds.Clear();
@@ -1086,6 +1087,7 @@ public partial class PlayerWindow : FluentWindow
         _loadingRevealTimeAdvanceSinceTickMs = -1;
         _loadingFadingOut = false;
         _audioTrackSwitchGraceUntil = 0;
+        _qualitySwitchGraceUntil = 0;
         _externalAudioStartupGraceUntil = 0;
         _hasObservedPlaybackAdvance = false;
         _stallAdvanceBaselineMs = -1;
@@ -1229,6 +1231,7 @@ public partial class PlayerWindow : FluentWindow
         _stallPolicy.Reset();
         _stallRecoveryInFlight = false;
         _audioTrackSwitchGraceUntil = 0;
+        _qualitySwitchGraceUntil = 0;
         // 重建闸门(issue #185)同理: 上一片可能正卡在 async 重建里,
         // 闸门留着会让新片的第一次重建被静默丢弃(表现为"换片后拖进度条没反应")。
         _rebuildInFlight = false;
@@ -1444,6 +1447,7 @@ public partial class PlayerWindow : FluentWindow
         // 换片后重建预算、地址到期时间、在途闸全部要重来。
         nameof(_stallRecoveryInFlight),
         nameof(_audioTrackSwitchGraceUntil),
+        nameof(_qualitySwitchGraceUntil),
         nameof(_externalAudioStartupGraceUntil),
         nameof(_hasObservedPlaybackAdvance),
         nameof(_stallAdvanceBaselineMs),
@@ -1494,7 +1498,7 @@ public partial class PlayerWindow : FluentWindow
         // UP 主粉丝/获赞代次: 与头像同一类, 换片源时 +1, 挡掉慢到的 card 响应。
         nameof(_upStatsGen),
         // 界面交互态
-        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_audioTrackRebuildInFlight), nameof(_audioSwitchRequestSeq), nameof(_audioSwitchCommittedSeq), nameof(_pendingAudioTrackId), nameof(_audioSwitchCts), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
+        nameof(_switchingQuality), nameof(_qualityRebuildInFlight), nameof(_qualitySwitchRequestSeq), nameof(_qualitySwitchCommittedSeq), nameof(_pendingQualityQn), nameof(_qualitySwitchCts), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_audioTrackRebuildInFlight), nameof(_audioSwitchRequestSeq), nameof(_audioSwitchCommittedSeq), nameof(_pendingAudioTrackId), nameof(_audioSwitchCts), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
         nameof(_commentsLoaded), nameof(_postingComment), nameof(_longPressFired),
         // 长按快进的状态与 _longPressFired 同类(都是"这一次手势"的瞬时态): 换片必须复位。
         // _rateBeforeFastForward 也登记在这里 —— 它决定"松手恢复到几倍速",
@@ -2222,12 +2226,12 @@ public partial class PlayerWindow : FluentWindow
             SetLoadingText("正在获取播放地址…");
             // 换片前 ResetForNewMedia 已将 _preferredAudioId 清零；此处非零表示同片重试，需保留用户手动锁定的音轨
             var preferredAudioId = _preferredAudioId > 0 ? _preferredAudioId : (int?)null;
-            // 默认请求 1080P(qn=80), B 站会按登录态/大会员返回实际可用的清晰度
+            // 点播全面优先 DASH（含 ≤720P），保留高规格独立音轨并为任意档位无感热切打基础；DASH 不可用时 API 内部仍兜底 durl。
             var (playOk, playErr, main, backups, durMs, qualities, actualQn, audioUrl, remux,
                  lastPlayMs, lastPlayCid, audioIds, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, _currentQn,
                     Svc.Settings.PreferredAudioTier, needFullQualityMenu: true,
-                    preferredAudioId: preferredAudioId);
+                    forceDash: true, preferredAudioId: preferredAudioId);
             tPlayUrl = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;
             // 不判成败直接拿 main 往下走的话, 取不到地址时 main 是 null, 一路走到

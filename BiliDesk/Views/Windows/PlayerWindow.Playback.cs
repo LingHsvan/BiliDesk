@@ -779,7 +779,7 @@ public partial class PlayerWindow : FluentWindow
             || _stallRecoveryInFlight || _voutRecoveryInFlight || _audioRecoveryInFlight)
             return;
         var now = Environment.TickCount64;
-        if (now < _audioTrackSwitchGraceUntil) return;
+        if (now < _audioTrackSwitchGraceUntil || now < _qualitySwitchGraceUntil) return;
         if (_audioHealCheckAt >= 0 && now - _audioHealCheckAt < AudioHealGraceMs) return;
         _audioHealCheckAt = now;
         try
@@ -1166,8 +1166,10 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
 
-        // 热切换音轨/清晰度以及切轨完成后的短宽限期内，位置短暂不动属正常衔接，绝不误报 [Stall]。
-        if (_switchingQuality || _switchingAudioTrack || Environment.TickCount64 < _audioTrackSwitchGraceUntil)
+        // 热切换音轨/清晰度以及切换完成后的短宽限期内，位置短暂不动属正常衔接，绝不误报 [Stall]。
+        if (_switchingQuality || _switchingAudioTrack
+            || Environment.TickCount64 < _audioTrackSwitchGraceUntil
+            || Environment.TickCount64 < _qualitySwitchGraceUntil)
         {
             ClearStallBaseline();
             return;
@@ -1324,6 +1326,7 @@ public partial class PlayerWindow : FluentWindow
             && !_isSeeking && _pendingSeekMs < 0 && !inSeekGrace
             && !_switchingQuality && !_switchingAudioTrack && !_stallRecoveryInFlight && !_voutRecoveryInFlight
             && !_audioRecoveryInFlight
+            && now >= _qualitySwitchGraceUntil
             // 拖窗口边缘 / 全屏切换的尺寸重协商期间 vout 本来就可能短暂不出帧, 不算故障。
             && !_modalResizeInProgress && !_placementSettling
             && (LoadingOverlay == null || LoadingOverlay.Visibility != Visibility.Visible)
@@ -1577,6 +1580,7 @@ public partial class PlayerWindow : FluentWindow
                              && !_audioRecoveryInFlight && !_isFastForwarding
                              && !_ended
                              && now >= _audioTrackSwitchGraceUntil
+                             && now >= _qualitySwitchGraceUntil
                              && !(snap?.ExternalAudioAligning ?? false);
         }
         catch { outageEligible = false; }
