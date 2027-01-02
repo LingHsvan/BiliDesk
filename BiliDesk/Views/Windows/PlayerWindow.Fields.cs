@@ -405,6 +405,15 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>热切换音轨完成后的短时卡顿检测宽限期(TickCount64), 避免外部时钟衔接瞬间误报 [Stall]</summary>
     private long _audioTrackSwitchGraceUntil;
 
+    /// <summary>外置音频路由起播唤醒与对齐的宽限截止时刻(TickCount64), 避免首帧后音频冷启动被误判为网络卡顿</summary>
+    private long _externalAudioStartupGraceUntil;
+
+    /// <summary>本条输入是否已观测到真实播放时间推进(≥ StallIdleToleranceMs)</summary>
+    private bool _hasObservedPlaybackAdvance;
+
+    /// <summary>本条输入首次观测到的播放时间基线(ms; -1 = 尚未记录)</summary>
+    private long _stallAdvanceBaselineMs = -1;
+
     // ------------------------------------------------------------ 画面输出冻结的自愈
     //
     // issue #119「鼠标点画面暂停时随机卡死」: 点画面与空格都走同一个 `EnginePause()`, 不是暂停逻辑

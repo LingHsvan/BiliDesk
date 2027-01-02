@@ -1103,4 +1103,100 @@ public class WinRtDolbyPlaybackSyncTests
         sm.OnSeekCompleted(MediaPlaybackState.Playing);
         Assert.True(sm.HasEnteredPlaying);
     }
+
+    [Fact]
+    public void ExternalPausedRecoveryTracker_RecoversSilentlyStalledDesiredPlayingWinRt_WithThresholdCooldownAndCap()
+    {
+        var tracker = new FlyleafPlayerEngine.ExternalPausedRecoveryTracker();
+
+        // 1) bufferingFlag=false && desiredPlaying=true && isPausedOrStalled：600ms 阈值前保持安静
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(1_000, true, false, true, false, false, true).Action);
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(1_599, true, false, true, false, false, true).Action);
+
+        // 满 600ms：触发第 1 次兜底唤醒
+        var d1 = tracker.Evaluate(1_600, true, false, true, false, false, true);
+        Assert.Equal(FlyleafPlayerEngine.ExternalPausedRecoveryAction.RecoverStalledPlay, d1.Action);
+        Assert.Equal(1, d1.Attempt);
+        Assert.False(d1.LogExhausted);
+
+        // 800ms 冷却内不重复触发
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(2_399, true, false, true, false, false, true).Action);
+
+        // 第 2、3 次按冷却递进
+        var d2 = tracker.Evaluate(2_400, true, false, true, false, false, true);
+        Assert.Equal(FlyleafPlayerEngine.ExternalPausedRecoveryAction.RecoverStalledPlay, d2.Action);
+        Assert.Equal(2, d2.Attempt);
+
+        var d3 = tracker.Evaluate(3_200, true, false, true, false, false, true);
+        Assert.Equal(FlyleafPlayerEngine.ExternalPausedRecoveryAction.RecoverStalledPlay, d3.Action);
+        Assert.Equal(3, d3.Attempt);
+
+        // 达上限 3 次后首次返回 LogExhausted=true，后续不再告警也不再重试
+        var d4 = tracker.Evaluate(4_000, true, false, true, false, false, true);
+        Assert.Equal(FlyleafPlayerEngine.ExternalPausedRecoveryAction.None, d4.Action);
+        Assert.True(d4.LogExhausted);
+        Assert.False(tracker.Evaluate(5_000, true, false, true, false, false, true).LogExhausted);
+
+        // 稳定进入 Playing 满 1000ms 后复位预算
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(6_000, true, false, false, true, false, true).Action);
+        Assert.Equal(3, tracker.StalledPlayRecoveries);
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(7_000, true, false, false, true, false, true).Action);
+        Assert.Equal(0, tracker.StalledPlayRecoveries);
+
+        // 2) bufferingFlag=true：350ms 触发 RecoverStuckBuffering
+        tracker.Reset();
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(10_000, true, false, true, false, true, false).Action);
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(10_349, true, false, true, false, true, false).Action);
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.RecoverStuckBuffering,
+            tracker.Evaluate(10_350, true, false, true, false, true, false).Action);
+
+        // 3) bufferingFlag=false && desiredPlaying=false：直接触发 AlignAndPlay 并受 500ms 冷却约束
+        tracker.Reset();
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.AlignAndPlay,
+            tracker.Evaluate(0, true, false, true, false, false, false).Action);
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.None,
+            tracker.Evaluate(499, true, false, true, false, false, false).Action);
+        Assert.Equal(
+            FlyleafPlayerEngine.ExternalPausedRecoveryAction.AlignAndPlay,
+            tracker.Evaluate(500, true, false, true, false, false, false).Action);
+    }
+
+    [Theory]
+    [InlineData(true, 1_000, 0, true, true)]        // 对齐中一律豁免
+    [InlineData(false, 1_000, 3_000, false, true)]  // 起播宽限期内且未观测到推进：豁免
+    [InlineData(false, 1_000, 3_000, true, false)]  // 已观测到真实推进：立即放行
+    [InlineData(false, 3_000, 3_000, false, false)] // 宽限期已满：放行
+    [InlineData(false, 5_000, 0, false, false)]     // 无宽限期且未对齐：放行
+    public void ShouldDeferStallForExternalAudio_DefersDuringAligningOrStartupGraceWindow(
+        bool externalAudioAligning,
+        long nowTickMs,
+        long graceUntilTickMs,
+        bool hasObservedAdvance,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            BiliDesk.Views.PlayerWindow.ShouldDeferStallForExternalAudio(
+                externalAudioAligning,
+                nowTickMs,
+                graceUntilTickMs,
+                hasObservedAdvance));
+    }
 }

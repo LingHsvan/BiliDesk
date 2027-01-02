@@ -257,4 +257,7 @@ public sealed record PlaybackSnapshot
 
     /// <summary>NVIDIA RTX TrueHDR 是否处于激活态。</summary>
     public bool TrueHdrActive { get; init; }
+
+    /// <summary>外置音频后端（如 WinRT 杜比）是否正在执行冷启动唤醒、Seek 对齐或缓冲恢复。</summary>
+    public bool ExternalAudioAligning { get; init; }
 }

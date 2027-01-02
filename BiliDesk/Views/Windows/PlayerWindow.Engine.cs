@@ -456,6 +456,14 @@ public partial class PlayerWindow
         if (_seekMuteSavedVolume < 0 && !EngineMute)
             EngineVolume = _volumeCache;
         if (EngineVolume >= 0) _audioOutagePolicy.NoteAoutReady();
+        var restartSnap = EngineSnapshot;
+        if (restartSnap != null &&
+            (restartSnap.ExternalAudioAligning ||
+             (!string.IsNullOrEmpty(restartSnap.ActiveAudioRoute) &&
+              !string.Equals(restartSnap.ActiveAudioRoute, "XAudio2", StringComparison.OrdinalIgnoreCase))))
+        {
+            _externalAudioStartupGraceUntil = Environment.TickCount64 + ExternalAudioStartupGraceMs;
+        }
         LogAudioStateOnce();
 
         var resumeTarget = _resumeAfterSwitchMs;

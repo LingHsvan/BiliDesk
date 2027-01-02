@@ -1079,7 +1079,9 @@ public partial class PlayerWindow : FluentWindow
         _loadingRevealTimeAdvanceSinceTickMs = -1;
         _loadingFadingOut = false;
         _audioTrackSwitchGraceUntil = 0;
-        CancelPendingAudioTrackSwitch();
+        _externalAudioStartupGraceUntil = 0;
+        _hasObservedPlaybackAdvance = false;
+        _stallAdvanceBaselineMs = -1;
         CancelPendingBufferingOverlay();
         UpdateCommentSortUi(visible: false);
         UpdateCommentMoreUi();
@@ -1433,6 +1435,9 @@ public partial class PlayerWindow : FluentWindow
         // 换片后重建预算、地址到期时间、在途闸全部要重来。
         nameof(_stallRecoveryInFlight),
         nameof(_audioTrackSwitchGraceUntil),
+        nameof(_externalAudioStartupGraceUntil),
+        nameof(_hasObservedPlaybackAdvance),
+        nameof(_stallAdvanceBaselineMs),
         // 重建闸门(issue #185): 重建改成 async 后的"只放一条进来"标记,
         // 与 _stallRecoveryInFlight 同属"这一片"的在途闸 —— 换片必须复位。
         nameof(_rebuildInFlight),
@@ -2419,6 +2424,9 @@ public partial class PlayerWindow : FluentWindow
             _queuedSeekMs = -1;
             _queuedSeekQuietUntil = 0;
             _loadingRevealFrameBaseline = -1;
+            _hasObservedPlaybackAdvance = false;
+            _stallAdvanceBaselineMs = -1;
+            _externalAudioStartupGraceUntil = 0;
             ResetEngineTimeTrackingForLoad();
             _playWatch = Stopwatch.StartNew();
 

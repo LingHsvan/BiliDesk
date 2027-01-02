@@ -1002,6 +1002,17 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>判定"没推进"的阈值(毫秒): 500ms 的心跳间隔下正常播放至少推进几百毫秒</summary>
     private const long StallIdleToleranceMs = 60;
 
+    /// <summary>外置音频路由（如 WinRT 杜比）起播冷唤醒与对齐宽限期(毫秒)</summary>
+    internal const long ExternalAudioStartupGraceMs = 2_500;
+
+    internal static bool ShouldDeferStallForExternalAudio(
+        bool externalAudioAligning,
+        long nowTickMs,
+        long externalStartupGraceUntilTickMs,
+        bool hasObservedPlaybackAdvance)
+        => externalAudioAligning
+           || (!hasObservedPlaybackAdvance && nowTickMs < externalStartupGraceUntilTickMs);
+
     internal static bool ShouldShowBufferingOverlayOnStall(
         int stallTicks,
         bool loadingVisible,
@@ -1081,6 +1092,17 @@ public partial class PlayerWindow : FluentWindow
 
         // 热切换音轨/清晰度以及切轨完成后的短宽限期内，位置短暂不动属正常衔接，绝不误报 [Stall]。
         if (_switchingQuality || _switchingAudioTrack || Environment.TickCount64 < _audioTrackSwitchGraceUntil)
+        {
+            ClearStallBaseline();
+            return;
+        }
+
+        // 外置 WinRT 音频冷启动唤醒/对齐恢复窗口内不误判为网络卡顿，避免污染 BufferPolicy 并触发无谓重建。
+        if (ShouldDeferStallForExternalAudio(
+                EngineSnapshot?.ExternalAudioAligning ?? false,
+                Environment.TickCount64,
+                _externalAudioStartupGraceUntil,
+                _hasObservedPlaybackAdvance))
         {
             ClearStallBaseline();
             return;
@@ -2171,7 +2193,13 @@ public partial class PlayerWindow : FluentWindow
         // 记下最后已知位置: 换片/EOF 后只能靠这里留底。
         // 只收合法值: 过渡期异常值绝不能写进 _lastKnownMs，否则看门狗会算出荒谬目标。
         if (timeMs >= 0 && timeMs < 24L * 3600 * 1000)
+        {
             _lastKnownMs = timeMs;
+            if (_stallAdvanceBaselineMs < 0)
+                _stallAdvanceBaselineMs = timeMs;
+            else if (!_hasObservedPlaybackAdvance && timeMs - _stallAdvanceBaselineMs >= StallIdleToleranceMs)
+                _hasObservedPlaybackAdvance = true;
+        }
         // EOF 黑层: 能收到时间推进 = 视频正在出帧, 这一刻撤掉最准。
         RestoreVideoAreaBackground();
         // 遮罩安全网: 位置真的在推进且首帧已实际送显时，收起"跳转/缓冲"类遮罩(避免提前揭幕露黑屏/清屏帧)。
