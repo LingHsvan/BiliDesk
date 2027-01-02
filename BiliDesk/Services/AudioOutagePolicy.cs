@@ -47,7 +47,11 @@ public enum AudioOutageAction
 /// </summary>
 public sealed class AudioOutagePolicy
 {
-    /// <summary>"曾有过音频、之后掉线"要持续这么久(毫秒)才算数, 过滤起播/seek 的 aout 重建抖动。</summary>
+    /// <summary>
+    /// "曾有过音频、之后掉线"要持续这么久(毫秒)才算数, 过滤起播/seek 的 aout 重建抖动。
+    /// 调用方同时须配合切轨宽限期（如 PlayerWindow 的 3000ms，高于 Route A 后置恢复 2.5s 上限）
+    /// 与 ExternalAudioAligning 豁免共同留足裕度。
+    /// </summary>
     public const long OutageAfterMs = 3_000;
 
     /// <summary>一次自动恢复后的沉降期(毫秒): 新 aout 建立期间 Volume 本来就是 -1, 不能算掉线。</summary>
@@ -149,7 +153,7 @@ public sealed class AudioOutagePolicy
         // 掉线判据(各自用"曾出现过"做闸, 避免起播阶段 aout/音轨尚未就绪被误判):
         //   · 曾有 aout、现在 Volume<0                      → aout 没了;
         //   · 曾有音频证据、现在 AudioTrackCount==0         → 音频 ES 没了;
-        //   · 现在 AudioTrackCount>1(含 Disable)且 AudioTrack<-1 → issue #150 现场指纹。
+        //   · 现在 AudioTrackCount>1(含 Disable)且 AudioTrack==-1 → issue #150 现场指纹。
         //     第三种不要求 _sawTrack —— 如果音轨在第一次每秒采样之前就掉了, _sawTrack 永远为 false,
         //     会永久漏报。AudioTrackCount 含 Disable 项, >1 本身就能证明存在真实音频 ES(纯视频 count==0 天然免疫)。
         var trackDeselected = trackCount > 1 && audioTrack == -1;

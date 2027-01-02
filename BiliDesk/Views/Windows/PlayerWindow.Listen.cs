@@ -125,20 +125,6 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>
-    /// 后台停流。
-    ///
-    /// `EngineStop()` 会阻塞等待解码/vout 线程退出(实测约 1 秒, 见 TeardownAndCloseAsync),
-    /// 绝不能放在 UI 线程上: 一旦它和"刚设好的遮罩/聆听画面"挤在同一个消息里,
-    /// WPF 一帧都画不出来 —— 表现就是"点听视频先卡一下(窗口定格),
-    /// 等 Stop 返回后界面才突然变成听视频"。
-    /// 停流本身省不掉(LibVLC 3 里已有 input 时 play() 会被忽略), 但可以丢到后台等。
-    /// </summary>
-    private Task StopPlayerAsync() => Task.Run(() =>
-    {
-        try { EngineStop(); } catch { /* 已停/未起播/窗口正在拆解 */ }
-    });
-
-    /// <summary>
     /// 进入「听视频」: 切到 DASH 音轨单流播放, 画面区盖上聆听视觉。
     ///
     /// 为什么真的换流(而不是只给 Media 加 :no-video):
@@ -179,12 +165,19 @@ public partial class PlayerWindow : FluentWindow
             ShowLoading("正在切换到听视频…");
 
             var sw = Stopwatch.StartNew();
-            await StopPlayerAsync();
-            WritePlayerDebug($"[Listen] enter stop={sw.ElapsedMilliseconds}ms\n");
+            var stopped = await StopPlayerGuardedAsync("进入听视频");
+            WritePlayerDebug($"[Listen] enter stop={sw.ElapsedMilliseconds}ms ok={stopped}\n");
 
             // 等待期间被换片 / 切清晰度 / 关窗顶掉: 交给接管的那条流程, 这里绝不再起播 ——
             // 否则会拿旧地址把新流程刚起的流盖掉(最典型的是"新片开头突然响上一集的声音")。
             if (_closing || loadGen != _loadGen || !_isListenMode) return;
+            if (!stopped)
+            {
+                _isListenMode = false;
+                ApplyListenMode(false);
+                ShowFail(PlayerKernelHungText);
+                return;
+            }
             if (!string.Equals(audioUrl, _listenAudioUrl, StringComparison.Ordinal)) return;
 
             _resumeAfterSwitchMs = _listenResumeMs;
@@ -238,19 +231,27 @@ public partial class PlayerWindow : FluentWindow
             if (string.IsNullOrEmpty(url))
             {
                 // 没有可回溯的源: 只能停下(比播着一个不知道是什么的流强)
-                await StopPlayerAsync();
-                if (_closing) return;
-                HideLoading();
+                var stoppedEmpty = await StopPlayerGuardedAsync("退出听视频(无源)");
+                if (_closing || loadGen != _loadGen) return;
+                if (!stoppedEmpty)
+                    ShowFail(PlayerKernelHungText);
+                else
+                    HideLoading();
                 return;
             }
 
             ShowLoading("正在恢复视频…");
             var sw = Stopwatch.StartNew();
-            await StopPlayerAsync();
-            WritePlayerDebug($"[Listen] exit stop={sw.ElapsedMilliseconds}ms\n");
+            var stopped = await StopPlayerGuardedAsync("退出听视频");
+            WritePlayerDebug($"[Listen] exit stop={sw.ElapsedMilliseconds}ms ok={stopped}\n");
 
             // 等待期间换片 / 切清晰度 / 又重新点了聆听: 让接管的那条流程起播
             if (_closing || loadGen != _loadGen || _isListenMode) return;
+            if (!stopped)
+            {
+                ShowFail(PlayerKernelHungText);
+                return;
+            }
             if (!string.Equals(url, _lastPlayUrl, StringComparison.Ordinal)) return;
 
             _resumeAfterSwitchMs = _listenResumeMs;

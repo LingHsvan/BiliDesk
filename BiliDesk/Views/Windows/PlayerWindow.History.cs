@@ -125,8 +125,8 @@ public partial class PlayerWindow : FluentWindow
     /// cid 必须传给 LoadVideoAsync: 0 会落回 pages[0], "回到刚才那个分P"就变成回到 P1。
     /// 番剧分集表要一起恢复: 条目录了打开那一刻生效的 _bangumi, 这里写回去,
     /// 选集面板与"播完自动下一集"才会跟着回来(普通视频读到 null, 与手动换片一致)。
-    /// 用 <see cref="StopPlayerAsync"/> 而不是 EngineStop(): 前者在后台等解码/vout 线程退出,
-    /// 当前线程不会定格 ~1 秒(与自动连播换片同款)。
+    /// 用 <see cref="StopPlayerGuardedAsync"/> 而不是 EngineStop(): 后台停流并带超时保护,
+    /// 当前线程不会定格, 也能在停流被抢占时中止换片。
     /// </summary>
     private async Task SwitchToHistoryEntryAsync(PlayerHistoryEntry entry)
     {
@@ -144,9 +144,16 @@ public partial class PlayerWindow : FluentWindow
             {
                 case PlayerHistoryKind.Online:
                     if (string.IsNullOrEmpty(entry.Bvid)) return;
+                    ShowLoading("正在切换历史记录…");
+                    var stopGen = ++_loadGen;
+                    if (!await StopPlayerGuardedAsync("历史记录换片"))
+                    {
+                        if (!_closing && stopGen == _loadGen)
+                            ShowFail(PlayerKernelHungText);
+                        return;
+                    }
+                    if (_closing || stopGen != _loadGen) return;
                     SetBangumiPlaylist(entry.Bangumi);
-                    await StopPlayerAsync();
-                    if (_closing) return;
                     _currentBvid = entry.Bvid;
                     _isLocalPlayback = false;
                     _isLive = false;

@@ -49,12 +49,12 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
 
-        // 长时间暂停(默认 ≥60s)后不再直接 EnginePlay(): libvlc 3.0.24 的 d3d11va 输出池
-        // 会被暂停帧占满, 直接恢复只会声音继续、画面冻死, 拖进度条也救不回来;
-        // 重建一条新 input(与原视频同一条可靠路径)才能彻底复位(issue #171 第 2 条)。
+        // 仅在非 Flyleaf 引擎（旧 LibVLC d3d11va 输出池耗尽问题）或远端 playurl 临近过期时重建；
+        // Flyleaf 普通长暂停直接恢复播放。
         var pausedFor = _pausedAtTick > 0 ? Environment.TickCount64 - _pausedAtTick : 0;
         if (SafePlayerState() == PlayerEngineState.Paused &&
-            PauseResumeReloadPolicy.ShouldRebuild(pausedFor, _isLive, _isListenMode, _ended))
+            PauseResumeReloadPolicy.ShouldRebuild(pausedFor, _isLive, _isListenMode, _ended) &&
+            (_engine is not FlyleafPlayerEngine || ShouldRefreshUrlBeforeRebuild()))
         {
             _pausedAtTick = 0;
             // 注意: 这里还没调 Play —— CurrentPlaybackMs() 读到的仍是暂停时的那一刻。
@@ -151,10 +151,18 @@ public partial class PlayerWindow : FluentWindow
                 var path = _lastPlayUrl;
                 if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
                 EnterReplayState();
+                if (_engine is FlyleafPlayerEngine fleLocal && await fleLocal.TryReplayFromEofInPlaceAsync())
+                {
+                    if (_closing) return;
+                    if (_progressTimer != null) _progressTimer.Interval = ProgressTickIdle;
+                    _pendingSeekMs = -1;
+                    _seekObservedMs = -1;
+                    _anchorMs = -1;
+                    _displayedMs = -1;
+                    UpdatePlayButton();
+                    return;
+                }
                 ShowLoading("正在重新播放…");
-                // EOF 后那条 input 停在 ENDED, LibVLC 3 会直接忽略 play(), 必须先 Stop
-                // (与切清晰度/重建/换片同一条规则, issue #88)。但不能同步 Stop:
-                // 内核卡死时"重播"不该把窗口冻住(issue #185)。
                 if (!await StopPlayerGuardedAsync("重播(本地文件)"))
                 {
                     ShowFail(PlayerKernelHungText);
@@ -168,12 +176,19 @@ public partial class PlayerWindow : FluentWindow
                 var url = _lastPlayUrl;
                 if (string.IsNullOrEmpty(url)) return;
                 EnterReplayState();
-                // 给个加载提示: 重播要重新拉一次流, 几秒内不会有画面 ——
-                // 没有提示的话用户会以为"点了没反应"(这正是之前那版的观感)。
-                // 遮罩由 Playing 事件负责收起。
+                if (_engine is FlyleafPlayerEngine fleRemote && !ShouldRefreshUrlBeforeRebuild()
+                    && await fleRemote.TryReplayFromEofInPlaceAsync())
+                {
+                    if (_closing) return;
+                    if (_progressTimer != null) _progressTimer.Interval = ProgressTickIdle;
+                    _pendingSeekMs = -1;
+                    _seekObservedMs = -1;
+                    _anchorMs = -1;
+                    _displayedMs = -1;
+                    UpdatePlayButton();
+                    return;
+                }
                 ShowLoading("正在重新播放…");
-                // 必须先 Stop —— EOF 后的 input 已结束, 直接 play() 会被 LibVLC 忽略
-                // (与重建/切清晰度同一条规则, issue #88); 走后台 + 超时, 别让"重播"变成"冻住"(issue #185)。
                 if (!await StopPlayerGuardedAsync("重播(远端流)"))
                 {
                     ShowFail(PlayerKernelHungText);
@@ -1005,6 +1020,9 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>外置音频路由（如 WinRT 杜比）起播冷唤醒与对齐宽限期(毫秒)</summary>
     internal const long ExternalAudioStartupGraceMs = 2_500;
 
+    /// <summary>ExternalAudioAligning 连续延缓卡顿检测的硬封顶时长(毫秒)，防止状态卡死屏蔽自愈</summary>
+    internal const long MaxExternalAudioAlignDeferMs = 8_000;
+
     internal static void BeginExternalAudioStartupGrace(
         long nowTickMs,
         out long graceUntilTickMs,
@@ -1019,8 +1037,13 @@ public partial class PlayerWindow : FluentWindow
     internal static void UpdatePlaybackAdvanceTracking(
         long timeMs,
         ref long baselineMs,
-        ref bool hasObservedAdvance)
+        ref bool hasObservedAdvance,
+        long expectedStartMs = 0)
     {
+        // 非零 StartSeconds 起播初期忽略瞬态 0..50ms 样本，避免错误拉低基线或污染 _lastKnownMs
+        if (!hasObservedAdvance && expectedStartMs > 0 && timeMs <= 50)
+            return;
+
         if (baselineMs < 0 || timeMs < baselineMs)
         {
             baselineMs = timeMs;
@@ -1037,6 +1060,29 @@ public partial class PlayerWindow : FluentWindow
         bool hasObservedPlaybackAdvance)
         => externalAudioAligning
            || (!hasObservedPlaybackAdvance && nowTickMs < externalStartupGraceUntilTickMs);
+
+    internal static bool ShouldDeferStallForExternalAudio(
+        bool externalAudioAligning,
+        long nowTickMs,
+        long externalStartupGraceUntilTickMs,
+        bool hasObservedPlaybackAdvance,
+        ref long aligningSinceTickMs)
+    {
+        bool deferForAlign = false;
+        if (externalAudioAligning)
+        {
+            if (aligningSinceTickMs < 0)
+                aligningSinceTickMs = nowTickMs;
+            deferForAlign = nowTickMs - aligningSinceTickMs < MaxExternalAudioAlignDeferMs;
+        }
+        else
+        {
+            aligningSinceTickMs = -1;
+        }
+
+        return deferForAlign
+               || (!hasObservedPlaybackAdvance && nowTickMs < externalStartupGraceUntilTickMs);
+    }
 
     internal static bool ShouldShowBufferingOverlayOnStall(
         int stallTicks,
@@ -1122,12 +1168,13 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
 
-        // 外置 WinRT 音频冷启动唤醒/对齐恢复窗口内不误判为网络卡顿，避免污染 BufferPolicy 并触发无谓重建。
+        // 外置 WinRT 音频冷启动唤醒/对齐恢复窗口内不误判为网络卡顿（受最大封顶时长保护）。
         if (ShouldDeferStallForExternalAudio(
                 EngineSnapshot?.ExternalAudioAligning ?? false,
                 Environment.TickCount64,
                 _externalAudioStartupGraceUntil,
-                _hasObservedPlaybackAdvance))
+                _hasObservedPlaybackAdvance,
+                ref _externalAudioAligningSinceTickMs))
         {
             ClearStallBaseline();
             return;
@@ -1514,15 +1561,18 @@ public partial class PlayerWindow : FluentWindow
             }
         }
 
-        // 掉线兜底(AudioOutagePolicy)不看缓冲区计数，不需要被"非 1x 倍速"排除。
+        // 掉线兜底(AudioOutagePolicy)不看缓冲区计数，豁免切轨宽限与外置音频对齐过渡期。
         var outageEligible = false;
         try
         {
+            var snap = EngineSnapshot;
             outageEligible = playing
                              && !_isSeeking && _pendingSeekMs < 0 && !inSeekGrace
                              && !_switchingQuality && !_switchingAudioTrack && !_stallRecoveryInFlight && !_voutRecoveryInFlight
                              && !_audioRecoveryInFlight && !_isFastForwarding
-                             && !_ended;
+                             && !_ended
+                             && now >= _audioTrackSwitchGraceUntil
+                             && !(snap?.ExternalAudioAligning ?? false);
         }
         catch { outageEligible = false; }
 
@@ -1539,15 +1589,11 @@ public partial class PlayerWindow : FluentWindow
         {
             case AudioOutageAction.SoftReset:
                 WritePlayerDebug(
-                    $"[AudioOutage] 音频掉线(第{_audioOutagePolicy.SoftResets}次): 重选音轨 " +
+                    $"[AudioOutage] 音频掉线(第{_audioOutagePolicy.SoftResets}次): 异步软重置音频链路 " +
                     $"tracks={trackCount} track={audioTrack} volume={nativeVolume} pos={CurrentPlaybackMs()}ms " +
                     $"listen={_isListenMode} {"ao=" + (EngineSnapshot?.CurrentAo ?? "?")}\n");
-                DiagnosticsState.Note($"音频掉线自愈: 重选音轨(第 {_audioOutagePolicy.SoftResets} 次)");
-                if (!PerformAudioSoftReset())
-                {
-                    DiagnosticsState.Note("音频掉线自愈: 重选音轨失败，立即重建 input");
-                    _ = RecoverFromAudioAsync(CurrentPlaybackMs());
-                }
+                DiagnosticsState.Note($"音频掉线自愈: 软重置音频链路(第 {_audioOutagePolicy.SoftResets} 次)");
+                _ = PerformAudioSoftResetAsync();
                 break;
 
             case AudioOutageAction.Rebuild:
@@ -1573,56 +1619,39 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>
-    /// 廉价音频重建: 重新选择音轨。`libvlc_audio_set_track` 对**同一个** id 是空操作,
-    /// 所以先取消选择(-1)再选回 —— 这会重建 aout 的协商, 相当于用户"拖一下进度条"
-    /// 触发的那次音频重同步, 但不动 input、不动播放位置。
-    ///
-    /// 这里不能写死 <c>SetAudioTrack(0)</c>: LibVLC 的 libvlc_audio_set_track 收的是
-    /// track ID(audio-es 的 i_id), 不是 0 基下标 —— B 站 DASH 双流与普通 MP4 都是
-    /// 视频 ES 占 ID 0、音频 ES 占 ID 1(AudioTrackDescription 实测 <c>[-1:Disable, 1:Track 1]</c>)。
-    /// SetAudioTrack(-1) 会成功禁用音轨, 而 SetAudioTrack(0) 因 ID 不存在返回 false, 音轨就
-    /// 永久停在 -1 = 彻底无声(画面/时间/音量都正常, 拖一下进度条触发缓冲后才恢复)。
-    /// 所以选回当前真实 track ID; 失败时用回读值核对并立即返回 false 交给重建兜底。
+    /// 异步执行音频链路软重置（区分“用户禁轨”与“音频自愈软重置”）：
+    /// 交由引擎 <see cref="IPlayerEngine.SoftResetAudioAsync"/> 在后台按路由安全恢复，
+    /// 避免在 UI 线程同步调用 SetAudioTrack(-1) -&gt; (targetId) 造成阻塞或破坏 WASAPI 直通路由。
+    /// 失败时升级至 <see cref="RecoverFromAudioAsync"/> 完整重建。
     /// </summary>
-    /// <returns>true = 音轨已恢复选中; false = 没恢复, 调用方应立即重建 input</returns>
-    private bool PerformAudioSoftReset()
+    private async Task PerformAudioSoftResetAsync()
     {
+        if (_closing || _engine == null || _audioRecoveryInFlight
+            || _voutRecoveryInFlight || _stallRecoveryInFlight) return;
+        var gen = _loadGen;
+        var epoch = _mediaEpoch;
+        _audioRecoveryInFlight = true;
+        bool ok = false;
         try
         {
-            if (_engine == null) return false;
-            var trackCount = EngineAudioTrackCount;
-            if (trackCount <= 0) return false;
-
-            var current = EngineAudioTrack;
-            // 优先选回正在播的那条; 若已经是 -1(掉线态)则按描述列表挑第一条真实音轨。
-            var targetId = current >= 0 ? current : ResolveRecoverableAudioTrackId();
-            if (targetId < 0) return false;
-
-            if (current >= 0)
-            {
-                try { EngineSetAudioTrack(AudioTrackSelection.DisableTrackId); } catch { }
-            }
-            var ok = false;
-            try { ok = EngineSetAudioTrack(targetId); } catch { }
+            ok = await EngineSoftResetAudioAsync();
             if (!ok)
-            {
-                // 个别情况下第一次会撞上过渡期: 用同一个真实 ID 再试一次并核对回读值
-                try { ok = EngineSetAudioTrack(targetId); } catch { }
-            }
-            var applied = -2;
-            try { applied = EngineAudioTrack; } catch { }
-            if (!ok || applied < 0)
-            {
-                WritePlayerDebug(
-                    $"[Audio] 重选音轨失败(tracks={trackCount} current={current} target={targetId} " +
-                    $"ok={ok} applied={applied}) → 交给重建兜底\n");
-                return false;
-            }
-            return true;
+                WritePlayerDebug("[Audio] 异步软重置未成功 → 升级完整重建\n");
         }
-        catch
+        catch (Exception ex)
         {
-            return false;   /* 播放器已失效就算了, 交给重建兜底 */
+            WritePlayerDebug($"[Audio] 异步软重置异常: {ex.Message}\n");
+            ok = false;
+        }
+        finally
+        {
+            _audioRecoveryInFlight = false;
+        }
+
+        if (!ok && !_closing && gen == _loadGen && epoch == _mediaEpoch)
+        {
+            DiagnosticsState.Note("音频掉线自愈: 软重置失败，立即重建 input");
+            await RecoverFromAudioAsync(CurrentPlaybackMs());
         }
     }
 
@@ -2219,8 +2248,10 @@ public partial class PlayerWindow : FluentWindow
         // 只收合法值: 过渡期异常值绝不能写进 _lastKnownMs，否则看门狗会算出荒谬目标。
         if (timeMs >= 0 && timeMs < 24L * 3600 * 1000)
         {
-            _lastKnownMs = timeMs;
-            UpdatePlaybackAdvanceTracking(timeMs, ref _stallAdvanceBaselineMs, ref _hasObservedPlaybackAdvance);
+            bool isTransientZero = !_hasObservedPlaybackAdvance && _expectedStartMs > 0 && timeMs <= 50;
+            if (!isTransientZero)
+                _lastKnownMs = timeMs;
+            UpdatePlaybackAdvanceTracking(timeMs, ref _stallAdvanceBaselineMs, ref _hasObservedPlaybackAdvance, _expectedStartMs);
         }
         // EOF 黑层: 能收到时间推进 = 视频正在出帧, 这一刻撤掉最准。
         RestoreVideoAreaBackground();
@@ -2328,10 +2359,23 @@ public partial class PlayerWindow : FluentWindow
                 PlayMedia(BuildMedia(_listenAudioUrl!, null));
             else if (!string.IsNullOrEmpty(_lastPlayUrl))
                 PlayMedia(BuildMedia(_lastPlayUrl!, _lastAudioUrl));
+            else
+            {
+                _resumeAfterSwitchMs = 0;
+                HideLoading();
+                ShowFail("播放中断，请点击重试");
+                return;
+            }
         }
         catch (Exception ex)
         {
             WritePlayerDebug($"[EndReached] 提前 EOF 续播异常: {ex.Message}\n");
+            if (!_closing && gen == _loadGen && mediaEpoch == _mediaEpoch)
+            {
+                _resumeAfterSwitchMs = 0;
+                HideLoading();
+                ShowFail("播放中断，请点击重试");
+            }
         }
     }
 

@@ -1639,7 +1639,8 @@ public partial class PlayerWindow : FluentWindow
                 if (decision.ShouldSyncCommittedTrack)
                 {
                     _audioSwitchCommittedSeq = Math.Max(_audioSwitchCommittedSeq, requestSeq);
-                    _audioTrackSwitchGraceUntil = Environment.TickCount64 + 1_500;
+                    // 宽限 3000ms，高于 Route A 后置恢复 2.5s 窗口，并为 AudioOutagePolicy 保留完整裕度
+                    _audioTrackSwitchGraceUntil = Environment.TickCount64 + 3_000;
                     _currentAudioId = targetAudioId;
                     _currentAudioCodecs = audioCodecs;
                     _preferredAudioId = targetAudioId;
@@ -1704,7 +1705,7 @@ public partial class PlayerWindow : FluentWindow
             else
             {
                 var latestResumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
-                if (latestResumeMs > resumeMs)
+                if (latestResumeMs > 0)
                     resumeMs = latestResumeMs;
             }
 
@@ -1865,6 +1866,13 @@ public partial class PlayerWindow : FluentWindow
                 HideLoading();
                 return;
             }
+            var preStopHadPendingSeek = _pendingSeekMs >= 0;
+            var preStopResumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
+            if (preStopHadPendingSeek || preStopResumeMs > 0)
+            {
+                hadPendingSeek = preStopHadPendingSeek;
+                resumeMs = preStopResumeMs;
+            }
             var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
             var stopped = await StopPlayerGuardedAsync("切换清晰度");
             if (_closing || gen != _loadGen || _currentCid != cid) return;
@@ -1874,6 +1882,17 @@ public partial class PlayerWindow : FluentWindow
                 ShowFail(PlayerKernelHungText);
                 FillQualityMenu(_currentQn);
                 return;
+            }
+            if (_pendingSeekMs >= 0)
+            {
+                hadPendingSeek = true;
+                resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
+            }
+            else
+            {
+                var postStopResumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
+                if (postStopResumeMs > 0)
+                    resumeMs = postStopResumeMs;
             }
 
             _currentAudioId = actualAudioId;

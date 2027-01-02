@@ -29,6 +29,9 @@ public partial class PlayerWindow
     /// <summary>内核无响应时给用户看的唯一一句话(不要自己另编, 改这里就够)。</summary>
     private const string PlayerKernelHungText = "播放器内核无响应，请关闭此窗口后重新打开";
 
+    /// <summary>当前正在后台执行的停流任务（用于串行化/复用在途 Stop，避免并发堆积）。</summary>
+    private Task? _inFlightStopTask;
+
     /// <summary>
     /// 后台停流, 并给等待设上限。返回 false = 内核已无响应(调用方必须**放弃**本次重建)。
     ///
@@ -50,24 +53,40 @@ public partial class PlayerWindow
             return false;
         }
 
-        var stopTask = Task.Run(() =>
-        {
-            try { mp.Stop(); } catch { /* 已停/未起播/正在拆解 */ }
-        });
+        // 进入停流窗口前立即解绑事件代次，防止旧 input 的 EOF/PlaybackRestart 读取新 _mediaEpoch
+        System.Threading.Volatile.Write(ref _engineBoundEpoch, -1);
 
-        // 默认在 UI 线程继续(调用方紧接着要动 _mp.Play 和 WPF 控件)。
-        var finished = await Task.WhenAny(stopTask, Task.Delay(_stopGuard.Timeout));
-        if (!ReferenceEquals(finished, stopTask))
+        var stopTask = _inFlightStopTask;
+        bool createdNew = false;
+        if (stopTask == null || stopTask.IsCompleted)
         {
-            _stopGuard.NoteStopHung();
-            WritePlayerDebug(
-                $"[Stop] ★ Stop() 超过 {_stopGuard.TimeoutMs}ms 未返回({reason}) — " +
-                "input 线程疑似卡在 picture_pool_Wait, 判定播放器内核无响应, 本次重建放弃\n");
-            DiagnosticsState.Note("播放器内核无响应(Stop 超时)");
-            return false;
+            createdNew = true;
+            stopTask = Task.Run(() =>
+            {
+                try { mp.Stop(); } catch { /* 已停/未起播/正在拆解 */ }
+            });
+            _inFlightStopTask = stopTask;
         }
 
-        // Stop 自己抛异常时 Task 正常完成, 这里不做额外判断: 旧 input 已经不在了。
-        return true;
+        try
+        {
+            // 默认在 UI 线程继续(调用方紧接着要动播放器与 WPF 控件)。
+            var finished = await Task.WhenAny(stopTask, Task.Delay(_stopGuard.Timeout));
+            if (!ReferenceEquals(finished, stopTask))
+            {
+                _stopGuard.NoteStopHung();
+                WritePlayerDebug(
+                    $"[Stop] ★ Stop() 超过 {_stopGuard.TimeoutMs}ms 未返回({reason}) — " +
+                    "input 线程疑似卡在 picture_pool_Wait, 判定播放器内核无响应, 本次重建放弃\n");
+                DiagnosticsState.Note("播放器内核无响应(Stop 超时)");
+                return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if ((createdNew || ReferenceEquals(_inFlightStopTask, stopTask)) && stopTask.IsCompleted)
+                _inFlightStopTask = null;
+        }
     }
 }

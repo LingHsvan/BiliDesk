@@ -188,14 +188,21 @@ public partial class PlayerWindow : FluentWindow
         _switchingSeasonEpisode = true;
         try
         {
+            ShowLoading("正在切换视频…");
+            WritePlayerDebug($"[PlayOrder] 跳转 → #{index + 1} {item.Bvid} {item.Title}\n");
+
+            var stopGen = ++_loadGen;
+            if (!await StopPlayerGuardedAsync("播放顺序跳转"))
+            {
+                if (!_closing && stopGen == _loadGen)
+                    ShowFail(PlayerKernelHungText);
+                return;
+            }
+            if (_closing || stopGen != _loadGen) return;
+
             _autoPlayVideoCursor = index;
             _autoPlayExpectedBvid = item.Bvid;
             CancelAutoPlayCountdown();
-
-            WritePlayerDebug($"[PlayOrder] 跳转 → #{index + 1} {item.Bvid} {item.Title}\n");
-
-            await StopPlayerAsync();
-            if (_closing) return;
 
             _currentBvid = item.Bvid;
             _isLocalPlayback = false;

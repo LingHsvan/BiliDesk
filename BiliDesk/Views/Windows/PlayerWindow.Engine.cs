@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using BiliDesk.Helpers;
 using BiliDesk.Services;
@@ -180,6 +182,15 @@ public partial class PlayerWindow
         catch { return false; }
     }
 
+    /// <summary>异步执行音频链路软重置（避免 UI 线程阻塞在 SetAudioTrack(-1) -&gt; (id)）。</summary>
+    private Task<bool> EngineSoftResetAudioAsync(CancellationToken cancellationToken = default)
+    {
+        var e = _engine;
+        if (e == null) return Task.FromResult(false);
+        try { return e.SoftResetAudioAsync(cancellationToken); }
+        catch { return Task.FromResult(false); }
+    }
+
     private PlayerEngineState EngineState
     {
         get
@@ -278,6 +289,9 @@ public partial class PlayerWindow
         PlayMedia(pending);
     }
 
+    /// <summary>当前引擎实例所绑定的媒体代次（-1 表示停流/换片未绑定，丢弃旧 input 残留事件）。</summary>
+    private int _engineBoundEpoch = -1;
+
     private void HookEngineEvents(IPlayerEngine engine)
     {
         engine.LogLine += line =>
@@ -286,12 +300,14 @@ public partial class PlayerWindow
         };
         engine.PlaybackRestart += () =>
         {
-            var epoch = _mediaEpoch;
+            var epoch = Volatile.Read(ref _engineBoundEpoch);
+            if (epoch <= 0) return;
             try { Dispatcher.BeginInvoke(new Action(() => OnEnginePlaybackRestart(epoch))); } catch { }
         };
         engine.EndFile += info =>
         {
-            var epoch = _mediaEpoch;
+            var epoch = Volatile.Read(ref _engineBoundEpoch);
+            if (epoch <= 0) return;
             try { Dispatcher.BeginInvoke(new Action(() => OnEngineEndFile(info, epoch))); } catch { }
         };
         engine.VideoReconfig += () =>
@@ -333,7 +349,8 @@ public partial class PlayerWindow
         long dispatchDurationMs = -1;
         long dispatchTimeMs = -1;
         string? dispatchAudioRouteStatus = null;
-        var epoch = _mediaEpoch;
+        var epoch = Volatile.Read(ref _engineBoundEpoch);
+        if (epoch <= 0) return;
 
         lock (_engineTrackingLock)
         {

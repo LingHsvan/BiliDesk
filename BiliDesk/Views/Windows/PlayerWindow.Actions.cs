@@ -42,37 +42,49 @@ public partial class PlayerWindow : FluentWindow
     }
     // 没有"关闭"按钮: 关播放器统一走 Esc/鼠标侧键的 HandleBackRequest。
 
+    private bool _retrying;
+
     private async void OnRetryClick(object sender, RoutedEventArgs e)
     {
-        FailOverlay.Visibility = Visibility.Collapsed;
-        if (_engine == null && _engineCreationFailed)
+        if (_closing || _retrying) return;
+        _retrying = true;
+        try
         {
-            _engineCreationFailed = false;
-            _engineCreationError = null;
-        }
-        // issue #81: 卡顿放弃时, 旧 input 可能还停在"假播放"状态(VLC 认为还在播, 实际读线程已死)。
-        // LibVLC 3 里已有 input 时 play() 会被直接忽略 —— 不先 Stop 点「重试」不会有反应。
-        // issue #185: 不能用同步 Stop: 对面往往正是那条卡死的 input, 同步 Stop 会把 UI 线程
-        // 钉在 `vlc_join` 上。改走后台 + 超时(见 StopPlayerGuardedAsync)。
-        if (!_isLocalPlayback)
-        {
-            try
+            FailOverlay.Visibility = Visibility.Collapsed;
+            if (_engine == null && _engineCreationFailed)
             {
-                if (!await StopPlayerGuardedAsync("用户点重试"))
+                _engineCreationFailed = false;
+                _engineCreationError = null;
+            }
+            var targetCid = _currentCid;
+            var retryGen = ++_loadGen;
+            // issue #81: 卡顿放弃时, 旧 input 可能还停在"假播放"状态(VLC 认为还在播, 实际读线程已死)。
+            // issue #185: 改走后台 + 超时(见 StopPlayerGuardedAsync), 且递增 _loadGen 防止停流期间被旧流程抢占。
+            if (!_isLocalPlayback)
+            {
+                try
                 {
-                    ShowFail(PlayerKernelHungText);
-                    return;
+                    if (!await StopPlayerGuardedAsync("用户点重试"))
+                    {
+                        if (!_closing && retryGen == _loadGen)
+                            ShowFail(PlayerKernelHungText);
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WritePlayerDebug($"[Stop] 重试前停流异常: {ex.Message}\n");
                 }
             }
-            catch (Exception ex)
-            {
-                WritePlayerDebug($"[Stop] 重试前停流异常: {ex.Message}\n");
-            }
+            if (_closing || retryGen != _loadGen) return;
+            // 直播失败要重连直播, 不能落回点播那条路(那时 _currentBvid 是空的)；点播透传 _currentCid 修复多 P 重试退回 P1
+            if (_isLive) _ = LoadLiveAsync(_liveRoomId);
+            else _ = LoadVideoAsync(cid: targetCid);
         }
-        if (_closing) return;
-        // 直播失败要重连直播, 不能落回点播那条路(那时 _currentBvid 是空的)
-        if (_isLive) _ = LoadLiveAsync(_liveRoomId);
-        else _ = LoadVideoAsync();
+        finally
+        {
+            _retrying = false;
+        }
     }
 
     // ------------------------------------------------------------ 按钮事件

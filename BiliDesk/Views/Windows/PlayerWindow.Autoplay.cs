@@ -639,8 +639,8 @@ public partial class PlayerWindow : FluentWindow
     /// 复用 <c>_switchingSeasonEpisode</c> 闸门: 它与"点合集/选集里的一集"是同一件事
     ///   (换 bvid), 共用一个闸门才能挡住"倒计时刚响、用户又点了一集"导致两条
     ///   LoadVideoAsync 叠跑(后回来的覆盖前一个 ⇒ 点了 A 却播了 B)。
-    /// `EngineStop()` 走 <see cref="StopPlayerAsync"/>: 它会阻塞约 1 秒(等解码/vout 线程退出),
-    ///   放 UI 线程上就是"倒计时结束那一刻窗口定格一下"。
+    /// `EngineStop()` 走 <see cref="StopPlayerGuardedAsync"/>: 后台停流并带超时保护，
+    ///   避免定格窗口或因旧停流无响应导致无限转圈。
     /// 不调 <c>Svc.Player.PlayVideo</c>: 那条路在窗口不可复用时会新建一个播放器窗口,
     ///   而连播必须留在本窗口(与 SwitchToSeasonEpisodeAsync 同一个理由)。
     /// </summary>
@@ -654,15 +654,22 @@ public partial class PlayerWindow : FluentWindow
         {
             // 倒计时文字先换成"正在播放…", 免得停流那 ~1 秒里界面上还钉着"1 秒后自动播放"。
             if (EndAutoCountdownText != null) EndAutoCountdownText.Text = "正在播放下一条…";
+            ShowLoading("正在切换下一条…");
+
+            WritePlayerDebug($"[AutoPlay] 切换 → {entry.Bvid} cid={entry.Cid} {entry.Title}\n");
+
+            var stopGen = ++_loadGen;
+            if (!await StopPlayerGuardedAsync("自动连播换片"))
+            {
+                if (!_closing && stopGen == _loadGen)
+                    ShowFail(PlayerKernelHungText);
+                return;
+            }
+            if (_closing || stopGen != _loadGen) return;
 
             CommitAutoPlay(entry);
             _autoPlayExpectedBvid = entry.Bvid;
             CancelAutoPlayCountdown();
-
-            WritePlayerDebug($"[AutoPlay] 切换 → {entry.Bvid} cid={entry.Cid} {entry.Title}\n");
-
-            await StopPlayerAsync();
-            if (_closing) return;
 
             _currentBvid = entry.Bvid;
             _isLocalPlayback = false;

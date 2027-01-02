@@ -414,6 +414,12 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>本条输入首次观测到的播放时间基线(ms; -1 = 尚未记录)</summary>
     private long _stallAdvanceBaselineMs = -1;
 
+    /// <summary>本条输入预期起始位置(ms)，用于过滤非零 StartSeconds 起播初期的瞬态 0 样本</summary>
+    private long _expectedStartMs;
+
+    /// <summary>外置音频连续处于 Aligning 态的起点(TickCount64; -1 = 当前不在对齐态)</summary>
+    private long _externalAudioAligningSinceTickMs = -1;
+
     // ------------------------------------------------------------ 画面输出冻结的自愈
     //
     // issue #119「鼠标点画面暂停时随机卡死」: 点画面与空格都走同一个 `EnginePause()`, 不是暂停逻辑

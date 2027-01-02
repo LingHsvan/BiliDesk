@@ -686,15 +686,11 @@ public partial class PlayerWindow : FluentWindow
         EndPlayOrderSessionUi();
         ResetForNewMedia();
         if (!string.IsNullOrEmpty(roomTitle)) VideoTitleText.Text = roomTitle;
-        // 上/下一个视频: 直播间和点播视频一样算"一条"。
-        // 房名拿不到时用"直播间 {roomId}"兜底 —— 箭头 ToolTip 不能是一片空白。
-        NoteHistoryOpened(PlayerHistoryEntry.ForLive(roomId,
-            string.IsNullOrWhiteSpace(roomTitle) ? $"直播间 {roomId}" : roomTitle));
-        _ = LoadLiveAsync(roomId);
+        _ = LoadLiveAsync(roomId, roomTitle);
     }
 
     /// <summary>连接直播间: 取直播流地址 → 起播</summary>
-    private async Task LoadLiveAsync(long roomId)
+    private async Task LoadLiveAsync(long roomId, string? roomTitle = null)
     {
         ShowLoading("正在连接直播间…");
         FailOverlay.Visibility = Visibility.Collapsed;
@@ -781,6 +777,10 @@ public partial class PlayerWindow : FluentWindow
                     return;
                 }
             }
+            var liveHistoryTitle = !string.IsNullOrWhiteSpace(roomTitle)
+                ? roomTitle
+                : (!string.IsNullOrWhiteSpace(VideoTitleText.Text) ? VideoTitleText.Text : $"直播间 {roomId}");
+            NoteHistoryOpened(PlayerHistoryEntry.ForLive(roomId, liveHistoryTitle));
             _lastPlayUrl = url;
             _lastAudioUrl = null;   // 直播是单流, 没有独立的音轨
             // 记下全部候选线路: 之后断流重连要靠它轮换 host(见 PickNextLiveUrl)。
@@ -871,8 +871,6 @@ public partial class PlayerWindow : FluentWindow
         // 本地文件没有 bvid, 自然也没有相关视频
         ClearRelatedPanel();
         _ = LoadLocalFileAsync(path);
-        // 上/下一个视频: 本地文件同样算"一条"(标题与 LoadLocalFileAsync 保持一致)。
-        NoteHistoryOpened(PlayerHistoryEntry.ForLocal(path, Path.GetFileNameWithoutExtension(path)));
     }
 
     /// <summary>
@@ -898,7 +896,6 @@ public partial class PlayerWindow : FluentWindow
         ResetForNewMedia();
         ClearRelatedPanel();
         _ = LoadLocalFileAsync(path, entry);
-        NoteHistoryOpened(PlayerHistoryEntry.ForLocal(path, Path.GetFileNameWithoutExtension(path)));
     }
 
     /// <summary>
@@ -959,10 +956,11 @@ public partial class PlayerWindow : FluentWindow
         // 注意: 会话状态(队列/起点)这里不清, 由 EnsureAutoPlaySession 显式决定。
         CancelAutoPlayCountdown();
 
-        // issue #88: 换片立刻让旧 input 的事件作废。
+        // issue #88: 换片立刻让旧 input 的事件作废并解绑引擎事件代次。
         // 旧 input 的 EndReached/TimeChanged 可能在派发队列里排在新片加载之后才执行 ——
         // 不换代次的话, 它会用"上一条视频播完了"把刚起来的新片盖成「已播完」。
-        _mediaEpoch++;
+        Interlocked.Increment(ref _mediaEpoch);
+        Volatile.Write(ref _engineBoundEpoch, -1);
         // 换片源(含进直播/开本地文件)立刻作废还挂在 await 里的旧头像回填 ——
         // 否则上一条视频的头像会在新片/本地文件的兜底人形图标上盖回来。
         _upAvatarGen++;
@@ -1091,6 +1089,8 @@ public partial class PlayerWindow : FluentWindow
         _externalAudioStartupGraceUntil = 0;
         _hasObservedPlaybackAdvance = false;
         _stallAdvanceBaselineMs = -1;
+        _expectedStartMs = 0;
+        _externalAudioAligningSinceTickMs = -1;
         CancelPendingBufferingOverlay();
         UpdateCommentSortUi(visible: false);
         UpdateCommentMoreUi();
@@ -1447,6 +1447,8 @@ public partial class PlayerWindow : FluentWindow
         nameof(_externalAudioStartupGraceUntil),
         nameof(_hasObservedPlaybackAdvance),
         nameof(_stallAdvanceBaselineMs),
+        nameof(_expectedStartMs),
+        nameof(_externalAudioAligningSinceTickMs),
         // 重建闸门(issue #185): 重建改成 async 后的"只放一条进来"标记,
         // 与 _stallRecoveryInFlight 同属"这一片"的在途闸 —— 换片必须复位。
         nameof(_rebuildInFlight),
@@ -1680,6 +1682,8 @@ public partial class PlayerWindow : FluentWindow
         // Media input 代次: 窗口级单调计数, 换片不清 —— 它的语义正是
         // "换片要作废旧事件", 清回同一个值反而会让旧事件重新撞上。
         nameof(_mediaEpoch),
+        nameof(_engineBoundEpoch),
+        nameof(_retrying),
         // 信息栏滚动恢复的代次(见 InfoScroll.cs): 同样是窗口级单调计数 ——
         // Begin/Cancel/Finish 各自递增, 用来作废已经排队的恢复回调; 换片不清。
         nameof(_infoScrollRestoreGeneration),
@@ -1871,6 +1875,7 @@ public partial class PlayerWindow : FluentWindow
                 }
                 if (_closing || gen != _loadGen) return;
             }
+            NoteHistoryOpened(PlayerHistoryEntry.ForLocal(path, Path.GetFileNameWithoutExtension(path)));
             PlayMedia(BuildLocalPlaybackRequest(path, audioPath));
 
             // 随包弹幕/字幕: 下载时保存的 sidecar, 直接读文件, 不请求接口。
@@ -2161,10 +2166,7 @@ public partial class PlayerWindow : FluentWindow
             _ownerName = detail.Owner;
             UpdateUiFromDetail(detail);
             if (_isListenMode) UpdateListenPlayerInfo();
-            // 上/下一个视频: 详情到手、cid 已确定 ⇒ 这一条真的打开了, 记进历史。
-            // 放在这里而不是方法开头: 详情取不到 / 视频已删这些失败分支不该进历史。
-            NoteHistoryOpened(PlayerHistoryEntry.ForVideo(
-                _currentBvid, _currentCid, detail.Title, _bangumi));
+            var videoHistoryTitle = detail.Title;
             // 标签: 与字幕/相关视频同款, 后台取, 不挡起播(失败静默, 见 LoadVideoTagsAsync)
             _ = LoadVideoTagsAsync(gen, _currentBvid);
             // 合集数据在详情里就已经解析好了(见 ApiClient.GetVideoAsync), 这里零额外请求。
@@ -2371,6 +2373,9 @@ public partial class PlayerWindow : FluentWindow
                     return;
                 }
             }
+            // 上/下一个视频: 停流成功、确认即将起播后再记历史，避免停流失败/被抢占时污染历史栈
+            NoteHistoryOpened(PlayerHistoryEntry.ForVideo(
+                _currentBvid, _currentCid, videoHistoryTitle, _bangumi));
 
             if (resumePlan != null)
                 WritePlayerDebug(
@@ -2381,7 +2386,7 @@ public partial class PlayerWindow : FluentWindow
                 _resumeAfterSwitchMs,
                 durMs,
                 _resumeIsSeekTarget,
-                isLocalPlayback: _isListenMode ? false : local != null);
+                isLocalPlayback: !(_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl)) && local != null);
             _resumeByStartTime = startMs > 0;
             if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
             {
@@ -2454,13 +2459,16 @@ public partial class PlayerWindow : FluentWindow
                 _pendingPlay = request;
                 return true;
             }
-            _mediaEpoch++;
+            var nextEpoch = Interlocked.Increment(ref _mediaEpoch);
+            Volatile.Write(ref _engineBoundEpoch, nextEpoch);
             _queuedSeekMs = -1;
             _queuedSeekQuietUntil = 0;
             _loadingRevealFrameBaseline = -1;
             _hasObservedPlaybackAdvance = false;
             _stallAdvanceBaselineMs = -1;
             _externalAudioStartupGraceUntil = 0;
+            _expectedStartMs = request.StartSeconds > 0 ? (long)Math.Round(request.StartSeconds * 1000.0) : 0;
+            _externalAudioAligningSinceTickMs = -1;
             ResetEngineTimeTrackingForLoad();
             _playWatch = Stopwatch.StartNew();
 
@@ -2482,6 +2490,7 @@ public partial class PlayerWindow : FluentWindow
 
             if (!engine.Load(request.Source, loadOptions))
             {
+                Volatile.Write(ref _engineBoundEpoch, -1);
                 _playWatch = null;
                 WritePlayerDebug($"[Play] flyleaf load 失败 kind={request.Source.Kind}\n");
                 if (!_closing)
@@ -2492,6 +2501,7 @@ public partial class PlayerWindow : FluentWindow
         }
         catch (Exception ex)
         {
+            Volatile.Write(ref _engineBoundEpoch, -1);
             _playWatch = null;
             WritePlayerDebug($"[Play] PlayMedia 异常: {ex}\n");
             if (!_closing)
