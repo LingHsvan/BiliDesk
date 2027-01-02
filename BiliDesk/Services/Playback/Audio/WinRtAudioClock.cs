@@ -23,6 +23,7 @@ public sealed class WinRtAudioClock : IAudioClock
     private const long HardResyncThresholdTicks = 80L * 10_000;   // 80ms
     private const long SeekSettleToleranceTicks = 250L * 10_000;  // 250ms
     private const long SeekPendingTimeoutTicks = 2_000L * 10_000; // 2s
+    private const long UnseekedZeroTargetThresholdTicks = 500L * 10_000; // 0.5s
 
     private readonly object _gate = new();
     private IWinRtPositionProvider? _provider;
@@ -33,6 +34,7 @@ public sealed class WinRtAudioClock : IAudioClock
     private bool _discontinuous;
     private bool _hasAnchor;
     private bool _pendingSeek;
+    private bool _pendingSeekTimedOutAtZero;
     private long _pendingSeekTargetTicks;
     private long _pendingSeekDeadlineQpcTicks;
     private long _lastRawSessionTicks;
@@ -56,9 +58,18 @@ public sealed class WinRtAudioClock : IAudioClock
                 if (_active == value) return;
                 _active = value;
                 _hasAnchor = false;
-                if (value) _discontinuous = true;
+                if (value)
+                    _discontinuous = true;
+                else
+                    _pendingSeekTimedOutAtZero = false;
             }
         }
+    }
+
+    /// <summary>Gets whether the last pending seek timed out while the session position remained stuck at zero.</summary>
+    public bool IsSeekTimedOutUnconverged
+    {
+        get { lock (_gate) return _pendingSeekTimedOutAtZero; }
     }
 
     /// <summary>销毁底层 WinRT 会话前调用，确保并发时钟读取不再访问已关闭对象。</summary>
@@ -70,6 +81,7 @@ public sealed class WinRtAudioClock : IAudioClock
             _detached = true;
             _hasAnchor = false;
             _pendingSeek = false;
+            _pendingSeekTimedOutAtZero = false;
             _provider = null;
         }
     }
@@ -119,6 +131,7 @@ public sealed class WinRtAudioClock : IAudioClock
     {
         lock (_gate)
         {
+            _pendingSeekTimedOutAtZero = false;
             if (!_pendingSeek) return;
             _pendingSeek = false;
             _hasAnchor = false;
@@ -138,6 +151,7 @@ public sealed class WinRtAudioClock : IAudioClock
             _lastQpcTicks = nowQpc;
             _hasAnchor = true;
             _pendingSeek = true;
+            _pendingSeekTimedOutAtZero = false;
             _pendingSeekTargetTicks = clamped;
             _pendingSeekDeadlineQpcTicks = nowQpc + SeekPendingTimeoutTicks;
             _discontinuous = true;
@@ -178,7 +192,40 @@ public sealed class WinRtAudioClock : IAudioClock
                     return _pendingSeekTargetTicks;
                 }
 
+                // 超时后若会话位置仍停在 0 且目标明显非零，保持目标位置避免以 0 误导外部音画同步
+                if (timedOut && !converged && rawTicks == 0 && _pendingSeekTargetTicks > UnseekedZeroTargetThresholdTicks)
+                {
+                    _pendingSeek = false;
+                    _pendingSeekTimedOutAtZero = true;
+                    _lastRawSessionTicks = 0;
+                    _lastSmoothedTicks = _pendingSeekTargetTicks;
+                    _lastReturnedTicks = _pendingSeekTargetTicks;
+                    _lastQpcTicks = nowQpc;
+                    _hasAnchor = true;
+                    _discontinuous = true;
+                    return _pendingSeekTargetTicks;
+                }
+
                 _pendingSeek = false;
+                _pendingSeekTimedOutAtZero = false;
+                _lastRawSessionTicks = rawTicks;
+                _lastSmoothedTicks = rawTicks;
+                _lastReturnedTicks = rawTicks;
+                _lastQpcTicks = nowQpc;
+                _hasAnchor = true;
+                _discontinuous = true;
+                return rawTicks;
+            }
+
+            if (_pendingSeekTimedOutAtZero)
+            {
+                if (rawTicks == 0)
+                {
+                    _lastQpcTicks = nowQpc;
+                    return _lastReturnedTicks;
+                }
+
+                _pendingSeekTimedOutAtZero = false;
                 _lastRawSessionTicks = rawTicks;
                 _lastSmoothedTicks = rawTicks;
                 _lastReturnedTicks = rawTicks;

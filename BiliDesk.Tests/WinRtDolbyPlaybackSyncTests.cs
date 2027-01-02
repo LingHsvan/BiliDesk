@@ -1360,4 +1360,214 @@ public class WinRtDolbyPlaybackSyncTests
                 graceUntilTickMs,
                 hasObservedAdvance));
     }
+
+    [Fact]
+    public void ColdWakeSessionGate_EnforcesSingleFlightAndOwnership()
+    {
+        var gate = new WinRtDolbyAudioBackend.ColdWakeSessionGate();
+        Assert.False(gate.IsActive);
+        Assert.Equal(0, gate.CurrentGeneration);
+
+        Assert.True(gate.TryEnter(out var gen1));
+        Assert.True(gate.IsActive);
+        Assert.Equal(gen1, gate.CurrentGeneration);
+        Assert.True(gate.IsOwner(gen1));
+        Assert.False(gate.IsOwner(gen1 + 1));
+
+        // 并发重入必须被单飞门控拒绝
+        Assert.False(gate.TryEnter(out var rejected));
+        Assert.Equal(0, rejected);
+        Assert.True(gate.IsOwner(gen1));
+
+        // 非持有者不得退出
+        Assert.False(gate.TryExit(gen1 + 1));
+        Assert.True(gate.IsActive);
+
+        // 持有者退出后可重新进入并分配递增代次
+        Assert.True(gate.TryExit(gen1));
+        Assert.False(gate.IsActive);
+        Assert.False(gate.IsOwner(gen1));
+
+        Assert.True(gate.TryEnter(out var gen2));
+        Assert.True(gen2 > gen1);
+        Assert.True(gate.IsOwner(gen2));
+        Assert.True(gate.TryExit(gen2));
+    }
+
+    [Fact]
+    public void PlaybackStateMachine_SeekGeneration_IgnoresStaleCallbackAfterTimeoutDispatch()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+        sm.RequestPlay(out _);
+
+        long target1 = TimeSpan.FromSeconds(10).Ticks;
+        long target2 = TimeSpan.FromSeconds(60).Ticks;
+
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(target1, out var gen1));
+        Assert.Equal(gen1, sm.ActiveSeekGeneration);
+
+        // 超过在途超时后发起新 Seek -> 递增代次并登记 superseded 计数
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks + 1;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.TimeoutDispatch, sm.RequestSeek(target2, out var gen2));
+        Assert.True(gen2 > gen1);
+        Assert.Equal(1, sm.SupersededSeekCount);
+
+        // 旧 Seek 携带显式旧代次 -> 直接忽略
+        var staleByGen = sm.OnSeekCompleted(MediaPlaybackState.Paused, completedGeneration: gen1);
+        Assert.True(staleByGen.IsStale);
+        Assert.False(staleByGen.NotifyClockSeekCompleted);
+        Assert.True(sm.SeekInFlight);
+
+        // 旧 Seek 无代次回调但位置远偏离当前目标(10s vs 60s) -> 视为陈旧回调忽略并扣减 superseded 计数
+        var staleByPos = sm.OnSeekCompleted(MediaPlaybackState.Paused, completedGeneration: null, actualPositionTicks: target1);
+        Assert.True(staleByPos.IsStale);
+        Assert.False(staleByPos.NotifyClockSeekCompleted);
+        Assert.True(sm.SeekInFlight);
+        Assert.Equal(0, sm.SupersededSeekCount);
+
+        // 当前代次回调抵达 -> 正常完成并通知时钟
+        var current = sm.OnSeekCompleted(MediaPlaybackState.Playing, completedGeneration: gen2, actualPositionTicks: target2);
+        Assert.False(current.IsStale);
+        Assert.True(current.NotifyClockSeekCompleted);
+        Assert.False(sm.SeekInFlight);
+
+        // 再次晚到的无在途回调 -> 忽略
+        var orphan = sm.OnSeekCompleted(MediaPlaybackState.Paused);
+        Assert.True(orphan.IsStale);
+        Assert.False(orphan.ShouldRetryPlay);
+
+        // MarkSeekDispatchFailed 校验代次：旧代次失败不得清掉当前在途 Seek
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(80).Ticks, out var gen3));
+        Assert.True(sm.RequestPlay(out bool seekingGen3));
+        Assert.True(seekingGen3);
+        Assert.False(sm.MarkSeekDispatchFailed(expectedGeneration: gen2));
+        Assert.True(sm.SeekInFlight);
+        Assert.True(sm.MarkSeekDispatchFailed(expectedGeneration: gen3));
+        Assert.False(sm.SeekInFlight);
+    }
+
+    [Fact]
+    public void PlaybackStateMachine_SeekStallNudge_SuppressesCompetingDeferredPlayAndStateRetry()
+    {
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine();
+        Assert.True(sm.RequestPlay(out _));
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(30).Ticks, out var gen));
+        Assert.True(sm.RequestPlay(out bool isSeeking));
+        Assert.True(isSeeking);
+
+        // 错误代次不能开启卡滞刷新门控
+        Assert.False(sm.TryBeginSeekStallNudge(gen + 1));
+        Assert.True(sm.TryBeginSeekStallNudge(gen));
+        Assert.True(sm.PrewarmInternalPauseActive);
+
+        // 门控期间的 SeekCompleted 必须清理在途并通知时钟，但不得派发 deferredPlay 或重试
+        var seekDone = sm.OnSeekCompleted(MediaPlaybackState.Paused, completedGeneration: gen);
+        Assert.False(seekDone.IsStale);
+        Assert.True(seekDone.NotifyClockSeekCompleted);
+        Assert.False(seekDone.ShouldResumeDeferredPlay);
+        Assert.False(seekDone.ShouldRetryPlay);
+        Assert.False(sm.SeekInFlight);
+
+        // 门控期间的 PlaybackStateChanged(Paused) / BufferingEnded(Paused) 也不得抢发 Play
+        Assert.False(sm.OnPlaybackStateChanged(MediaPlaybackState.Paused).ShouldRetryPlay);
+        Assert.False(sm.OnBufferingEnded(MediaPlaybackState.Paused).ShouldRetryPlay);
+
+        // 未被取消且当前仍处于 Paused -> 由 EndSeekStallNudge 放行单次恢复
+        Assert.True(sm.EndSeekStallNudge(gen, aborted: false));
+        Assert.False(sm.PrewarmInternalPauseActive);
+
+        // 若期间已取消或用户暂停 -> 禁止恢复
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(40).Ticks, out var gen2));
+        Assert.True(sm.TryBeginSeekStallNudge(gen2));
+        Assert.False(sm.EndSeekStallNudge(gen2, aborted: true));
+        Assert.False(sm.PrewarmInternalPauseActive);
+
+        Assert.True(sm.TryBeginSeekStallNudge(gen2));
+        sm.RequestPause();
+        Assert.False(sm.EndSeekStallNudge(gen2, aborted: false));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task ExecuteColdStartWarmPlayAsync_CallsOnAbortPauseOnCancelTimeoutAndCannotSeek()
+    {
+        // 1) 取消早退：必须调用 onAbortPause 同步 DesiredPlaying=false，并回调 onSeekDispatched=false
+        using var cts = new System.Threading.CancellationTokenSource();
+        int abortPauseCalls = 0;
+        int seekDispatchedCalls = 0;
+        bool desired = true;
+        bool cancelledOk = await WinRtDolbyAudioBackend.ExecuteColdStartWarmPlayAsync(
+            isColdStart: true,
+            targetSeconds: 120.0,
+            canSeekProvider: () => true,
+            readState: () => MediaPlaybackState.Paused,
+            readPositionTicks: () => 0,
+            readSeekInFlight: () => false,
+            readDesiredPlaying: () => desired,
+            shouldContinue: () => true,
+            play: () => desired = true,
+            rawPlay: () => { },
+            rawPause: () => { },
+            seek: _ => { },
+            nowMsProvider: () => 0,
+            delayAsync: (_, ct) =>
+            {
+                cts.Cancel();
+                ct.ThrowIfCancellationRequested();
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            log: null,
+            timeout: TimeSpan.FromMilliseconds(500),
+            cancellationToken: cts.Token,
+            onAbortPause: () => { abortPauseCalls++; desired = false; },
+            onSeekDispatched: () => seekDispatchedCalls++);
+
+        Assert.False(cancelledOk);
+        Assert.False(desired);
+        Assert.Equal(1, abortPauseCalls);
+        Assert.Equal(0, seekDispatchedCalls);
+
+        // 2) 会话不可 Seek 早退：同样调用 onAbortPause
+        abortPauseCalls = 0;
+        desired = true;
+        long nowMs = 0;
+        bool noSeekOk = await WinRtDolbyAudioBackend.ExecuteColdStartWarmPlayAsync(
+            isColdStart: true,
+            targetSeconds: 60.0,
+            canSeekProvider: () => false,
+            readState: () => MediaPlaybackState.Playing,
+            readPositionTicks: () => 0,
+            readSeekInFlight: () => false,
+            readDesiredPlaying: () => desired,
+            shouldContinue: () => true,
+            play: () => desired = true,
+            rawPlay: () => { },
+            rawPause: () => { },
+            seek: _ => { },
+            nowMsProvider: () => nowMs,
+            delayAsync: (ms, _) => { nowMs += ms; return System.Threading.Tasks.Task.CompletedTask; },
+            log: null,
+            timeout: TimeSpan.FromMilliseconds(500),
+            cancellationToken: System.Threading.CancellationToken.None,
+            onAbortPause: () => { abortPauseCalls++; desired = false; });
+
+        Assert.False(noSeekOk);
+        Assert.False(desired);
+        Assert.Equal(1, abortPauseCalls);
+    }
+
+    [Fact]
+    public void RouteARecoveryRebuildPolicy_AppliesExponentialBackoffAndCapsAtThreeAttempts()
+    {
+        // 第 1 次立即允许
+        Assert.True(FlyleafPlayerEngine.ShouldAttemptRouteARecoveryRebuild(attempts: 0, nowMs: 1_000, lastAttemptMs: 0));
+        // 第 2 次退避 250ms
+        Assert.False(FlyleafPlayerEngine.ShouldAttemptRouteARecoveryRebuild(attempts: 1, nowMs: 1_249, lastAttemptMs: 1_000));
+        Assert.True(FlyleafPlayerEngine.ShouldAttemptRouteARecoveryRebuild(attempts: 1, nowMs: 1_250, lastAttemptMs: 1_000));
+        // 第 3 次退避 500ms
+        Assert.False(FlyleafPlayerEngine.ShouldAttemptRouteARecoveryRebuild(attempts: 2, nowMs: 1_749, lastAttemptMs: 1_250));
+        Assert.True(FlyleafPlayerEngine.ShouldAttemptRouteARecoveryRebuild(attempts: 2, nowMs: 1_750, lastAttemptMs: 1_250));
+        // 达到上限 3 次后不再重建
+        Assert.False(FlyleafPlayerEngine.ShouldAttemptRouteARecoveryRebuild(attempts: 3, nowMs: 100_000, lastAttemptMs: 1_750));
+    }
 }

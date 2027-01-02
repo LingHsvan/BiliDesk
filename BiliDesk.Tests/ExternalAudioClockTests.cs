@@ -526,4 +526,37 @@ public class ExternalAudioClockTests
             expected,
             Player.ShouldStopAudioScreamerForClockTransition(latestIsExternal, wasExternalAudio));
     }
+
+    [Fact]
+    public void WinRtClock_PendingSeekTimeoutAtZero_HoldsTargetAndRecoversOnceSessionAdvances()
+    {
+        long qpc = 0;
+        var provider = new FakeWinRtProvider
+        {
+            Position = TimeSpan.Zero,
+            PlaybackRate = 1.0,
+            IsPlaying = true,
+        };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+
+        long target = TimeSpan.FromSeconds(45).Ticks;
+        clock.NotifySeek(target);
+
+        // 超过 2s 超时窗口且会话仍停在 0：绝不回退到 0 误导外部同步
+        qpc += TimeSpan.FromMilliseconds(2_500).Ticks;
+        Assert.Equal(target, clock.GetPositionTicks());
+        Assert.True(clock.IsSeekTimedOutUnconverged);
+
+        // 后续读取只要 rawTicks 仍为 0 继续维持目标
+        qpc += TimeSpan.FromMilliseconds(500).Ticks;
+        Assert.Equal(target, clock.GetPositionTicks());
+        Assert.True(clock.IsSeekTimedOutUnconverged);
+
+        // 会话开始推进到真实非零位置后立即解除并硬对齐
+        provider.Position = TimeSpan.FromSeconds(44);
+        qpc += TimeSpan.FromMilliseconds(200).Ticks;
+        Assert.Equal(TimeSpan.FromSeconds(44).Ticks, clock.GetPositionTicks());
+        Assert.False(clock.IsSeekTimedOutUnconverged);
+        Assert.True(clock.IsDiscontinuous);
+    }
 }
