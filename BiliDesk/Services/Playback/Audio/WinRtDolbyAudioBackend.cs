@@ -49,9 +49,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     /// </summary>
     internal struct PrewarmProgressTracker
     {
-        public const long MinAdvanceTicks = 15L * 10_000;          // 15ms
-        public const long LargeTargetTicks = 2_000L * 10_000;      // 2s
-        public const long UnseekedPositionTicks = 500L * 10_000;   // 0.5s
+        public const long MinAdvanceTicks = 15L * 10_000;            // 15ms
+        public const long ShortTargetThresholdTicks = 50L * 10_000;  // 0.05s
+        public const long ShortTargetEpsilonTicks = 250L * 10_000;   // 250ms
+        public const long LargeTargetTicks = 2_000L * 10_000;        // 2s
+        public const long UnseekedPositionTicks = 500L * 10_000;     // 0.5s
         private long? _playingBaselineTicks;
 
         public readonly bool HasBaseline => _playingBaselineTicks.HasValue;
@@ -64,10 +66,22 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 return false;
             }
 
-            if (targetTicks > LargeTargetTicks && positionTicks < UnseekedPositionTicks)
+            if (targetTicks > LargeTargetTicks)
             {
-                _playingBaselineTicks = null;
-                return false;
+                if (positionTicks < UnseekedPositionTicks)
+                {
+                    _playingBaselineTicks = null;
+                    return false;
+                }
+            }
+            else if (targetTicks > ShortTargetThresholdTicks)
+            {
+                long epsilon = Math.Min(ShortTargetEpsilonTicks, targetTicks / 2);
+                if (positionTicks < targetTicks - epsilon)
+                {
+                    _playingBaselineTicks = null;
+                    return false;
+                }
             }
 
             if (!_playingBaselineTicks.HasValue)
@@ -519,7 +533,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                         }
                         if (aborted)
                             return false;
-                        if (shouldResume)
+                        if (shouldResume || (readDesiredPlaying() && readState() == MediaPlaybackState.Paused))
                             rawPlay();
                     }
                 }
@@ -648,14 +662,16 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     {
         internal const int MaxPlayRetries = 3;
         internal const long SeekCoalesceThresholdTicks = 50L * 10_000;      // 50ms
-        internal const long SeekInFlightTimeoutTicks = 4_000L * 10_000;     // 4s
+        internal const long SeekInFlightTimeoutTicks = WinRtAudioClock.SeekPendingTimeoutTicks; // 4s（与 WinRtAudioClock 统一）
         internal const long SeekSupersededMatchToleranceTicks = 1_000L * 10_000; // 1s
         internal const long StablePlayingResetTicks = 1_000L * 10_000;      // 1s
 
         internal readonly record struct SeekTimeoutExpiryResult(
             bool Expired,
             bool NotifyClockSeekCompleted,
-            bool ShouldResumePlay);
+            bool ShouldResumePlay,
+            long? CoalescedTargetTicks = null,
+            long DispatchedGeneration = 0);
 
         private readonly object _gate = new();
         private readonly Func<long> _qpcTicksProvider;
@@ -748,10 +764,48 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             return expired;
         }
 
+        /// <summary>强制清理指定代次（或任意当前）在途 Seek，不受 4s 截止时间限制；存在合并目标时回传派发。</summary>
+        internal SeekTimeoutExpiryResult ForceExpireSeek(long expectedGeneration = 0)
+        {
+            long now = _qpcTicksProvider();
+            SeekTimeoutExpiryResult expired;
+            lock (_gate)
+            {
+                if (_disposed || !_seekInFlight)
+                    return default;
+                if (expectedGeneration > 0 && _activeSeekGeneration != expectedGeneration)
+                    return default;
+                expired = ExpireActiveSeekLocked(now);
+            }
+            if (expired.Expired)
+                _onSeekExpired?.Invoke(expired);
+            return expired;
+        }
+
         private SeekTimeoutExpiryResult ExpireSeekIfTimedOutLocked(long now)
         {
             if (_disposed || !_seekInFlight || now < _seekDeadlineQpcTicks)
                 return default;
+
+            return ExpireActiveSeekLocked(now);
+        }
+
+        private SeekTimeoutExpiryResult ExpireActiveSeekLocked(long now)
+        {
+            if (_pendingSeekTargetTicks is { } pending)
+            {
+                _pendingSeekTargetTicks = null;
+                _supersededSeekCount++;
+                _activeSeekGeneration = ++_seekGeneration;
+                _activeSeekTargetTicks = pending;
+                _seekDeadlineQpcTicks = now + SeekInFlightTimeoutTicks;
+                return new SeekTimeoutExpiryResult(
+                    Expired: true,
+                    NotifyClockSeekCompleted: false,
+                    ShouldResumePlay: false,
+                    CoalescedTargetTicks: pending,
+                    DispatchedGeneration: _activeSeekGeneration);
+            }
 
             bool shouldResumePlay = _desiredPlaying && !_prewarmInternalPauseActive;
             _seekInFlight = false;
@@ -759,7 +813,6 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             _supersededSeekCount = 0;
             _deferredPlayPending = false;
             _activeSeekTargetTicks = null;
-            _pendingSeekTargetTicks = null;
             _seekDeadlineQpcTicks = 0;
             return new SeekTimeoutExpiryResult(Expired: true, NotifyClockSeekCompleted: true, ShouldResumePlay: shouldResumePlay);
         }
@@ -808,8 +861,13 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 _prewarmInternalPauseActive = false;
                 if (aborted || _disposed || !_desiredPlaying)
                     return false;
-                return (_seekInFlight && _activeSeekGeneration == expectedSeekGeneration)
-                       || (!_seekInFlight && _lastState != MediaPlaybackState.Playing);
+                if (_seekInFlight)
+                {
+                    if (_activeSeekGeneration != expectedSeekGeneration)
+                        _deferredPlayPending = true;
+                    return true;
+                }
+                return _lastState != MediaPlaybackState.Playing;
             }
         }
 
@@ -1128,16 +1186,35 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     private readonly Action<string>? _log;
     private readonly PlaybackStateMachine _state;
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly CancellationToken _disposeToken;
+    private readonly object _sourceGate = new();
     private readonly object _diagGate = new();
     private readonly Dictionary<string, (string Signature, long TickMs)> _diagHistory = new(StringComparer.Ordinal);
     private MediaSource? _mediaSource;
     private HttpRangeRandomAccessStream? _rangeStream;
     private readonly ColdWakeSessionGate _coldWakeGate = new();
+    private event Action<PlaybackStateMachine.SeekTimeoutExpiryResult>? _seekTimeoutExpired;
     private volatile bool _starting;
     private int _disposed;
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-    internal CancellationToken DisposeTokenForTest => _disposeCts.Token;
+    internal CancellationToken DisposeTokenForTest => _disposeToken;
+
+    private CancellationTokenSource? TryCreateLinkedDisposeCts(CancellationToken cancellationToken)
+    {
+        lock (_sourceGate)
+        {
+            if (IsDisposed) return null;
+            try
+            {
+                return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
+        }
+    }
 
     internal static bool ShouldSignalStartFault(bool disposed, bool cancellationRequested)
         => !disposed && !cancellationRequested;
@@ -1174,6 +1251,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     public WinRtDolbyAudioBackend(Action<string>? log = null)
     {
         _log = log;
+        _disposeToken = _disposeCts.Token;
         _player = new MediaPlayer
         {
             AudioCategory = MediaPlayerAudioCategory.Media,
@@ -1192,8 +1270,39 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
     private void HandleSeekTimeoutExpired(PlaybackStateMachine.SeekTimeoutExpiryResult expiry)
     {
+        if (expiry.CoalescedTargetTicks is { } nextTicks)
+        {
+            long nextMs = nextTicks / 10_000L;
+            LogDiag(
+                "seek-timeout-coalesced",
+                $"{nextMs}:{expiry.DispatchedGeneration}",
+                $"WinRT 在途 Seek 超时清理，立即派发最后合并目标(targetMs={nextMs}, gen={expiry.DispatchedGeneration})",
+                minIntervalMs: 100);
+            if (IsDisposed) return;
+            _clock.NotifySeek(nextTicks);
+            try
+            {
+                _player.PlaybackSession.Position = TimeSpan.FromTicks(nextTicks);
+            }
+            catch
+            {
+                bool hadDeferredPlay = _state.MarkSeekDispatchFailed(expiry.DispatchedGeneration);
+                if (!_state.SeekInFlight)
+                    _clock.NotifySeekTimedOut();
+                _seekTimeoutExpired?.Invoke(expiry with { CoalescedTargetTicks = null, NotifyClockSeekCompleted = true, ShouldResumePlay = hadDeferredPlay });
+                if (hadDeferredPlay && !IsDisposed)
+                {
+                    DispatchDeferredPlayAsync(
+                        canResume: () => !IsDisposed && _state.DesiredPlaying && !_state.SeekInFlight,
+                        playAction: () => _player.Play());
+                }
+            }
+            return;
+        }
+
         if (expiry.NotifyClockSeekCompleted)
-            _clock.NotifySeekCompleted();
+            _clock.NotifySeekTimedOut();
+        _seekTimeoutExpired?.Invoke(expiry);
         LogDiag(
             "seek-timeout-expired",
             $"{expiry.ShouldResumePlay}:{IsDisposed}",
@@ -1243,12 +1352,12 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 ? FlyleafOptionsBuilder.DefaultUserAgent
                 : request.UserAgent!.Trim();
 
-            ReleaseSources();
-            _state.ResetForStop();
-
             _starting = true;
             try
             {
+                ReleaseSources();
+                _state.ResetForStop();
+
                 MediaPlaybackItem item;
                 if (sourceMode == WinRtAudioSourceMode.LoopbackProxy)
                 {
@@ -1259,7 +1368,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                         : request.OriginalAudioUrl!;
                     var proxyUri = new Uri(uriText);
                     var createdSource = MediaSource.CreateFromUri(proxyUri);
-                    SwapMediaSource(createdSource);
+                    if (!SwapMediaSource(createdSource))
+                    {
+                        ReleaseSources();
+                        return false;
+                    }
 
                     cancellationToken.ThrowIfCancellationRequested();
                     if (IsDisposed)
@@ -1285,7 +1398,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                             effUa,
                             "audio/mp4",
                             cancellationToken: cancellationToken).ConfigureAwait(false);
-                        SwapRangeStream(fallbackStream);
+                        if (!SwapRangeStream(fallbackStream))
+                        {
+                            ReleaseSources();
+                            return false;
+                        }
 
                         cancellationToken.ThrowIfCancellationRequested();
                         if (IsDisposed)
@@ -1295,7 +1412,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                         }
 
                         var fallbackSource = MediaSource.CreateFromStream(fallbackStream, fallbackStream.ContentType);
-                        SwapMediaSource(fallbackSource);
+                        if (!SwapMediaSource(fallbackSource))
+                        {
+                            ReleaseSources();
+                            return false;
+                        }
                         item = await OpenAndWaitAsync(fallbackSource, cancellationToken).ConfigureAwait(false);
                     }
                 }
@@ -1308,7 +1429,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                         effUa,
                         "audio/mp4",
                         cancellationToken: cancellationToken).ConfigureAwait(false);
-                    SwapRangeStream(stream);
+                    if (!SwapRangeStream(stream))
+                    {
+                        ReleaseSources();
+                        return false;
+                    }
 
                     cancellationToken.ThrowIfCancellationRequested();
                     if (IsDisposed)
@@ -1318,7 +1443,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                     }
 
                     var source = MediaSource.CreateFromStream(stream, stream.ContentType);
-                    SwapMediaSource(source);
+                    if (!SwapMediaSource(source))
+                    {
+                        ReleaseSources();
+                        return false;
+                    }
                     item = await OpenAndWaitAsync(source, cancellationToken).ConfigureAwait(false);
                 }
 
@@ -1375,22 +1504,44 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         }
     }
 
-    private void SwapMediaSource(MediaSource next)
+    private bool SwapMediaSource(MediaSource next)
     {
-        var prev = Interlocked.Exchange(ref _mediaSource, next);
+        MediaSource? prev;
+        lock (_sourceGate)
+        {
+            if (IsDisposed)
+            {
+                try { next.Dispose(); } catch { }
+                return false;
+            }
+            prev = _mediaSource;
+            _mediaSource = next;
+        }
         if (prev != null && !ReferenceEquals(prev, next))
         {
             try { prev.Dispose(); } catch { }
         }
+        return true;
     }
 
-    private void SwapRangeStream(HttpRangeRandomAccessStream next)
+    private bool SwapRangeStream(HttpRangeRandomAccessStream next)
     {
-        var prev = Interlocked.Exchange(ref _rangeStream, next);
+        HttpRangeRandomAccessStream? prev;
+        lock (_sourceGate)
+        {
+            if (IsDisposed)
+            {
+                try { next.Dispose(); } catch { }
+                return false;
+            }
+            prev = _rangeStream;
+            _rangeStream = next;
+        }
         if (prev != null && !ReferenceEquals(prev, next))
         {
             try { prev.Dispose(); } catch { }
         }
+        return true;
     }
 
     private static bool IsLoopbackHttpUri(Uri uri)
@@ -1398,7 +1549,8 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
     private async Task<MediaPlaybackItem> OpenAndWaitAsync(MediaSource mediaSource, CancellationToken cancellationToken)
     {
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        using var linkedCts = TryCreateLinkedDisposeCts(cancellationToken)
+            ?? throw new OperationCanceledException(cancellationToken);
         var effectiveToken = linkedCts.Token;
         if (IsDisposed || effectiveToken.IsCancellationRequested)
             throw new OperationCanceledException(effectiveToken);
@@ -1531,7 +1683,8 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         SetVolume(0);
         SetPlaybackRate(double.IsFinite(rate) && rate > 0 ? rate : 1.0);
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        using var linkedCts = TryCreateLinkedDisposeCts(cancellationToken);
+        if (linkedCts == null) return false;
         var effectiveToken = linkedCts.Token;
         if (effectiveToken.IsCancellationRequested) return false;
 
@@ -1817,7 +1970,8 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             return false;
         }
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        using var linkedCts = TryCreateLinkedDisposeCts(cancellationToken);
+        if (linkedCts == null) return false;
         var effectiveToken = linkedCts.Token;
         if (effectiveToken.IsCancellationRequested) return false;
 
@@ -1829,6 +1983,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         }
         void HandleMediaFailed(MediaPlayer s, MediaPlayerFailedEventArgs a)
             => readyTcs.TrySetResult(false);
+        void HandleSeekExpired(PlaybackStateMachine.SeekTimeoutExpiryResult expiry)
+        {
+            if (expiry.CoalescedTargetTicks == null)
+                readyTcs.TrySetResult(false);
+        }
 
         try { session.SeekCompleted += HandleSeekCompleted; }
         catch { return false; }
@@ -1838,9 +1997,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             try { session.SeekCompleted -= HandleSeekCompleted; } catch { }
             return false;
         }
+        _seekTimeoutExpired += HandleSeekExpired;
+        long seekGen = 0;
         try
         {
-            Seek(seconds);
+            seekGen = SeekCore(seconds);
             if (!_state.SeekInFlight)
                 return readyTcs.Task.IsCompletedSuccessfully && readyTcs.Task.Result;
 
@@ -1848,7 +2009,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         }
         catch (TimeoutException)
         {
-            _state.TryExpireSeekTimeout();
+            _state.ForceExpireSeek(seekGen);
             return false;
         }
         catch (OperationCanceledException)
@@ -1861,6 +2022,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         }
         finally
         {
+            _seekTimeoutExpired -= HandleSeekExpired;
             try { session.SeekCompleted -= HandleSeekCompleted; } catch { }
             try { _player.MediaFailed -= HandleMediaFailed; } catch { }
         }
@@ -1874,9 +2036,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         try { _player.Pause(); } catch { }
     }
 
-    public void Seek(double seconds)
+    public void Seek(double seconds) => SeekCore(seconds);
+
+    private long SeekCore(double seconds)
     {
-        if (IsDisposed || !double.IsFinite(seconds) || seconds < 0) return;
+        if (IsDisposed || !double.IsFinite(seconds) || seconds < 0) return 0;
         try
         {
             var target = TimeSpan.FromSeconds(seconds);
@@ -1885,7 +2049,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             var (canSeek, state, _) = ReadSessionSnapshot(session);
 
             var action = _state.RequestSeek(target.Ticks, out var seekGen);
-            if (action == SeekRequestAction.Ignored) return;
+            if (action == SeekRequestAction.Ignored) return 0;
 
             _clock.NotifySeek(target.Ticks);
             var mode = action switch
@@ -1920,8 +2084,12 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                     }
                 }
             }
+            return seekGen;
         }
-        catch { }
+        catch
+        {
+            return 0;
+        }
     }
 
     public void SetVolume(double volume)
@@ -2094,9 +2262,16 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         {
             try { _player.Source = null; } catch { }
         }
-        var mediaSource = Interlocked.Exchange(ref _mediaSource, null);
+        MediaSource? mediaSource;
+        HttpRangeRandomAccessStream? rangeStream;
+        lock (_sourceGate)
+        {
+            mediaSource = _mediaSource;
+            _mediaSource = null;
+            rangeStream = _rangeStream;
+            _rangeStream = null;
+        }
         try { mediaSource?.Dispose(); } catch { }
-        var rangeStream = Interlocked.Exchange(ref _rangeStream, null);
         try { rangeStream?.Dispose(); } catch { }
     }
 
@@ -2104,7 +2279,11 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _state.MarkDisposed();
-        try { _disposeCts.Cancel(); } catch { }
+        lock (_sourceGate)
+        {
+            try { _disposeCts.Cancel(); } catch { }
+            try { _disposeCts.Dispose(); } catch { }
+        }
         _clock.Detach();
         try { _player.MediaFailed -= OnMediaFailed; } catch { }
         try { _player.PlaybackSession.SeekCompleted -= OnSeekCompleted; } catch { }

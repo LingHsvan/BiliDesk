@@ -22,8 +22,12 @@ public sealed class WinRtAudioClock : IAudioClock
     private const long SoftSmoothThresholdTicks = 40L * 10_000;   // 40ms
     private const long HardResyncThresholdTicks = 80L * 10_000;   // 80ms
     private const long SeekSettleToleranceTicks = 250L * 10_000;  // 250ms
-    private const long SeekPendingTimeoutTicks = 2_000L * 10_000; // 2s
+    internal const long SeekPendingTimeoutTicks = 4_000L * 10_000; // 4s（与 PlaybackStateMachine.SeekInFlightTimeoutTicks 统一）
+    private const long SeekTimedOutConvergeToleranceTicks = 2_000L * 10_000; // 2s
     private const long UnseekedZeroTargetThresholdTicks = 500L * 10_000; // 0.5s
+
+    private static long ComputeTimedOutConvergeTolerance(long targetTicks)
+        => Math.Min(SeekTimedOutConvergeToleranceTicks, Math.Max(SeekSettleToleranceTicks, targetTicks / 4));
 
     private readonly object _gate = new();
     private IWinRtPositionProvider? _provider;
@@ -139,6 +143,53 @@ public sealed class WinRtAudioClock : IAudioClock
         }
     }
 
+    /// <summary>在途 Seek 超时或被强制清理时调用：不误清除已锁存的 _pendingSeekTimedOutAtZero。</summary>
+    public void NotifySeekTimedOut()
+    {
+        lock (_gate)
+        {
+            if (!_pendingSeek) return;
+            _pendingSeek = false;
+
+            long rawTicks = -1;
+            if (!_detached && _provider is { } provider)
+            {
+                try { rawTicks = Math.Max(0, provider.Position.Ticks); }
+                catch (Exception ex) when (ex is ObjectDisposedException or COMException or InvalidComObjectException)
+                {
+                    rawTicks = -1;
+                }
+            }
+
+            if ((rawTicks < 0 || rawTicks == 0) && _pendingSeekTargetTicks > UnseekedZeroTargetThresholdTicks)
+            {
+                _pendingSeekTimedOutAtZero = true;
+                _lastRawSessionTicks = 0;
+                _lastSmoothedTicks = _pendingSeekTargetTicks;
+                _lastReturnedTicks = _pendingSeekTargetTicks;
+                _lastQpcTicks = _qpcTicksProvider();
+                _hasAnchor = true;
+                _discontinuous = true;
+                return;
+            }
+
+            if (rawTicks >= 0 && Math.Abs(rawTicks - _pendingSeekTargetTicks) <= SeekSettleToleranceTicks)
+            {
+                _pendingSeekTimedOutAtZero = false;
+                _lastRawSessionTicks = rawTicks;
+                _lastSmoothedTicks = rawTicks;
+                _lastReturnedTicks = rawTicks;
+                _lastQpcTicks = _qpcTicksProvider();
+                _hasAnchor = true;
+                _discontinuous = true;
+                return;
+            }
+
+            _hasAnchor = false;
+            _discontinuous = true;
+        }
+    }
+
     public void NotifySeek(long targetTicks)
     {
         lock (_gate)
@@ -219,7 +270,8 @@ public sealed class WinRtAudioClock : IAudioClock
 
             if (_pendingSeekTimedOutAtZero)
             {
-                if (rawTicks == 0)
+                long tolerance = ComputeTimedOutConvergeTolerance(_pendingSeekTargetTicks);
+                if (rawTicks == 0 || Math.Abs(rawTicks - _pendingSeekTargetTicks) > tolerance)
                 {
                     _lastQpcTicks = nowQpc;
                     return _lastReturnedTicks;
