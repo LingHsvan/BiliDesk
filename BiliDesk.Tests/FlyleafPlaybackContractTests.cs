@@ -776,6 +776,40 @@ public class FlyleafPlaybackContractTests
     }
 
     [Fact]
+    public void SingleFileBuildAndPackaging_PreserveFlyleafAndFfmpegLicensesAndVerifyAllSevenDlls()
+    {
+        var root = FindRepoRoot();
+
+        // 1) 子模块根许可文件存在且非空
+        var flyleafLicense = Path.Combine(root, "third_party", "Flyleaf", "LICENSE.txt");
+        Assert.True(File.Exists(flyleafLicense) && new FileInfo(flyleafLicense).Length > 0);
+
+        // 2) csproj 必须为 Licenses\Flyleaf-LGPL-3.0.txt 声明 ExcludeFromSingleFile=true
+        var csprojDoc = System.Xml.Linq.XDocument.Load(Path.Combine(root, "BiliDesk", "BiliDesk.csproj"));
+        var flyleafLicNode = csprojDoc.Descendants("None")
+            .FirstOrDefault(e => string.Equals((string?)e.Element("Link"), @"Licenses\Flyleaf-LGPL-3.0.txt", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(flyleafLicNode);
+        Assert.Equal("true", ((string?)flyleafLicNode!.Element("ExcludeFromSingleFile"))?.Trim().ToLowerInvariant());
+
+        // 3) 发布脚本校验源许可与三套产物中的 Licenses\Flyleaf-LGPL-3.0.txt
+        var publishScript = File.ReadAllText(Path.Combine(root, "发布.ps1"));
+        Assert.Contains(@"third_party\Flyleaf\LICENSE.txt", publishScript);
+        Assert.Contains(@"Licenses\Flyleaf-LGPL-3.0.txt", publishScript);
+
+        // 4) 安装包脚本校验全部 7 个 FFmpeg 核心库与全部必需 LGPL 许可文件
+        var iss = File.ReadAllText(Path.Combine(root, "Publish", "installer.iss"));
+        foreach (var pat in new[] { "avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll", "avdevice*.dll", "avfilter*.dll" })
+            Assert.Contains(pat, iss);
+        Assert.Contains("LICENSE.txt", iss);
+        Assert.Contains(@"Licenses\FFmpeg-LGPL-3.0.txt", iss);
+        Assert.Contains(@"Licenses\Flyleaf-LGPL-3.0.txt", iss);
+
+        // 5) 解决方案包含测试工程
+        var sln = File.ReadAllText(Path.Combine(root, "BiliDesk.sln"));
+        Assert.Contains(@"BiliDesk.Tests\BiliDesk.Tests.csproj", sln);
+    }
+
+    [Fact]
     public void DownloadFFmpegScript_VerifiesSha256_AndReplacesAtomically()
     {
         var root = FindRepoRoot();

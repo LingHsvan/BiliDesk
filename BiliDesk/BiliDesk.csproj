@@ -5,8 +5,8 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <UseWPF>true</UseWPF>
-    <!-- 鎵樼洏鍥炬爣鐢?WinForms 鐨?NotifyIcon: 杩欐槸鎵樼洏浜や簰(姘旀场/鍙屽嚮/鍙抽敭鑿滃崟)鏈€鐪佷簨涓旀渶绋崇殑鏂规,
-         姣旀墜鎼?Shell_NotifyIcon P/Invoke 灏戝嚑鐧捐marshalling浠ｇ爜 -->
+    <!-- 托盘图标用 WinForms 的 NotifyIcon: 这是托盘交互(气泡/双击/右键菜单)最省事且最稳定的方案,
+         比手搓 Shell_NotifyIcon P/Invoke 少几百行 marshalling 代码 -->
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -35,14 +35,16 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
-    <!-- 涓嶈璺熺潃寮曠敤绋嬪簭闆嗕竴璧锋嫹 .xml/.pdb 绛?鏂囨。/绗﹀彿"绫绘枃浠?WebView2 閭?3 涓?XML 鏂囨。 ~0.8MB 灏辨槸瀹冨甫杩涙潵鐨? -->
+    <!-- 不要跟着引用程序集一起拷 .xml/.pdb 等"文档/符号"类文件: WebView2 那 3 个 XML 文档 ~0.8MB 就是它带进来的 -->
     <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
 
   </PropertyGroup>
 
   <!--
-    UseWindowsForms 浼氬線姣忎釜鏂囦欢娉ㄥ叆 System.Windows.Forms / System.Drawing 鐨勫叏灞€ using,
-    鍜?WPF 鐨?KeyEventArgs / MouseEventArgs / Point 澶ч潰绉挒鍚嶃€傛湰椤圭洰鍙湁鎵樼洏鏈嶅姟纰?    WinForms, 涓斿畠鍏ㄩ儴鐢ㄥ叏闄愬畾鍚?鈥斺€?鎶婅繖涓ゆ潯鍏ㄥ眬 using 鎽樻帀, 鍏朵綑浠ｇ爜闆舵敼鍔ㄣ€?  -->
+    UseWindowsForms 会往每个文件注入 System.Windows.Forms / System.Drawing 的全局 using,
+    和 WPF 的 KeyEventArgs / MouseEventArgs / Point 大面积撞名。本项目只有托盘服务碰
+    WinForms, 且它全部用全限定名 —— 把这两条全局 using 摘掉, 其余代码零改动。
+  -->
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
@@ -124,6 +126,7 @@
       <Link>Licenses\Flyleaf-LGPL-3.0.txt</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </None>
   </ItemGroup>
 

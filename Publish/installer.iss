@@ -52,9 +52,56 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Files]
 ; 框架依赖发布目录(不含 .NET 运行时、含 Flyleaf/FFmpeg 原生库)
-; Flyleaf.FFmpeg.ABI 不含原生 DLL：编译前要求载荷目录中存在 FFmpeg\win-x64\ 或 FFmpeg\ 目录
-#if !DirExists(AddBackslash(SourcePath) + MySourceDir + "\FFmpeg\win-x64") && !DirExists(AddBackslash(SourcePath) + MySourceDir + "\FFmpeg")
+; Flyleaf.FFmpeg.ABI 不含原生 DLL：编译前校验载荷目录具备全部 7 个非空 FFmpeg 核心库及必需 LGPL 许可文件
+#define PayloadRoot AddBackslash(SourcePath) + MySourceDir
+#if DirExists(PayloadRoot + "\FFmpeg\win-x64")
+  #define FfmpegPayloadDir PayloadRoot + "\FFmpeg\win-x64"
+#elif DirExists(PayloadRoot + "\FFmpeg")
+  #define FfmpegPayloadDir PayloadRoot + "\FFmpeg"
+#else
   #error 缺少原生 FFmpeg 动态库目录：请先将 x64 FFmpeg DLL 放入 BiliDesk\FFmpeg\win-x64\ 并通过 发布.ps1 生成载荷目录
+#endif
+#define _ffHandle
+#define _ffFound
+#define _ffFoundNonEmpty
+#define _ffPattern
+#sub _CheckFfmpegMatch
+  #if FileSize(FfmpegPayloadDir + "\" + FindGetFileName(_ffHandle)) > 0
+    #define _ffFoundNonEmpty 1
+  #endif
+#endsub
+#sub _CheckFfmpegPattern
+  #define _ffFoundNonEmpty 0
+  #for {_ffHandle = _ffFound = FindFirst(FfmpegPayloadDir + "\" + _ffPattern, 0); _ffFound && !_ffFoundNonEmpty; _ffFound = FindNext(_ffHandle)} _CheckFfmpegMatch
+  #if _ffHandle
+    #expr FindClose(_ffHandle)
+  #endif
+  #if !_ffFoundNonEmpty
+    #error "载荷目录缺少必需的非空 FFmpeg 核心库: " + _ffPattern + " (" + FfmpegPayloadDir + ")"
+  #endif
+#endsub
+#define _ffPattern "avcodec*.dll"
+_CheckFfmpegPattern
+#define _ffPattern "avformat*.dll"
+_CheckFfmpegPattern
+#define _ffPattern "avutil*.dll"
+_CheckFfmpegPattern
+#define _ffPattern "swresample*.dll"
+_CheckFfmpegPattern
+#define _ffPattern "swscale*.dll"
+_CheckFfmpegPattern
+#define _ffPattern "avdevice*.dll"
+_CheckFfmpegPattern
+#define _ffPattern "avfilter*.dll"
+_CheckFfmpegPattern
+#if !FileExists(FfmpegPayloadDir + "\LICENSE.txt") || FileSize(FfmpegPayloadDir + "\LICENSE.txt") <= 0
+  #error 载荷目录缺少非空的 FFmpeg LGPL 许可文件 LICENSE.txt
+#endif
+#if !FileExists(PayloadRoot + "\Licenses\FFmpeg-LGPL-3.0.txt") || FileSize(PayloadRoot + "\Licenses\FFmpeg-LGPL-3.0.txt") <= 0
+  #error 载荷目录缺少非空的 Licenses\FFmpeg-LGPL-3.0.txt
+#endif
+#if !FileExists(PayloadRoot + "\Licenses\Flyleaf-LGPL-3.0.txt") || FileSize(PayloadRoot + "\Licenses\Flyleaf-LGPL-3.0.txt") <= 0
+  #error 载荷目录缺少非空的 Licenses\Flyleaf-LGPL-3.0.txt
 #endif
 ; 发布脚本已把 *.pdb 从载荷里清掉; Excludes 再兜底, 防止手动编译时把 1.25MB 调试符号打进去
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb"

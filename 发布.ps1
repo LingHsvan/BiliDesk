@@ -36,6 +36,24 @@ $InstallerDir = Join-Path $Out "BiliDesk-安装器-files"
 if (-not (Test-Path $Out)) { New-Item -ItemType Directory -Path $Out -Force | Out-Null }
 
 # ============================================================
+# 独立开关: 只给 Publish\ 下**所有文件**补一次 Medium 完整性。
+#
+# 为什么需要单独一个入口: setup.exe 是 ISCC 在发布脚本**跑完之后**才生成的,
+# 下面 5/6 那一步根本覆盖不到它。2026-11-07 连续两次发布都发现 setup.exe
+# 缺显式标签(靠父目录兜底才没出事), 所以留一个可以随时补跑的命令。
+# ============================================================
+if ($FixIntegrity) {
+    Write-Host "== 补完整性标签(Publish\ 下全部文件) =="
+    icacls $Out /setintegritylevel Medium /T /C | Out-Null
+    foreach ($f in Get-ChildItem $Out -Filter *.exe) {
+        icacls $f.FullName /setintegritylevel Medium | Out-Null
+        Write-Host ("  {0}" -f $f.Name)
+    }
+    Write-Host "完成。"
+    return
+}
+
+# ============================================================
 # ★★★ 两个**产物目录**必须先清空 —— 2026-11-02 的事故就是漏了这一步
 #
 # dotnet publish -o 不是"干净输出": 它在原有目录上增量复制, 判据是"源文件更新才覆盖"。
@@ -47,7 +65,7 @@ if (-not (Test-Path $Out)) { New-Item -ItemType Directory -Path $Out -Force | Ou
 #     System.EntryPointNotFoundException: Entry point was not found.
 #     at MS.Internal.WindowsBase.NativeMethodsSetLastError.LsDisableSpecialCharacterLigature(...)
 #     at System.Windows.Interop.HwndTarget..ctor(...)   ← 首个窗口一显示就炸
-# 1.5.1 便携版就是这么发出去的(1.5.0 同样中招)。清目录, 再配合下面第 3 步的版本校验。
+# 1.5.1 便携版就是这么发出去的(1.5.0 同样中招)。清目录, 再配合下面第 4 步的版本校验。
 # ============================================================
 foreach ($dir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
@@ -102,6 +120,11 @@ if ($SourceFfmpegMissing.Count -gt 0 -or $SourceLicenseMissing) {
 else {
     Write-Host "  FFmpeg 源目录校验通过(7 个核心库与 LICENSE.txt 齐全)"
 }
+$FlyleafSourceLicense = Join-Path $Root "third_party\Flyleaf\LICENSE.txt"
+if (-not (Test-NonEmptyLicenseFile -Path $FlyleafSourceLicense)) {
+    throw "缺少非空的 Flyleaf 许可文件 third_party\Flyleaf\LICENSE.txt，无法满足 LGPL-3.0 随附要求。"
+}
+Write-Host "  Flyleaf 许可文件校验通过(third_party\Flyleaf\LICENSE.txt)"
 
 Write-Host "== 1/6 完整便携版(自包含 + 压缩 + 内置字体) =="
 dotnet publish (Join-Path $Root "BiliDesk\BiliDesk.csproj") -c Release -r win-x64 `
@@ -138,14 +161,18 @@ foreach ($pdir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
     }
     $ffLic = Join-Path $ffDir "LICENSE.txt"
     $bundleFfmpegLic = Join-Path $pdir "Licenses\FFmpeg-LGPL-3.0.txt"
+    $bundleFlyleafLic = Join-Path $pdir "Licenses\Flyleaf-LGPL-3.0.txt"
     if (-not (Test-NonEmptyLicenseFile -Path $ffLic)) {
         throw ("发布产物 {0} 缺少非空的 FFmpeg LGPL-3.0 许可文件 LICENSE.txt。" -f $ffDir)
     }
     if (-not (Test-NonEmptyLicenseFile -Path $bundleFfmpegLic)) {
         throw ("发布产物 {0} 缺少非空的 Licenses\FFmpeg-LGPL-3.0.txt 许可文件。" -f $pdir)
     }
+    if (-not (Test-NonEmptyLicenseFile -Path $bundleFlyleafLic)) {
+        throw ("发布产物 {0} 缺少非空的 Licenses\Flyleaf-LGPL-3.0.txt 许可文件(单文件发布须设置 ExcludeFromSingleFile=true)。" -f $pdir)
+    }
     $dllCount = (Get-ChildItem -LiteralPath $ffDir -Filter "*.dll" -File | Where-Object { $_.Length -gt 0 }).Count
-    Write-Host ("  FFmpeg OK ({0} 个 DLL + LICENSE.txt)  ({1})" -f $dllCount, (Split-Path $pdir -Leaf))
+    Write-Host ("  FFmpeg OK ({0} 个 DLL + LICENSE.txt + FFmpeg-LGPL-3.0.txt + Flyleaf-LGPL-3.0.txt)  ({1})" -f $dllCount, (Split-Path $pdir -Leaf))
 }
 
 Write-Host "== 3.5/6 拷贝 LICENSE 与第三方组件声明到三套产物 =="
@@ -186,7 +213,7 @@ foreach ($pdir in @($PortableDir, $PortableLiteDir)) {
 }
 
 # ============================================================
-# ★★★ 4/5 把产物从 Low 完整性提回 Medium —— **不做这一步, 发出去的包全是坏的**
+# ★★★ 5/6 把产物从 Low 完整性提回 Medium —— **不做这一步, 发出去的包全是坏的**
 #
 # 为什么需要: 本机(DSH 沙箱)会给**工作区内**新建的文件打 Low 完整性标签
 # (`Mandatory Label\Low Mandatory Level`)。带这个标签的 exe 一旦被跑起来,
@@ -212,8 +239,8 @@ icacls $Out /setintegritylevel Medium /T /C | Out-Null
 # ★★★ 注意: 这一步**管不到**稍后由 ISCC 生成的 setup.exe。
 #   ISCC 在 Publish\ 下新建的 exe 没有显式完整性标签(只继承目录的 ACE),
 #   而 `icacls <文件>` 查不到标签行时看起来像"没问题", 实际要靠父目录兜底。
-#   2026-11-07 连续两次发布都发现 setup.exe 缺标签, 所以这里在脚本末尾**再补一次**
-#   (见文件最后的 "6/6")。宁可多跑一条无害的命令, 也不要发一个可能打不开的安装包。
+#   2026-11-07 连续两次发布都发现 setup.exe 缺标签, 所以这里在脚本开头提供独立开关
+#   (见 "-FixIntegrity")。宁可多跑一条无害的命令, 也不要发一个可能打不开的安装包。
 
 Write-Host "== 6/6 打包两个便携版 (7z / LZMA2 固实压缩) =="
 # 文件名用纯 ASCII: GitHub 会把非 ASCII 的资产名截掉(1.2.0 的 zip 在下载页显示成 "BiliDesk-1.2.0-.zip")
@@ -255,20 +282,3 @@ Write-Host ""
 Write-Host "★ 编译完安装器后, 记得再跑一次(ISCC 新建的 setup.exe 不带完整性标签):"
 Write-Host "    powershell -ExecutionPolicy Bypass -File 发布.ps1 -FixIntegrity"
 Write-Host ""
-
-# ============================================================
-# 独立开关: 只给 Publish\ 下**所有文件**补一次 Medium 完整性。
-#
-# 为什么需要单独一个入口: setup.exe 是 ISCC 在发布脚本**跑完之后**才生成的,
-# 上面 4/5 那一步根本覆盖不到它。2026-11-07 连续两次发布都发现 setup.exe
-# 缺显式标签(靠父目录兜底才没出事), 所以留一个可以随时补跑的命令。
-# ============================================================
-if ($FixIntegrity) {
-    Write-Host "== 补完整性标签(Publish\ 下全部文件) =="
-    icacls $Out /setintegritylevel Medium /T /C | Out-Null
-    foreach ($f in Get-ChildItem $Out -Filter *.exe) {
-        icacls $f.FullName /setintegritylevel Medium | Out-Null
-        Write-Host ("  {0}" -f $f.Name)
-    }
-    Write-Host "完成。"
-}

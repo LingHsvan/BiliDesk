@@ -1571,8 +1571,8 @@ public class SettingsViewModel : ObservableObject
     // ----------------- 硬件解码(issue #119) -----------------
 
     /// <summary>
-    /// 是否允许 libmpv 硬件解码（默认开，hwdec=auto-safe）。关掉后新起播的文件以 hwdec=no 走 CPU 软解；
-    /// 按逐文件 mpv 选项生效，**不需要重启应用**，下一次起播就生效。
+    /// 是否允许 Flyleaf D3D11VA 硬件解码（默认开）。关掉后新起播的文件改走 CPU 软解；
+    /// 按逐次起播加载选项生效，**不需要重启应用**，下一次起播就生效。
     /// </summary>
     public bool HardwareDecoding
     {

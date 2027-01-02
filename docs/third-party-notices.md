@@ -13,7 +13,7 @@ BiliDesk 本身以 **GPL-3.0** 发布（见仓库根目录 `LICENSE`）。运行
 
 ## FFmpeg
 
-- **组件**：FFmpeg Windows x64 LGPL 共享动态库（`avcodec-63.dll`、`avformat-63.dll`、`avutil-61.dll`、`swresample-7.dll`、`swscale-10.dll`、`avfilter-12.dll`、`avdevice-63.dll`）
+- **组件**：FFmpeg Windows x64 LGPL 共享动态库（7 个核心库：`avcodec*.dll`、`avformat*.dll`、`avutil*.dll`、`swresample*.dll`、`swscale*.dll`、`avfilter*.dll`、`avdevice*.dll`，具体主版本号随 `Flyleaf.FFmpeg.ABI` 及 `scripts/Download-FFmpeg.ps1` 拉取的构建同步）
 - **来源**：`https://github.com/SuRGeoNix/FFmpeg` release tag `flyleaf-20261122`（commit `53b08558ea`），
   asset `ffmpeg-flyleaf-53b08558ea-win64-lgpl-shared.zip`
   （39,179,065 字节，SHA-256 `1AE79CBE67C969CB0BC8547DE2DF22DE023BC7727A67A176BA1D65B851CDE826`）

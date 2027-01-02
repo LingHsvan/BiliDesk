@@ -1243,7 +1243,7 @@ public partial class PlayerWindow : FluentWindow
     // ------------------------------------------------------------ 画面输出冻结的自愈
     //
     // 画面冻结时音频时钟一直在走, Time 正常推进, 卡顿自愈永远不会触发(issue #119)。
-    // 改用 vout 真正出帧的计数(DisplayedPictures, 现由 mpv 的 estimated-frame-number 提供)
+    // 改用渲染器真正出帧的计数(FramesPresented / ReadEstimatedFrameNumber)
     // 判定画面是否还活着。阈值与预算全在 Services/VoutFreezePolicy.cs, 这里只负责采样与执行动作。
 
     /// <summary>
@@ -1329,8 +1329,8 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>
-    /// 读已解码/显示帧计数（mpv estimated-frame-number 的直读快照）交给 VoutFreezePolicy；
-    /// 拿不到返回 -1。mpv 不再有 LibVLC MediaStats.DisplayedPictures，两者都是单调计数。
+    /// 读已显示帧计数（Flyleaf FramesPresented 的直读快照）交给 VoutFreezePolicy；
+    /// 拿不到返回 -1。该计数与 MediaStats.DisplayedPictures 语义相同，均为单调计数。
     /// </summary>
     private int ReadDisplayedPictures()
     {
@@ -1459,7 +1459,7 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>
     /// 每个心跳(降频到 1 秒)采样一次音频状态, 交给 <see cref="AudioOutagePolicy"/> 判定。
     /// 这里是不依赖统计的 音轨数 / aid / 音量 掉线兜底，另加 HealAudioIfDead 的廉价重选;
-    /// libmpv 不暴露 LibVLC MediaStats 那样的卡顿/丢缓冲累计计数, 所以没有那层策略。
+    /// Flyleaf 引擎不暴露 LibVLC MediaStats 那样的卡顿/丢缓冲累计计数, 所以没有那层策略。
     /// </summary>
     private void UpdateAudioOutageDetector(bool inSeekGrace)
     {
@@ -1496,7 +1496,7 @@ public partial class PlayerWindow : FluentWindow
 
         // 原生音量与权威值漂移校正(每拍核对一次):
         // 只要音频输出存在(EngineVolume >= 0)、没有 seek 静音在途、用户不是故意静音(权威值 >0),
-        // 就把 mpv 音量拉回权威值并读回确认; 写入仍失败就下一拍继续。
+        // 就把引擎音量拉回权威值并读回确认; 写入仍失败就下一拍继续。
         if (nativeVolume >= 0 && playing && _volumeCache > 0 && _seekMuteSavedVolume < 0
             && !_isSeeking && _pendingSeekMs < 0 && !inSeekGrace)
         {

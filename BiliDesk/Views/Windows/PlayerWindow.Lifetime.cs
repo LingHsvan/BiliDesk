@@ -223,7 +223,7 @@ public partial class PlayerWindow : FluentWindow
         // 放在原生播放器释放之后: 确保代理上不再有在途请求, 再删文件才不会撞占用。
         try { _playCacheSession?.Dispose(); } catch { /* 清理失败下次启动 Prune */ }
         _playCacheSession = null;
-        // 播放器窗口存活计数（供 MemoryTrim 避让）：与 [Mpv] 引擎的创建无关，窗口关掉就登记注销。
+        // 播放器窗口存活计数（供 MemoryTrim 避让）：与 Flyleaf 引擎的创建无关，窗口关掉就登记注销。
         if (_runtimeRegistered)
         {
             _runtimeRegistered = false;

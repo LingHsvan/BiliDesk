@@ -1047,7 +1047,7 @@ public partial class PlayerWindow : FluentWindow
     // 约束: `CompositionTarget.Rendering` 里一次原生调用都不能有。
     // 每帧读 EngineTimeMs 是每秒 120 次 P/Invoke, 会把渲染回调拖慢, 表现为弹幕几帧几帧地跳;
     // "是否还在放媒体"这类检查也不能放这里 —— 它每帧都跑。
-    // 做法: 用 `Stopwatch` 自己走时(纯本地), 只在 `OnMpvTimeChanged`(约 4Hz)校准一次,
+    // 做法: 用 `Stopwatch` 自己走时(纯本地), 只在 `OnEngineTimeChanged`(约 4Hz)校准一次,
     // 暂停/恢复由 `_mp.Paused` 冻结/解冻。既零 P/Invoke, 又跟得上真实媒体时间
     // (seek 会在下一个 TimeChanged 立刻纠偏)。
     private readonly Stopwatch _dmWatch = Stopwatch.StartNew();
@@ -1092,7 +1092,7 @@ public partial class PlayerWindow : FluentWindow
 
     /// <summary>
     /// 用播放器推来的真实媒体时间校准一次(顺带把走时起点重置到"现在")。
-    /// 只在 <c>OnMpvTimeChanged</c> 里调 —— 那是约 4Hz 的低频事件, 一帧一次的原生调用在这里不心疼。
+    /// 只在 <c>OnEngineTimeChanged</c> 里调 —— 那是约 4Hz 的低频事件, 一帧一次的原生调用在这里不心疼。
     /// </summary>
     private void CalibrateDanmakuClock(double mediaSeconds)
     {

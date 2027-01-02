@@ -1104,11 +1104,11 @@
                                   IsChecked="{Binding BlockPcdn, Mode=TwoWay}" />
                     </Grid>
 
-                    <!-- 组八: 兼容性(issue #98; libmpv 起仅保留硬件解码开关) -->
+                    <!-- 组八: 兼容性(issue #98; Flyleaf 起仅保留硬件解码开关) -->
                     <Border Style="{StaticResource SettingsGroupDivider}" />
                     <ContentControl Content="兼容性" Style="{StaticResource SettingsGroupHeaderStyle}" />
 
-                    <!-- 硬件解码(issue #119; libmpv 起映射为逐文件 hwdec=auto-safe/no):
+                    <!-- 硬件解码(issue #119; 映射为 Flyleaf D3D11VA 硬解开关):
                          关掉后新起播的文件改走 CPU 软解, 代价是高分辨率更吃性能。 -->
                     <Grid Style="{StaticResource SettingsRowStyle}">
                         <Grid.ColumnDefinitions>

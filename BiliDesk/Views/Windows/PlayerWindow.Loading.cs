@@ -1657,7 +1657,7 @@ public partial class PlayerWindow : FluentWindow
         // 真按住不放时换片本来就是不可能的操作, 清了也没有可观察差异。
         nameof(_videoGestureActive), nameof(_rightGestureActive),
         nameof(_danmakuClockAttached),
-        // 弹幕时钟的三个量: 靠 OnMpvTimeChanged(约 4Hz)自动校准 —— 换片后新片一开播,
+        // 弹幕时钟的三个量: 靠 OnEngineTimeChanged(约 4Hz)自动校准 —— 换片后新片一开播,
         //   下一次 TimeChanged 就把 _dmClockMedia 推到新片时间, 260ms 内自然收敛。
         // 特意不在 ResetForNewMedia 里清: 那会与 CalibrateDanmakuClock 抢写,
         // 而后者才是权威来源(为修"暂停回跳"把权威收敛到它)。
@@ -2058,7 +2058,7 @@ public partial class PlayerWindow : FluentWindow
             // 先按当前配色把边带定色(浅色模式要填白), 再刷宿主窗口。
             ApplyVideoBackdropTint();
         }));
-        // 宿主 HWND 此时已建好：创建 libmpv 引擎并兑现加载前挂起的起播请求（见 PlayerWindow.Mpv.cs）。
+        // 宿主 HWND 此时已建好：创建 Flyleaf 引擎并兑现加载前挂起的起播请求。
         InitEngineOnLoaded();
         // 不重复启动: 新窗口第一次打开时 PlayerService 已经先调过 PlayVideo(→LoadVideoAsync),
         // Loaded 事件随后才到。没有这个闸门就会跑两遍详情/取流/测速, 甚至
@@ -2394,12 +2394,11 @@ public partial class PlayerWindow : FluentWindow
     }
 
     /// <summary>
-    /// 起播一次 libmpv 加载（对应 LibVLC 的 `_mp.Play(Media)`）。
+    /// 起播一次 Flyleaf 加载。
     ///
-    /// · 宿主窗口尚未建好（Show 后、Loaded 前）时请求先挂起，由 <see cref="InitMpvOnLoaded"/> 兑现；
-    /// · 每次起播先换代次（旧 input 迟到的 PlaybackRestart/EndFile 靠它丢弃）；
-    /// · 逐文件选项（hwdec / vd-lavc-threads）每次都写全：options/&lt;name&gt; 是粘性的，
-    ///   不能只在"要软解"那次写，否则之后恢复硬解仍会沿用软解。
+    /// · 宿主窗口尚未建好（Show 后、Loaded 前）时请求先挂起，由 <see cref="InitEngineOnLoaded"/> 兑现；
+    /// · 每次起播先换代次（旧输入迟到的 PlaybackRestart/EndFile 靠它丢弃）；
+    /// · 逐次加载选项（硬解/软解线程数）每次都写全，避免复用引擎状态时沿用旧选项。
     /// </summary>
     private bool PlayMedia(PlaybackRequest request)
     {

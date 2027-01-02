@@ -1623,8 +1623,7 @@
                   - 覆盖 Grid 本身承担单击/双击/长按手势
             -->
             <!-- 视频列底色: 固定近黑 #010101(浅色播放器主题只保留组件浅色, 视频上下/左右的边带始终深色)。
-                 这一层只是兜底: 真正盖住边带的是 libmpv 宿主 Static 窗口的类背景刷
-                 (见 Helpers/VideoBackdropInterop), 两者颜色一致, 由 ApplyVideoBackdropTint 同步。 -->
+                 Flyleaf DirectComposition 宿主与这一层保持一致深色底, 避免边带露出浅色背景。 -->
             <Grid x:Name="VideoColumnHost" Grid.Column="0"
                   Background="{DynamicResource PlayerChromeVideoBackdropBrush}">
                 <controls:FlyleafVideoView x:Name="VideoView">

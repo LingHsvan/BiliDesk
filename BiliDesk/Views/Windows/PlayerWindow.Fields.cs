@@ -445,7 +445,7 @@ public partial class PlayerWindow : FluentWindow
 
     // ------------------------------------------------------------ 音频掉线自愈
     //
-    // libmpv 不暴露等价的 MediaStats 音频累计计数, 所以只保留与统计无关的 音轨数 / aid / 音量
+    // Flyleaf 引擎不暴露等价的 MediaStats 音频累计计数, 所以只保留与统计无关的 音轨数 / aid / 音量
     // 掉线兜底（AudioOutagePolicy，纯逻辑见 Services/AudioOutagePolicy.cs）与 HealAudioIfDead 的廉价重选。
 
     /// <summary>一次音频自愈是否正在进行(防和心跳 / 卡顿自愈 / 画面冻结自愈叠出两条重建)</summary>

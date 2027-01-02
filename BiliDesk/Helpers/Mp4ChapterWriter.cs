@@ -11,7 +11,7 @@ namespace BiliDesk.Helpers;
 /// <summary>
 /// 把 B 站章节写成 MP4 的 `moov/udta/chpl` 原子(QuickTime/Nero 章节列表)。
 ///
-/// 为什么不用 ffmpeg: 本项目不打包 ffmpeg.exe, libmpv 只用于播放。下载合流
+/// 为什么不用 ffmpeg: 本项目不打包 ffmpeg.exe, 原生 FFmpeg 动态库只用于 Flyleaf 播放。下载合流
 /// 本来就是纯 C# 重写 MP4(见 <see cref="DashRemuxer"/>), 章节继续用同一条路,
 /// 不新增外部依赖。
 ///
