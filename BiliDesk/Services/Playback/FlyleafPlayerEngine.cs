@@ -987,6 +987,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private readonly System.Threading.Timer _externalStallWatchdogTimer;
     private readonly ConcurrentQueue<Action> _externalControlQueue = new();
     private int _externalControlDrainActive;
+    private long _externalControlGen;
     private readonly object _gate = new();
     private readonly List<string> _optionFailures = new();
     private readonly Config _config;
@@ -2376,17 +2377,20 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 isAlreadyBuffering: alreadyBuffering);
             if (ext != null && pauseExternal)
             {
-                AudioRouteKind routeKind;
-                lock (_gate) routeKind = _activeRouteKind;
-                bool preSeek = ShouldPreSeekExternalBackend(routeKind, exact, _player.IsLive);
-                EnqueueExternalControl(() =>
+                bool preSeek;
+                lock (_gate)
                 {
-                    if (_disposed || !ReferenceEquals(Volatile.Read(ref _externalBackend), ext)) return;
-                    ext.Pause();
-                    // 路由 B 非精确关键帧跳转：只暂停外部后端，待视频落位 OnBufferingCompleted 拿到真实 videoTicks 后单次对齐
-                    if (preSeek)
-                        ext.Seek(seconds);
-                });
+                    preSeek = ShouldPreSeekExternalBackend(_activeRouteKind, exact, _player.IsLive);
+                    Interlocked.Increment(ref _externalControlGen);
+                    EnqueueExternalControl(() =>
+                    {
+                        if (_disposed || !ReferenceEquals(Volatile.Read(ref _externalBackend), ext)) return;
+                        ext.Pause();
+                        // 路由 B 非精确关键帧跳转：只暂停外部后端，待视频落位 OnBufferingCompleted 拿到真实 videoTicks 后单次对齐
+                        if (preSeek)
+                            ext.Seek(seconds);
+                    });
+                }
             }
             if (exact && !_player.IsLive) _player.SeekAccurate(ms);
             else _player.Seek(ms);
@@ -4459,6 +4463,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             if (_disposed || cancellationToken.IsCancellationRequested || version != Volatile.Read(ref _loadVersion))
                 return false;
 
+            var activeLoadCt = ReadActiveLoadToken();
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, activeLoadCt);
+            if (linkedCts.IsCancellationRequested)
+                return false;
+
             AudioRouteKind routeKind;
             IAudioSinkBackend? extBackend;
             Action<string>? oldFaultHandler;
@@ -4499,8 +4508,10 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                         ReadLivePlaybackSeconds,
                         0.15,
                         TimeSpan.FromMilliseconds(1500),
-                        cancellationToken).ConfigureAwait(false);
-                    if (!aligned && !_disposed && ReferenceEquals(Volatile.Read(ref _externalBackend), winrt) && !_seekCoordinator.UserPaused)
+                        linkedCts.Token).ConfigureAwait(false);
+                    if (linkedCts.IsCancellationRequested || _disposed || version != Volatile.Read(ref _loadVersion))
+                        return false;
+                    if (!aligned && ReferenceEquals(Volatile.Read(ref _externalBackend), winrt) && !_seekCoordinator.UserPaused)
                     {
                         if (!winrt.RecoverStalledPlay(1, ReadLivePlaybackSeconds()))
                             winrt.Play();
@@ -4537,7 +4548,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 bool ok = false;
                 try
                 {
-                    ok = await rebuilt.StartAsync(routeRequest with { PlaybackRate = 1.0 }, cancellationToken).ConfigureAwait(false);
+                    ok = await rebuilt.StartAsync(routeRequest with { PlaybackRate = 1.0 }, linkedCts.Token).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -4567,8 +4578,11 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 }
 
                 rebuilt.Dispose();
-                lock (_gate) _activeRouteKind = AudioRouteKind.NativeXAudio2;
-                SetAudioRouteState("XAudio2", "XAudio2 (降级)");
+                if (!_disposed && version == Volatile.Read(ref _loadVersion))
+                {
+                    lock (_gate) _activeRouteKind = AudioRouteKind.NativeXAudio2;
+                    SetAudioRouteState("XAudio2", "XAudio2 (降级)");
+                }
                 return false;
             }
 
@@ -4959,6 +4973,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private void OnBufferingCompleted(object? sender, BufferingCompletedArgs e)
     {
         if (_disposed) return;
+        long controlGen;
+        lock (_gate) controlGen = Volatile.Read(ref _externalControlGen);
         bool isPlaying = _player.Status == Status.Playing;
         long videoMs = _player.CurTime >= 0 ? _player.CurTime / 10_000L : -1;
         var (shouldResumeExternal, isStaleSeekCompletion) = _seekCoordinator.OnBufferingCompleted(
@@ -4990,7 +5006,17 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             {
                 var ext = Volatile.Read(ref _externalBackend);
                 if (ext != null)
-                    AlignExternalAudioAndPlay(ext);
+                {
+                    EnqueueExternalControl(() =>
+                    {
+                        if (_disposed
+                            || controlGen != Volatile.Read(ref _externalControlGen)
+                            || !ReferenceEquals(Volatile.Read(ref _externalBackend), ext)
+                            || _seekCoordinator.UserPaused)
+                            return;
+                        AlignExternalAudioAndPlay(ext);
+                    });
+                }
             }
             if (emitRestart)
                 EmitPlaybackRestartAfterFirstFrame(_player.Video.FramesPresented, Volatile.Read(ref _loadVersion));
