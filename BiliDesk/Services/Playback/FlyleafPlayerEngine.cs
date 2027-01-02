@@ -2118,7 +2118,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 if (startMs > 0 && ShouldPreSeekExternalBackend(_activeRouteKind, options.StartSeekExact, source.IsLive))
                 {
                     if (activatedBackend is WinRtDolbyAudioBackend winrtStart)
-                        winrtStart.PrimeColdStartForTargetAsync(options.StartSeconds, effRate, TimeSpan.FromMilliseconds(1500), ct).GetAwaiter().GetResult();
+                        winrtStart.PrimeColdStartForTargetAsync(options.StartSeconds, effRate, TimeSpan.FromMilliseconds(2500), ct).GetAwaiter().GetResult();
                     else
                         activatedBackend.Seek(options.StartSeconds);
                 }
@@ -2766,8 +2766,10 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 SafeLog($"[audio-route] {decision.FallbackReason}");
 
             // Phase 2A: 切向 Route B（WinRT Dolby Atmos）——后台静音预热至真正 Playing 且位置推进后再原子切换
+            bool attemptedWinRt = false;
             if (decision.Route == AudioRouteKind.WinRtDolbyAtmos)
             {
+                attemptedWinRt = true;
                 var winrt = PrepareWinRtBackendForHotSwitch(
                     routeRequest,
                     curSec,
@@ -2805,8 +2807,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 return switched;
             }
 
-            // Route A -> Route A：直接打开新外挂音轨并对齐当前实时时间，不暂停画面
-            switched = SwitchRouteAToRouteASeamless(newSource, options, routeRequest, decision, audioTrackId, version, ticket, ct);
+            // Route A -> Route A：直接打开新外挂音轨并对齐当前实时时间，不暂停画面；若刚回退自 WinRT 预热则强制重建 XAudio2 引擎
+            switched = SwitchRouteAToRouteASeamless(newSource, options, routeRequest, decision, audioTrackId, version, ticket, ct, forceAudioEngineRebuild: attemptedWinRt);
             return switched;
         }
         catch (OperationCanceledException)
@@ -3319,7 +3321,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                                 $"enabled={_player.Audio.Enabled} demuxer={_player.AudioDemuxer.Status} " +
                                 $"decoder={_player.AudioDecoder.Status} frames={_player.AudioDecoder.Frames.Count} " +
                                 $"sampleFmt={_player.AudioDecoder.SampleFormat} sampleRate={_player.AudioDecoder.SampleRate} " +
-                                $"kicks={kickCount} lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
+                                $"kicks={kickCount} critErr={_player.Audio.HasCriticalError} lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
                         }
 
                         double commitVolume;
@@ -3374,13 +3376,10 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                         _player.ExternalAudioClock = null;
                         UpdateExternalStallWatchdog();
 
-                        if (!_player.Audio.IsDeviceReady)
-                        {
-                            _player.Audio.ClearInitializationFailureLatch();
-                            _player.Audio.EnsureInitializedFromDecoder();
-                            _player.Audio.Volume = (int)Math.Clamp(Math.Round(commitVolume), 0, 100);
-                            _player.Audio.Mute = commitMute;
-                        }
+                        // 切离 WinRT 杜比后端后无条件完整重建 XAudio2 引擎，避免复用被 Atmos 端点切换震僵的旧实例
+                        _player.Audio.ForceFullRebuildFromDecoder();
+                        _player.Audio.Volume = (int)Math.Clamp(Math.Round(commitVolume), 0, 100);
+                        _player.Audio.Mute = commitMute;
 
                         if (ShouldRecoverNativeAudioAfterCommit(
                                 _player.Audio.IsDeviceReady,
@@ -3467,8 +3466,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 if (!_player.Audio.IsDeviceReady && nowMs - lastInitRetryMs >= 150L)
                 {
                     lastInitRetryMs = nowMs;
-                    _player.Audio.ClearInitializationFailureLatch();
-                    _player.Audio.EnsureInitializedFromDecoder();
+                    _player.Audio.ForceFullRebuildFromDecoder();
                 }
 
                 if (!extraResyncTried
@@ -3514,7 +3512,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                     $"ready={_player.Audio.IsDeviceReady} demuxer={_player.AudioDemuxer.Status} " +
                     $"decoder={_player.AudioDecoder.Status} frames={_player.AudioDecoder.Frames.Count} " +
                     $"sampleFmt={_player.AudioDecoder.SampleFormat} sampleRate={_player.AudioDecoder.SampleRate} " +
-                    $"lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
+                    $"critErr={_player.Audio.HasCriticalError} lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
             }
         });
     }
@@ -3584,7 +3582,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         int audioTrackId,
         int version,
         AudioHotSwitchCoordinator.SwitchTicket ticket,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool forceAudioEngineRebuild = false)
     {
         var effRef = string.IsNullOrWhiteSpace(options.Referrer)
             ? FlyleafOptionsBuilder.DefaultReferrer
@@ -3633,6 +3632,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                         return false;
 
                     Volatile.Write(ref _nativeAudioOwnerSwitchVersion, ticket.Version);
+                    if (forceAudioEngineRebuild)
+                        _player.Audio.InvalidateEngineForFullRebuild();
                     int prevChannels = _player.Audio.Channels;
                     int prevSampleRate = _player.Audio.SampleRate;
                     var extAudio = BuildExternalAudioStream(newSource, options);
@@ -3677,6 +3678,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                             $"ready={_player.Audio.IsDeviceReady} channels={curChannels} sampleRate={curSampleRate} " +
                             $"demuxer={_player.AudioDemuxer.Status} decoder={_player.AudioDecoder.Status} " +
                             $"frames={_player.AudioDecoder.Frames.Count} sampleFmt={_player.AudioDecoder.SampleFormat} " +
+                            $"critErr={_player.Audio.HasCriticalError} queued={_player.Audio.BuffersQueued} played={_player.Audio.SamplesPlayed} " +
                             $"lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
                     }
                     var nativeTrackIds = CollectNativeAudioTrackIds();

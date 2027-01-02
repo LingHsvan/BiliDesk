@@ -456,4 +456,54 @@ public class AudioVoiceLifecycleTests
             staleVideoStart,
             FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResolveResyncTargetTicks(staleVideoStart, noTs));
     }
+
+    [Fact]
+    public void AudioRenderStallDetector_DetectsFrozenSamples_RespectsCooldownCap_AndResetsOnProgress()
+    {
+        AudioRenderStallDetector detector = default;
+
+        // 1) 无排队缓冲永不误报
+        Assert.False(detector.Evaluate(nowMs: 0, buffersQueued: 0, samplesPlayed: 0));
+        Assert.False(detector.Evaluate(nowMs: 1_000, buffersQueued: 0, samplesPlayed: 0));
+
+        // 2) 有排队缓冲且 SamplesPlayed 持续推进 -> 不触发停滞
+        Assert.False(detector.Evaluate(nowMs: 1_000, buffersQueued: 4, samplesPlayed: 100));
+        Assert.False(detector.Evaluate(nowMs: 1_300, buffersQueued: 4, samplesPlayed: 200));
+        Assert.False(detector.Evaluate(nowMs: 1_700, buffersQueued: 4, samplesPlayed: 300));
+
+        // 3) 冻结起点 2_000ms，满 350ms（2_350ms）触发第 1 次恢复
+        Assert.False(detector.Evaluate(nowMs: 2_000, buffersQueued: 4, samplesPlayed: 300)); // start tracking
+        Assert.False(detector.Evaluate(nowMs: 2_349, buffersQueued: 4, samplesPlayed: 300)); // 349ms
+        Assert.True(detector.Evaluate(nowMs: 2_350, buffersQueued: 4, samplesPlayed: 300));  // 350ms -> recover #1
+        Assert.Equal(1, detector.RecoveryCount);
+
+        // 4) 1000ms 冷却期内不重复触发（即便再次连续冻结满 350ms）
+        Assert.False(detector.Evaluate(nowMs: 2_400, buffersQueued: 4, samplesPlayed: 300)); // start tracking
+        Assert.False(detector.Evaluate(nowMs: 3_000, buffersQueued: 4, samplesPlayed: 300)); // 600ms >= 350ms, cooldown < 1000ms
+        Assert.False(detector.Evaluate(nowMs: 3_349, buffersQueued: 4, samplesPlayed: 300)); // cooldown 999ms
+        Assert.True(detector.Evaluate(nowMs: 3_350, buffersQueued: 4, samplesPlayed: 300));  // cooldown 1000ms -> recover #2
+        Assert.Equal(2, detector.RecoveryCount);
+
+        // 5) 第 3 次达到上限
+        Assert.False(detector.Evaluate(nowMs: 3_400, buffersQueued: 4, samplesPlayed: 300)); // start tracking
+        Assert.True(detector.Evaluate(nowMs: 4_350, buffersQueued: 4, samplesPlayed: 300));  // cooldown 1000ms -> recover #3
+        Assert.Equal(AudioRenderStallDetector.MaxRecoveries, detector.RecoveryCount);
+
+        // 6) 超上限不再触发
+        Assert.False(detector.Evaluate(nowMs: 4_500, buffersQueued: 4, samplesPlayed: 300));
+        Assert.False(detector.Evaluate(nowMs: 6_000, buffersQueued: 4, samplesPlayed: 300));
+
+        // 7) 播放真正恢复推进 -> 清零恢复预算
+        Assert.False(detector.Evaluate(nowMs: 6_100, buffersQueued: 4, samplesPlayed: 301));
+        Assert.Equal(0, detector.RecoveryCount);
+        Assert.False(detector.Evaluate(nowMs: 6_150, buffersQueued: 4, samplesPlayed: 301)); // start tracking
+        Assert.True(detector.Evaluate(nowMs: 6_500, buffersQueued: 4, samplesPlayed: 301));  // 350ms -> recover #1
+        Assert.Equal(1, detector.RecoveryCount);
+
+        // 8) ResetTrackingOnly 保留预算与冷却，Reset 全部清零
+        detector.ResetTrackingOnly();
+        Assert.Equal(1, detector.RecoveryCount);
+        detector.Reset();
+        Assert.Equal(0, detector.RecoveryCount);
+    }
 }
