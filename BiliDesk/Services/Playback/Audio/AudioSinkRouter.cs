@@ -124,7 +124,10 @@ public sealed class AudioSinkRouter
                 : winrt.FailureReason;
         }
 
-        // 3) 最终回退路由 A（Flyleaf 原生 XAudio2）
-        return new AudioRouteDecision(AudioRouteKind.NativeXAudio2, "XAudio2 (降级)", fallbackReason);
+        // 3) 最终回退路由 A（Flyleaf 原生 XAudio2）；仅在确实发生路由降级时附加“(降级)”徽标
+        return new AudioRouteDecision(
+            AudioRouteKind.NativeXAudio2,
+            fallbackReason != null ? "XAudio2 (降级)" : "XAudio2",
+            fallbackReason);
     }
 }

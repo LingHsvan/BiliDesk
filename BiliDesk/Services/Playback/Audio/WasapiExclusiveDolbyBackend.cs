@@ -20,7 +20,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     private const int AudclntEBufferSizeError = unchecked((int)0x88890016);
     private const int AudclntEInvalidDevicePeriod = unchecked((int)0x88890020);
     internal const int QueueCapacity = MaxQueuedBursts;
-    private readonly Iec61937Eac3Packetizer _packetizer = new();
+    private readonly Iec61937Eac3Packetizer _packetizer;
     private readonly Action<string>? _log;
     private readonly Queue<Iec61937BurstFrame> _queue = new();
     private readonly object _packetGate = new();
@@ -37,6 +37,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     private IComAudioClock? _audioClockCom;
     private WasapiExclusiveAudioClock? _clock;
     private AutoResetEvent? _bufferEvent;
+    private AutoResetEvent? _deferredDisposeEvent;
     private Thread? _renderThread;
     private Thread? _timedOutRenderThread;
     private uint _bufferFrames;
@@ -79,6 +80,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     public WasapiExclusiveDolbyBackend(Action<string>? log = null)
     {
         _log = log;
+        _packetizer = new Iec61937Eac3Packetizer(msg => _log?.Invoke("[iec61937] " + msg));
     }
 
     internal void EnableTestSession(int negotiatedSampleRate = 48_000, WasapiExclusiveAudioClock? clock = null, IAudioClient? audioClient = null)
@@ -702,6 +704,14 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         {
             SignalFaultIfNotDisposed($"WASAPI 独占渲染线程异常: {ex.Message}");
         }
+        finally
+        {
+            if (_disposed || !_running)
+            {
+                var deferred = Interlocked.Exchange(ref _deferredDisposeEvent, null);
+                try { deferred?.Dispose(); } catch { }
+            }
+        }
     }
 
     private bool ExecuteRenderIteration(IAudioRenderClient rc)
@@ -972,28 +982,9 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         _running = false;
         _clock?.Detach();
         ReleaseBackpressureWaiters();
-        try { _bufferEvent?.Set(); } catch { }
-        bool decremented = false;
-        Interlocked.Increment(ref _stateGateWaiters);
-        try
-        {
-            lock (_stateGate)
-            {
-                Interlocked.Decrement(ref _stateGateWaiters);
-                decremented = true;
-                lock (_renderIoGate)
-                {
-                    try { _audioClient?.Stop(); } catch { }
-                }
-            }
-        }
-        finally
-        {
-            if (!decremented)
-                Interlocked.Decrement(ref _stateGateWaiters);
-        }
+        try { Volatile.Read(ref _bufferEvent)?.Set(); } catch { }
 
-        // Join 必须在锁外执行，避免与渲染线程内 SignalFault / 回调形成互等
+        // 先唤醒并等待渲染线程退出（带超时），避免渲染线程卡死在 _renderIoGate 上导致 Stop 死锁
         bool exited = true;
         var t = Interlocked.Exchange(ref _renderThread, null);
         if (t != null && t.IsAlive && t != Thread.CurrentThread)
@@ -1010,6 +1001,52 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 Volatile.Write(ref _timedOutRenderThread, t);
             }
         }
+
+        if (exited)
+        {
+            bool decremented = false;
+            Interlocked.Increment(ref _stateGateWaiters);
+            try
+            {
+                lock (_stateGate)
+                {
+                    Interlocked.Decrement(ref _stateGateWaiters);
+                    decremented = true;
+                    lock (_renderIoGate)
+                    {
+                        try { _audioClient?.Stop(); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                if (!decremented)
+                    Interlocked.Decrement(ref _stateGateWaiters);
+            }
+        }
+        else
+        {
+            bool stateTaken = false;
+            bool ioTaken = false;
+            try
+            {
+                Monitor.TryEnter(_stateGate, 100, ref stateTaken);
+                if (stateTaken)
+                {
+                    Monitor.TryEnter(_renderIoGate, 100, ref ioTaken);
+                    if (ioTaken)
+                    {
+                        try { _audioClient?.Stop(); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                if (ioTaken) Monitor.Exit(_renderIoGate);
+                if (stateTaken) Monitor.Exit(_stateGate);
+            }
+        }
+
         OnRawAudioFlushed();
         return exited;
     }
@@ -1017,19 +1054,53 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     private void CleanupCom(bool renderThreadExited = true)
     {
         _clock?.Detach();
-        AutoResetEvent? ev;
-        // 统一锁序 _stateGate -> _renderIoGate，与 StartAsync 发布/Play/Pause/Seek/Stop 互斥释放并置空 COM 对象
-        lock (_stateGate)
+        AutoResetEvent? ev = null;
+        try { Volatile.Read(ref _bufferEvent)?.Set(); } catch { }
+
+        // 统一锁序 _stateGate -> _renderIoGate，与 StartAsync 发布/Play/Pause/Seek/Stop 互斥释放并置空 COM 对象；
+        // 若渲染线程超时未退出则改用 TryEnter，避免死锁。
+        if (renderThreadExited)
         {
-            lock (_renderIoGate)
+            lock (_stateGate)
             {
-                SafeReleaseCom(ref _audioClockCom);
-                SafeReleaseCom(ref _renderClient);
-                SafeReleaseCom(ref _audioClient);
-                SafeReleaseCom(ref _device);
-                SafeReleaseCom(ref _enumerator);
-                ev = _bufferEvent;
-                _bufferEvent = null;
+                lock (_renderIoGate)
+                {
+                    SafeReleaseCom(ref _audioClockCom);
+                    SafeReleaseCom(ref _renderClient);
+                    SafeReleaseCom(ref _audioClient);
+                    SafeReleaseCom(ref _device);
+                    SafeReleaseCom(ref _enumerator);
+                    ev = _bufferEvent;
+                    _bufferEvent = null;
+                }
+            }
+        }
+        else
+        {
+            bool stateTaken = false;
+            bool ioTaken = false;
+            try
+            {
+                Monitor.TryEnter(_stateGate, 100, ref stateTaken);
+                if (stateTaken)
+                {
+                    Monitor.TryEnter(_renderIoGate, 100, ref ioTaken);
+                    if (ioTaken)
+                    {
+                        SafeReleaseCom(ref _audioClockCom);
+                        SafeReleaseCom(ref _renderClient);
+                        SafeReleaseCom(ref _audioClient);
+                        SafeReleaseCom(ref _device);
+                        SafeReleaseCom(ref _enumerator);
+                        ev = _bufferEvent;
+                        _bufferEvent = null;
+                    }
+                }
+            }
+            finally
+            {
+                if (ioTaken) Monitor.Exit(_renderIoGate);
+                if (stateTaken) Monitor.Exit(_stateGate);
             }
         }
 
@@ -1044,7 +1115,22 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         if (canDisposeEvent)
         {
             Volatile.Write(ref _timedOutRenderThread, null);
+            var deferred = Interlocked.Exchange(ref _deferredDisposeEvent, null);
+            try { deferred?.Dispose(); } catch { }
             try { ev?.Dispose(); } catch { }
+        }
+        else if (ev != null)
+        {
+            // 移交 _deferredDisposeEvent 并 Dekker 复检，确保超时渲染线程最终退出时回收内核事件句柄
+            var prevDeferred = Interlocked.Exchange(ref _deferredDisposeEvent, ev);
+            try { prevDeferred?.Dispose(); } catch { }
+            var timedOut = Volatile.Read(ref _timedOutRenderThread);
+            if (timedOut == null || !timedOut.IsAlive || timedOut == Thread.CurrentThread)
+            {
+                Volatile.Write(ref _timedOutRenderThread, null);
+                var toDispose = Interlocked.Exchange(ref _deferredDisposeEvent, null);
+                try { toDispose?.Dispose(); } catch { }
+            }
         }
     }
 

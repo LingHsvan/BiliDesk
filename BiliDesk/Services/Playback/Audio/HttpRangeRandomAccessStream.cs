@@ -117,7 +117,8 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
                 httpClient = new HttpClient(clientHandler, disposeHandler: true);
             }
 
-            long initialEnd = Math.Min(effChunk - 1, InitialProbeBytes - 1);
+            int initialProbeSize = Math.Min(effChunk, InitialProbeBytes);
+            long initialEnd = initialProbeSize - 1;
             using var req = CreateRequest(uri, effRef, effUa, 0, initialEnd);
             using var resp = await httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
@@ -132,7 +133,7 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
 
             ulong totalSize = (ulong)contentRange.Length.Value;
 
-            var prefetch = new byte[Math.Min(effChunk, (int)Math.Min(totalSize, (ulong)effChunk))];
+            var prefetch = new byte[(int)Math.Min(totalSize, (ulong)initialProbeSize)];
             int prefetched = 0;
             using (var body = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
             {

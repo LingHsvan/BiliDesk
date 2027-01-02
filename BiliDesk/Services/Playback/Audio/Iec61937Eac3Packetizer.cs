@@ -26,13 +26,21 @@ public sealed class Iec61937Eac3Packetizer
     private static readonly int[] Eac3Repeat = { 6, 3, 2, 1 };
 
     private readonly byte[] _buffer = new byte[MaxPayloadBytes];
+    private readonly Action<string>? _onDiagnostic;
     private int _filledBytes;
     private int _independentFrames;
     private int _targetRepeat = 1;
     private long _burstPtsTicks;
     private bool _deferUntilNextIndependent;
 
+    public Iec61937Eac3Packetizer(Action<string>? onDiagnostic = null)
+    {
+        _onDiagnostic = onDiagnostic;
+    }
+
     public int BufferedBytes => _filledBytes;
+    public long DroppedOversizedPackets { get; private set; }
+    public long DroppedDependentOverflowPackets { get; private set; }
 
     public void Reset()
     {
@@ -94,6 +102,7 @@ public sealed class Iec61937Eac3Packetizer
             else
             {
                 _deferUntilNextIndependent = false;
+                RecordDropOversized(data.Length, ptsTicks);
             }
             burst = prevFrame;
             return true;
@@ -118,10 +127,18 @@ public sealed class Iec61937Eac3Packetizer
                 else
                 {
                     _deferUntilNextIndependent = false;
+                    if (isDependentSubstream)
+                        RecordDropDependentOverflow(data.Length, ptsTicks);
+                    else
+                        RecordDropOversized(data.Length, ptsTicks);
                 }
                 burst = prevFrame;
                 return true;
             }
+            if (isDependentSubstream)
+                RecordDropDependentOverflow(data.Length, ptsTicks);
+            else
+                RecordDropOversized(data.Length, ptsTicks);
             Reset();
             return false;
         }
@@ -140,7 +157,8 @@ public sealed class Iec61937Eac3Packetizer
         if (_independentFrames < _targetRepeat)
             return false;
 
-        // E-AC-3 检测到尾随附属子流分包模式后，等待后续可能紧跟的附属子流再由下一独立帧或 TryFlush 输出。
+        // E-AC-3 (bsid > 10) 统一启用边界延迟输出（无论是否含附属 Atmos 子流），
+        // 等待下一独立帧到达或 TryFlush 时输出上一组，避免首组即丢弃尾随附属子流。
         if (bsid > 10 && _deferUntilNextIndependent)
             return false;
 
@@ -150,10 +168,23 @@ public sealed class Iec61937Eac3Packetizer
         return true;
     }
 
+    private void RecordDropOversized(int length, long ptsTicks)
+    {
+        DroppedOversizedPackets++;
+        _onDiagnostic?.Invoke($"丢弃超限 E-AC-3/AC-3 包(len={length} > max={MaxPayloadBytes}, ptsTicks={ptsTicks}, total={DroppedOversizedPackets})");
+    }
+
+    private void RecordDropDependentOverflow(int length, long ptsTicks)
+    {
+        DroppedDependentOverflowPackets++;
+        _onDiagnostic?.Invoke($"丢弃溢出附属子流包(len={length}, max={MaxPayloadBytes}, ptsTicks={ptsTicks}, total={DroppedDependentOverflowPackets})");
+    }
+
     private void BeginNewGroup(ReadOnlySpan<byte> data, long ptsTicks, int bsid, int fscod)
     {
         _burstPtsTicks = ptsTicks;
         _independentFrames = 0;
+        // 对所有 E-AC-3（bsid > 10，含无附属子流 DD+ 与含附属子流 Atmos）默认等待下一独立帧/TryFlush 封包边界。
         _deferUntilNextIndependent = bsid > 10;
         if (bsid > 10 && fscod != 3)
         {
