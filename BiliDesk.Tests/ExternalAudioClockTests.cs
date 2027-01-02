@@ -492,4 +492,19 @@ public class ExternalAudioClockTests
         Assert.True(buffering.EnsureAudioDeviceInitialized);
         Assert.False(buffering.StartAudioScreamer);
     }
+
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public void Player_ShouldStopAudioScreamerForClockTransition_StopsOnBothDirections(
+        bool latestIsExternal,
+        bool wasExternalAudio,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            Player.ShouldStopAudioScreamerForClockTransition(latestIsExternal, wasExternalAudio));
+    }
 }
