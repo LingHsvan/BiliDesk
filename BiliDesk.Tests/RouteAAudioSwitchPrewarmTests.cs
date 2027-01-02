@@ -272,4 +272,83 @@ public class RouteAAudioSwitchPrewarmTests
         Assert.False(cancelledOk);
         Assert.Equal(2, handler.Ranges.Count);
     }
+
+    [Fact]
+    public void EvaluateRouteAPrewarmWaitStep_KicksAndResyncsStoppedPipelineWhilePlaying()
+    {
+        // 已解码有帧且设备就绪 -> Ready
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.Ready,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: false, isDeviceReady: true, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: true, audioDecoderRunning: true, demuxerOrDecoderEnded: false,
+                kickCount: 0, resyncTried: false, elapsedSinceLastKickMs: 0));
+
+        // 播放态且管线未运行、首次满 250ms -> KickDemuxerAndDecoder
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.KickDemuxerAndDecoder,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: false, audioDecoderRunning: false, demuxerOrDecoderEnded: false,
+                kickCount: 0, resyncTried: false, elapsedSinceLastKickMs: 250));
+
+        // 冷却未满 250ms -> ContinueWait
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.ContinueWait,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: false, audioDecoderRunning: false, demuxerOrDecoderEnded: false,
+                kickCount: 1, resyncTried: false, elapsedSinceLastKickMs: 249));
+
+        // 第 2 次且尚未重同步 -> 升级为 ResyncAudioAndStart
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.ResyncAudioAndStart,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: false, audioDecoderRunning: false, demuxerOrDecoderEnded: false,
+                kickCount: 1, resyncTried: false, elapsedSinceLastKickMs: 250));
+
+        // 解复用或解码处于 Ended -> 直接触发 ResyncAudioAndStart
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.ResyncAudioAndStart,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: false, audioDecoderRunning: false, demuxerOrDecoderEnded: true,
+                kickCount: 0, resyncTried: false, elapsedSinceLastKickMs: 250));
+
+        // 达上限 3 次 -> 继续等待直至超时
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.ContinueWait,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: false, audioDecoderRunning: false, demuxerOrDecoderEnded: false,
+                kickCount: 3, resyncTried: true, elapsedSinceLastKickMs: 500));
+
+        // 暂停态且解码器未运行 -> StopWaiting
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.StopWaiting,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: false, wasPlaying: false,
+                audioDemuxerRunning: false, audioDecoderRunning: false, demuxerOrDecoderEnded: false,
+                kickCount: 0, resyncTried: false, elapsedSinceLastKickMs: 0));
+    }
+
+    [Theory]
+    [InlineData(false, false, FlyleafLib.MediaPlayer.Status.Playing, false, true)]
+    [InlineData(true, true, FlyleafLib.MediaPlayer.Status.Playing, false, true)]
+    [InlineData(true, false, FlyleafLib.MediaPlayer.Status.Playing, false, false)]
+    [InlineData(false, true, FlyleafLib.MediaPlayer.Status.Playing, true, false)]
+    [InlineData(false, true, FlyleafLib.MediaPlayer.Status.Paused, false, false)]
+    public void ShouldRecoverNativeAudioAfterCommit_TriggersWhenDeviceNotReadyOrFramesEmpty(
+        bool isDeviceReady,
+        bool framesEmpty,
+        FlyleafLib.MediaPlayer.Status playerStatus,
+        bool userPaused,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            FlyleafPlayerEngine.ShouldRecoverNativeAudioAfterCommit(
+                isDeviceReady, framesEmpty, playerStatus, userPaused));
+    }
 }

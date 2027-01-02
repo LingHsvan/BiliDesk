@@ -407,4 +407,89 @@ public class ExternalAudioClockTests
     {
         Assert.Equal(expectedRebuffer, Player.ShouldRebufferOnEarlyVideo(vDistanceMs, isExternalClockActive));
     }
+
+    [Theory]
+    [InlineData(false, true, false, true)]
+    [InlineData(false, false, true, true)]   // VideoDecoder.IsRunning 瞬态为 false 但 Player.IsPlaying=true 时仍须启动音频管线
+    [InlineData(false, false, false, false)]
+    [InlineData(true, true, true, false)]
+    public void DecoderContext_ShouldStartAudioAfterSeek_StartsWhenPlayerPlayingEvenIfVideoDecoderTransientlyNotRunning(
+        bool interrupt,
+        bool videoDecoderRunning,
+        bool playerIsPlaying,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            FlyleafLib.MediaFramework.MediaContext.DecoderContext.ShouldStartAudioAfterSeek(
+                interrupt,
+                videoDecoderRunning,
+                playerIsPlaying));
+    }
+
+    [Fact]
+    public void Player_PlanEnsureNativeAudioStarted_CoversDemuxerDecoderVoiceAndScreamerContract()
+    {
+        // 1) 外置时钟仍激活 / 暂停 / 未打开 / 禁音轨 -> 全部跳过
+        var extActive = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing, false, externalAudioActive: true, true, true, false, false, false, false, false, false, true, false);
+        Assert.Equal(default, extActive);
+
+        var paused = Player.PlanEnsureNativeAudioStarted(
+            Status.Paused, false, false, true, true, false, false, false, false, false, false, true, false);
+        Assert.Equal(default, paused);
+
+        var closed = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing, false, false, audioOpenedRealtime: false, true, false, false, false, false, false, false, true, false);
+        Assert.Equal(default, closed);
+
+        var disabled = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing, false, false, true, audioEnabled: false, false, false, false, false, false, false, true, false);
+        Assert.Equal(default, disabled);
+
+        // 2) 外置时钟已清空、Playing 态且管线/设备/Screamer 均未启动 -> 三项全拉起
+        var fullWake = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing,
+            requiresBuffering: false,
+            externalAudioActive: false,
+            audioOpenedRealtime: true,
+            audioEnabled: true,
+            audioDecoderDisposed: false,
+            audioDecoderRunning: false,
+            onVideoDemuxer: false,
+            audioDemuxerDisposed: false,
+            audioDemuxerRunning: false,
+            audioDeviceReady: false,
+            videoOpened: true,
+            screamerAudioRunning: false);
+        Assert.True(fullWake.StartDemuxerAndDecoder);
+        Assert.True(fullWake.EnsureAudioDeviceInitialized);
+        Assert.True(fullWake.StartAudioScreamer);
+
+        // 3) 仅 AudioDemuxer 停止 -> 仍拉起解复用与解码
+        var demuxerStopped = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing, false, false, true, true, false, true, false, false, false, true, true, true);
+        Assert.True(demuxerStopped.StartDemuxerAndDecoder);
+        Assert.False(demuxerStopped.EnsureAudioDeviceInitialized);
+        Assert.False(demuxerStopped.StartAudioScreamer);
+
+        // 4) 仅 Screamer 未启动且无缓冲 -> 启动 Screamer，不重复拉起已在跑的解码与设备
+        var screamerOnly = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing, false, false, true, true, false, true, false, false, true, true, true, false);
+        Assert.False(screamerOnly.StartDemuxerAndDecoder);
+        Assert.False(screamerOnly.EnsureAudioDeviceInitialized);
+        Assert.True(screamerOnly.StartAudioScreamer);
+
+        // 5) Screamer 已运行 -> 绝不重复重启打断音频
+        var alreadyRunning = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing, false, false, true, true, false, true, false, false, true, true, true, true);
+        Assert.False(alreadyRunning.StartAudioScreamer);
+
+        // 6) requiresBuffering=true -> 不抢跑启动 Screamer，但仍允许拉起解码与初始化设备
+        var buffering = Player.PlanEnsureNativeAudioStarted(
+            Status.Playing, requiresBuffering: true, false, true, true, false, false, false, false, false, false, true, false);
+        Assert.True(buffering.StartDemuxerAndDecoder);
+        Assert.True(buffering.EnsureAudioDeviceInitialized);
+        Assert.False(buffering.StartAudioScreamer);
+    }
 }
