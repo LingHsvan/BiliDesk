@@ -1615,7 +1615,7 @@ public partial class PlayerWindow : FluentWindow
             if (canTryHotSwitch)
             {
                 var proxyAudioUrl = audioUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                    ? (TryRegisterPlayCacheUrl(audioUrl) ?? audioUrl)
+                    ? (TryRegisterPlayCacheUrl(audioUrl, synthesizeMfra: true) ?? audioUrl)
                     : audioUrl;
                 var mediaEpoch = _mediaEpoch;
                 var hotSwitched = await _engine!.SwitchExternalAudioAsync(

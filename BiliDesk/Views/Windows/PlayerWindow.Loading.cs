@@ -2536,7 +2536,7 @@ public partial class PlayerWindow : FluentWindow
             mediaUrl = TryRegisterPlayCacheUrl(url) ?? url;
             if (!string.IsNullOrEmpty(audioUrl) &&
                 audioUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                mediaAudio = TryRegisterPlayCacheUrl(audioUrl) ?? audioUrl;
+                mediaAudio = TryRegisterPlayCacheUrl(audioUrl, synthesizeMfra: true) ?? audioUrl;
         }
 
         var isListenAudio = _isListenMode &&
@@ -2572,7 +2572,7 @@ public partial class PlayerWindow : FluentWindow
     /// 之后不再反复尝试, 也不会重复刷日志。
     /// 缓存键是原始 URL, 所以同一 URL 的重建(含 :start-time 重跳)会复用同一份缓存。
     /// </summary>
-    private string? TryRegisterPlayCacheUrl(string url)
+    private string? TryRegisterPlayCacheUrl(string url, bool synthesizeMfra = false)
     {
         try
         {
@@ -2584,7 +2584,9 @@ public partial class PlayerWindow : FluentWindow
                     ? "[PlayCache] 会话已建立(远端流走本地回放缓存)\n"
                     : "[PlayCache] 未启用(回退直连)\n");
             }
-            return _playCacheSession?.Register(url);
+            return synthesizeMfra
+                ? _playCacheSession?.RegisterAudio(url)
+                : _playCacheSession?.Register(url);
         }
         catch (Exception ex)
         {

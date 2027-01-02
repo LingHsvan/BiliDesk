@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using BiliDesk.Helpers;
+using BiliDesk.Services.Playback.Audio;
 
 namespace BiliDesk.Services;
 
@@ -38,13 +39,16 @@ internal sealed class PlaybackCacheEntry : IDisposable
     private readonly string _userAgent;
     private readonly string _cachePath;
     private readonly PlaybackCacheSession _owner;
+    private readonly bool _synthesizeMfra;
     private readonly ByteRangeSet _ranges = new();
 
     private readonly object _fileGate = new();
     private FileStream? _write;
     private FileStream? _read;
 
-    private long _total;               // 0 = 总长未知
+    private long _total;               // 0 = 原始总长未知
+    private byte[]? _virtualMfra;      // 可选：由 sidx 合成并虚拟拼接在文件末尾的 mfra 索引块（不可变）
+    private volatile bool _probeDone;
     private bool _totalProbeFailed;
     private string? _contentType;
     private bool _cacheDisabled;       // IO 失败 / 超单流上限 → 只转发不缓存
@@ -72,7 +76,7 @@ internal sealed class PlaybackCacheEntry : IDisposable
     }
 
     public PlaybackCacheEntry(string id, string url, string cachePath,
-        string referer, string userAgent, PlaybackCacheSession owner)
+        string referer, string userAgent, PlaybackCacheSession owner, bool synthesizeMfra = false)
     {
         Id = id;
         _url = url;
@@ -80,7 +84,8 @@ internal sealed class PlaybackCacheEntry : IDisposable
         _referer = referer;
         _userAgent = userAgent;
         _owner = owner;
-        // 预热总长: 与 Media 创建并行; 起播时通常已经拿到, 基本不增加首帧等待。
+        _synthesizeMfra = synthesizeMfra;
+        // 预热总长（音轨还会顺带预取头部并尝试合成 mfra）: 与 Media 创建并行; 起播时通常已经拿到。
         _ = EnsureTotalAsync();
     }
 
@@ -102,8 +107,14 @@ internal sealed class PlaybackCacheEntry : IDisposable
         {
             var isHead = string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
 
-            var total = Total;
-            if (total <= 0) { await EnsureTotalAsync().ConfigureAwait(false); total = Total; }
+            var origTotal = Total;
+            if (!_probeDone && !_totalProbeFailed)
+            {
+                await EnsureTotalAsync().ConfigureAwait(false);
+                origTotal = Total;
+            }
+            var mfra = Volatile.Read(ref _virtualMfra);
+            var total = origTotal > 0 && mfra != null ? origTotal + mfra.Length : origTotal;
 
             if (total <= 0)
             {
@@ -114,7 +125,21 @@ internal sealed class PlaybackCacheEntry : IDisposable
             }
 
             var hasRange = HttpRangeHeader.TryParse(rangeHeader, total, out var start, out var endInc, out _);
-            if (!hasRange) { start = 0; endInc = total - 1; }
+            if (!hasRange)
+            {
+                // HttpRangeHeader.TryParse 在起始偏移越界时返回 false 但仍写入 start；返回 416 而非误发整段 200
+                if (start >= total)
+                {
+                    await WriteHeaderAsync(stream, 416, "Range Not Satisfiable", new List<(string, string)>
+                    {
+                        ("Content-Range", $"bytes */{total}"),
+                        ("Content-Length", "0")
+                    }).ConfigureAwait(false);
+                    return;
+                }
+                start = 0;
+                endInc = total - 1;
+            }
 
             if (start >= total || endInc < start)
             {
@@ -134,7 +159,7 @@ internal sealed class PlaybackCacheEntry : IDisposable
             await WriteHeaderAsync(stream, status, reason, headers).ConfigureAwait(false);
             if (isHead) return;
 
-            await ServeRangeAsync(start, endEx, stream).ConfigureAwait(false);
+            await ServeRangeAsync(start, endEx, origTotal, mfra, stream).ConfigureAwait(false);
         }
         catch (IOException) { /* 客户端断开: 正常路径 */ }
         catch (Exception ex)
@@ -166,27 +191,38 @@ internal sealed class PlaybackCacheEntry : IDisposable
         await stream.FlushAsync().ConfigureAwait(false);
     }
 
-    /// <summary>按 [start,endEx) 顺序拼装响应: 已缓存段读文件, 缺口段回源。</summary>
-    private async Task ServeRangeAsync(long start, long endEx, Stream output)
+    /// <summary>按 [start,endEx) 顺序拼装响应: 真实区间读缓存或回源，虚拟 mfra 尾段直接从内存输出。</summary>
+    private async Task ServeRangeAsync(long start, long endEx, long origTotal, byte[]? mfra, Stream output)
     {
-        var buf = new byte[IoChunkBytes];
+        var realEndEx = mfra != null ? Math.Min(endEx, origTotal) : endEx;
         var pos = start;
-        while (pos < endEx && !_disposed)
+        if (pos < realEndEx)
         {
-            var cached = ReadCached(pos, endEx, buf);
-            if (cached > 0)
+            var buf = new byte[IoChunkBytes];
+            while (pos < realEndEx && !_disposed)
             {
-                await output.WriteAsync(buf.AsMemory(0, cached)).ConfigureAwait(false);
-                pos += cached;
-                continue;
-            }
+                var cached = ReadCached(pos, realEndEx, buf);
+                if (cached > 0)
+                {
+                    await output.WriteAsync(buf.AsMemory(0, cached)).ConfigureAwait(false);
+                    pos += cached;
+                    continue;
+                }
 
-            var nextStart = _ranges.NextCachedStart(pos);
-            var gapEnd = nextStart == long.MaxValue ? endEx : Math.Min(endEx, nextStart);
-            if (gapEnd <= pos) gapEnd = endEx;   // 防御: 理论不会发生
-            var moved = await FetchAndTeeAsync(pos, gapEnd, output).ConfigureAwait(false);
-            if (moved <= 0) break;   // 回源失败/EOF: 停止(响应会被截断, 由播放器侧自愈兜底)
-            pos += moved;
+                var nextStart = _ranges.NextCachedStart(pos);
+                var gapEnd = nextStart == long.MaxValue ? realEndEx : Math.Min(realEndEx, nextStart);
+                if (gapEnd <= pos) gapEnd = realEndEx;   // 防御: 理论不会发生
+                var moved = await FetchAndTeeAsync(pos, gapEnd, output).ConfigureAwait(false);
+                if (moved <= 0) break;   // 回源失败/EOF: 停止(响应会被截断, 绝不在错误偏移拼接虚拟 mfra)
+                pos += moved;
+            }
+        }
+
+        if (mfra != null && !_disposed && endEx > origTotal && pos >= origTotal && pos < endEx)
+        {
+            int mfraOffset = checked((int)(pos - origTotal));
+            int mfraLen = checked((int)(endEx - pos));
+            await output.WriteAsync(mfra.AsMemory(mfraOffset, mfraLen)).ConfigureAwait(false);
         }
     }
 
@@ -362,11 +398,32 @@ internal sealed class PlaybackCacheEntry : IDisposable
         _contentType ??= resp.Content.Headers.ContentType?.ToString();
     }
 
-    /// <summary>首次(或长未知时)探测总长: 用 1 字节 Range 读响应头即得 total。</summary>
+    /// <summary>首次(或长未知时)探测总长: 常规流用 1 字节 Range 探测，音轨流顺带预取头部并尝试合成 mfra。</summary>
     private Task EnsureTotalAsync()
-        => Total > 0 || _totalProbeFailed
+        => _probeDone || _totalProbeFailed
             ? Task.CompletedTask
             : LazyInitializer.EnsureInitialized(ref _probeTask, ProbeTotalAsync);
+
+    private static long ReadMetaTotal(HttpResponseMessage resp)
+    {
+        var cr = resp.Content.Headers.ContentRange;
+        if (cr is { HasLength: true, Length: { } len } && len > 0) return len;
+        if (resp.Content.Headers.ContentLength is { } cl && cl > 0) return cl;
+        return 0;
+    }
+
+    private async Task<int> ReadUpToAsync(Stream src, byte[] dest, int offset, int maxCount, CancellationToken ct)
+    {
+        int readTotal = 0;
+        while (readTotal < maxCount && !_disposed)
+        {
+            int n = await src.ReadAsync(dest.AsMemory(offset + readTotal, maxCount - readTotal), ct)
+                .ConfigureAwait(false);
+            if (n <= 0) break;
+            readTotal += n;
+        }
+        return readTotal;
+    }
 
     private async Task ProbeTotalAsync()
     {
@@ -377,17 +434,85 @@ internal sealed class PlaybackCacheEntry : IDisposable
             request.Headers.TryAddWithoutValidation("Referer", _referer);
             request.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
             request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
-            request.Headers.Range = new RangeHeaderValue(0, 0);
+            long probeEnd = _synthesizeMfra ? Fmp4MfraSynthesizer.InitialProbeBytes - 1 : 0;
+            request.Headers.Range = new RangeHeaderValue(0, probeEnd);
 
             using var resp = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 .ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) { _totalProbeFailed = true; return; }
-            TryLearnMeta(resp);
-            if (Total <= 0) _totalProbeFailed = true;
+
+            long origTotal = ReadMetaTotal(resp);
+            _contentType ??= resp.Content.Headers.ContentType?.ToString();
+            if (origTotal <= 0) { _totalProbeFailed = true; return; }
+
+            byte[]? mfra = null;
+            bool startsAtZero = (resp.StatusCode == HttpStatusCode.PartialContent
+                                 && resp.Content.Headers.ContentRange?.From == 0)
+                                || resp.StatusCode == HttpStatusCode.OK;
+            if (_synthesizeMfra && startsAtZero && !_disposed)
+            {
+                int firstWant = (int)Math.Min(origTotal, Fmp4MfraSynthesizer.InitialProbeBytes);
+                var headBuf = new byte[firstWant];
+                await using var src = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+                int headLen = await ReadUpToAsync(src, headBuf, 0, firstWant, cts.Token).ConfigureAwait(false);
+                if (headLen > 0)
+                {
+                    TryCacheWrite(0, headBuf, headLen);
+                    var activeHead = headBuf.AsSpan(0, headLen);
+                    if (Fmp4MfraSynthesizer.TryGetRequiredHeaderBytes(activeHead, origTotal, out var needed)
+                        && needed > headLen
+                        && needed <= Fmp4MfraSynthesizer.MaxProbeBytes
+                        && !_disposed)
+                    {
+                        var expanded = new byte[needed];
+                        Buffer.BlockCopy(headBuf, 0, expanded, 0, headLen);
+                        int extraLen = await FetchHeadTailAsync(headLen, needed, expanded, cts.Token).ConfigureAwait(false);
+                        if (extraLen > 0)
+                        {
+                            TryCacheWrite(headLen, expanded.AsSpan(headLen, extraLen).ToArray(), extraLen);
+                            headBuf = expanded;
+                            headLen += extraLen;
+                        }
+                    }
+
+                    Fmp4MfraSynthesizer.TryBuildFromHead(headBuf.AsSpan(0, headLen), origTotal, out mfra);
+                }
+            }
+
+            // 必须先发布 _virtualMfra 再发布 _total 与 _probeDone，避免并发请求读到不含 mfra 的旧总长
+            Volatile.Write(ref _virtualMfra, mfra);
+            Interlocked.Exchange(ref _total, origTotal);
         }
         catch
         {
             _totalProbeFailed = true;
+        }
+        finally
+        {
+            _probeDone = true;
+        }
+    }
+
+    private async Task<int> FetchHeadTailAsync(int from, int endExclusive, byte[] dest, CancellationToken ct)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, _url);
+            req.Headers.TryAddWithoutValidation("Referer", _referer);
+            req.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
+            req.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
+            req.Headers.Range = new RangeHeaderValue(from, endExclusive - 1);
+            using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+            if (resp.StatusCode != HttpStatusCode.PartialContent
+                || resp.Content.Headers.ContentRange?.From != from)
+                return 0;
+            await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            return await ReadUpToAsync(src, dest, from, endExclusive - from, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            return 0;
         }
     }
 

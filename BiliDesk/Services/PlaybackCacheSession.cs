@@ -33,7 +33,12 @@ internal sealed class PlaybackCacheSession : IDisposable
     }
 
     /// <summary>登记一条远端流, 返回其代理 URL; 失败返回 null(调用方回退直连)。</summary>
-    public string? Register(string originalUrl)
+    public string? Register(string originalUrl) => RegisterCore(originalUrl, synthesizeMfra: false);
+
+    /// <summary>登记一条远端音轨流（启用单音轨 fMP4 的 sidx→mfra 虚拟索引合成）并返回代理 URL。</summary>
+    public string? RegisterAudio(string originalUrl) => RegisterCore(originalUrl, synthesizeMfra: true);
+
+    private string? RegisterCore(string originalUrl, bool synthesizeMfra)
     {
         if (_disposed || string.IsNullOrEmpty(originalUrl)) return null;
 
@@ -45,7 +50,7 @@ internal sealed class PlaybackCacheSession : IDisposable
                 var id = Guid.NewGuid().ToString("N");
                 var path = Path.Combine(_dir, id + ".cache");
                 entry = new PlaybackCacheEntry(id, originalUrl, path,
-                    PlaybackCacheService.Referer, PlaybackCacheService.UserAgent, this);
+                    PlaybackCacheService.Referer, PlaybackCacheService.UserAgent, this, synthesizeMfra);
                 _byUrl[originalUrl] = entry;
             }
         }
