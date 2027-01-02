@@ -254,7 +254,7 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
 
         try
         {
-            int target = (int)Math.Min(count, buffer.Capacity);
+            int target = ComputeReadTarget(count, buffer.Capacity);
             if (target <= 0)
             {
                 buffer.Length = 0;
@@ -363,10 +363,13 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
             var cr = resp.Content.Headers.ContentRange;
             if (cr == null || cr.From != from)
                 throw new InvalidOperationException($"Range 响应 Content-Range 起始偏移不匹配（预期 {from}，实际 {cr?.From?.ToString() ?? "null"}）");
+            if (_size > 0 && cr.Length != (long)_size)
+                throw new InvalidOperationException($"Range 响应 Content-Range 总长度不匹配（预期 {_size}，实际 {cr.Length?.ToString() ?? "null"}）");
         }
         else if (start == 0 && resp.StatusCode == HttpStatusCode.OK)
         {
-            // 仅允许起始偏移为 0 的请求接受 200 OK
+            if (_size > 0 && resp.Content.Headers.ContentLength is { } contentLength && contentLength != (long)_size)
+                throw new InvalidOperationException($"200 OK 响应 Content-Length 与初始流总长度不匹配（预期 {_size}，实际 {contentLength}）");
         }
         else
         {
@@ -391,10 +394,14 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         _cacheLength = readTotal;
     }
 
-    private static HttpRequestMessage CreateRequest(Uri uri, string referrer, string userAgent, long from, long to)
+    internal static int ComputeReadTarget(uint count, uint capacity)
+        => (int)Math.Min(Math.Min(count, capacity), (uint)int.MaxValue);
+
+    internal static HttpRequestMessage CreateRequest(Uri uri, string referrer, string userAgent, long from, long to)
     {
         var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.Referrer = new Uri(referrer);
+        if (!string.IsNullOrWhiteSpace(referrer) && Uri.TryCreate(referrer, UriKind.Absolute, out var referrerUri))
+            req.Headers.Referrer = referrerUri;
         req.Headers.TryAddWithoutValidation("User-Agent", userAgent);
         req.Headers.Range = new RangeHeaderValue(from, to);
         return req;

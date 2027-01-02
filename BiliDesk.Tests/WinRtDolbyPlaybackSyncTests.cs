@@ -763,4 +763,103 @@ public class WinRtDolbyPlaybackSyncTests
         Assert.False(idleTracker.ShouldNudge(false, false, MediaPlaybackState.Paused, nowMs: 1_000, out _));
         Assert.False(idleTracker.ShouldNudge(false, false, MediaPlaybackState.Paused, nowMs: 1_500, out _));
     }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    public void ShouldSignalStartFault_SuppressesFaultWhenDisposedOrCanceled(
+        bool disposed,
+        bool cancellationRequested,
+        bool expected)
+    {
+        Assert.Equal(expected, WinRtDolbyAudioBackend.ShouldSignalStartFault(disposed, cancellationRequested));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Dispose_CancelsDisposeToken_AndPreventsFaultedOnStartAndSafeWaitExit()
+    {
+        var backend = new WinRtDolbyAudioBackend();
+        int faultCount = 0;
+        backend.Faulted += _ => System.Threading.Interlocked.Increment(ref faultCount);
+
+        var disposeToken = backend.DisposeTokenForTest;
+        Assert.False(disposeToken.IsCancellationRequested);
+
+        var waitTask = System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(10), disposeToken);
+        backend.Dispose();
+        Assert.True(disposeToken.IsCancellationRequested);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => waitTask.WaitAsync(TimeSpan.FromSeconds(2)));
+
+        var req = new AudioRouteRequest
+        {
+            AudioTrackId = 30250,
+            AudioCodecs = "ec-3",
+            OriginalAudioUrl = "https://example.com/audio.m4s",
+        };
+        Assert.False(await backend.StartAsync(req, System.Threading.CancellationToken.None));
+        Assert.False(await backend.WarmPlayAndWaitReadyAsync(1.0, 1.0, TimeSpan.FromSeconds(1)));
+        Assert.False(await backend.SeekAndWaitReadyAsync(1.0, TimeSpan.FromSeconds(1)));
+        Assert.Equal(0, faultCount);
+
+        // 重复 Dispose 安全幂等
+        backend.Dispose();
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task StartAsync_WithCanceledToken_ReturnsFalseWithoutFaulting()
+    {
+        using var backend = new WinRtDolbyAudioBackend();
+        int faultCount = 0;
+        backend.Faulted += _ => System.Threading.Interlocked.Increment(ref faultCount);
+
+        using var cts = new System.Threading.CancellationTokenSource();
+        cts.Cancel();
+
+        var req = new AudioRouteRequest
+        {
+            AudioTrackId = 30250,
+            AudioCodecs = "ec-3",
+            OriginalAudioUrl = "https://example.com/audio.m4s",
+        };
+        Assert.False(await backend.StartAsync(req, cts.Token));
+        Assert.Equal(0, faultCount);
+    }
+
+    [Fact]
+    public void MarkSeekDispatchFailed_ReturnsWhetherDeferredPlayWasPending_AndClearsSeekState()
+    {
+        long qpc = 0;
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(() => qpc);
+
+        // 场景 1：Seek 在途期间请求 Play（产生 deferred play），派发异常须返回 true
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(10).Ticks));
+        Assert.True(sm.RequestPlay(out bool isSeeking));
+        Assert.True(isSeeking);
+        Assert.True(sm.MarkSeekDispatchFailed());
+        Assert.False(sm.SeekInFlight);
+        Assert.True(sm.DesiredPlaying);
+        Assert.Null(sm.PendingSeekTargetTicks);
+        // 幂等性：再次调用返回 false
+        Assert.False(sm.MarkSeekDispatchFailed());
+
+        // 场景 2：暂停态 Seek 派发失败，返回 false，保持暂停
+        sm.RequestPause();
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(20).Ticks));
+        Assert.False(sm.MarkSeekDispatchFailed());
+        Assert.False(sm.SeekInFlight);
+        Assert.False(sm.DesiredPlaying);
+    }
+
+    [Theory]
+    [InlineData(999, 1000, true)]
+    [InlineData(1000, 1000, false)]
+    [InlineData(1500, 1000, false)]
+    public void HasRemainingAlignBudget_ChecksDeadlineStrictly(long nowMs, long deadlineMs, bool expected)
+    {
+        Assert.Equal(expected, WinRtDolbyAudioBackend.HasRemainingAlignBudget(nowMs, deadlineMs));
+    }
 }

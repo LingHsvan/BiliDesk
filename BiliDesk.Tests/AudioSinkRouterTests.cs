@@ -24,10 +24,14 @@ public class AudioSinkRouterTests
     {
         public int WasapiCalls { get; private set; }
         public int WinRtCalls { get; private set; }
+        public int LastSampleRate { get; private set; }
+        public int LastChannels { get; private set; }
 
-        public WasapiProbeResult ProbeWasapiExclusive(int sampleRate)
+        public WasapiProbeResult ProbeWasapiExclusive(int sampleRate, int channels = 6)
         {
             WasapiCalls++;
+            LastSampleRate = sampleRate;
+            LastChannels = channels;
             return wasapi;
         }
 
@@ -42,11 +46,15 @@ public class AudioSinkRouterTests
         bool passthrough = false,
         bool winrtAtmos = true,
         int sampleRate = 48_000,
-        bool isLive = false) => new()
+        bool isLive = false,
+        int channels = 6,
+        double playbackRate = 1.0) => new()
         {
             AudioTrackId = (int)AudioTier.Dolby,
             AudioCodecs = "ec-3",
             SampleRate = sampleRate,
+            Channels = channels,
+            PlaybackRate = playbackRate,
             IsLive = isLive,
             PassthroughEnabled = passthrough,
             WinRtAtmosEnabled = winrtAtmos,
@@ -90,7 +98,44 @@ public class AudioSinkRouterTests
         Assert.Equal(AudioRouteKind.WasapiExclusivePassthrough, decision.Route);
         Assert.Equal(WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos, decision.NegotiatedSubFormat);
         Assert.Equal(1, probe.WasapiCalls);
+        Assert.Equal(6, probe.LastChannels);
         Assert.Equal(0, probe.WinRtCalls);
+    }
+
+    [Theory]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    [InlineData(1.5)]
+    public void Decide_NonFiniteOrNonUnitPlaybackRate_RejectsPassthrough(double rate)
+    {
+        var probe = new FakeProbe(
+            new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
+            new WinRtDolbyProbeResult(true, false, DecoderDisplayName: "Dolby Access"));
+
+        var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: true, playbackRate: rate));
+
+        Assert.Equal(AudioRouteKind.WinRtDolbyAtmos, decision.Route);
+        Assert.Equal(0, probe.WasapiCalls);
+        Assert.Contains("倍速", decision.FallbackReason);
+    }
+
+    [Theory]
+    [InlineData(8, 8)]
+    [InlineData(2, 2)]
+    [InlineData(0, 6)]
+    [InlineData(-1, 6)]
+    public void Decide_ForwardsChannelsToWasapiProbe_WithDefaultSix(int requestChannels, int expectedChannels)
+    {
+        var probe = new FakeProbe(
+            new WasapiProbeResult(true, WaveFormatExtensibleIec61937.SubFormatDolbyDigitalPlusAtmos),
+            new WinRtDolbyProbeResult(false, false));
+
+        var decision = new AudioSinkRouter(probe).Decide(DolbyReq(passthrough: true, channels: requestChannels));
+
+        Assert.Equal(AudioRouteKind.WasapiExclusivePassthrough, decision.Route);
+        Assert.Equal(1, probe.WasapiCalls);
+        Assert.Equal(expectedChannels, probe.LastChannels);
     }
 
     [Fact]

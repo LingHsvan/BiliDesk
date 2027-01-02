@@ -11,9 +11,9 @@ public sealed class SystemAudioRouteProbe : IAudioRouteProbe
 
     private SystemAudioRouteProbe() { }
 
-    public WasapiProbeResult ProbeWasapiExclusive(int sampleRate)
+    public WasapiProbeResult ProbeWasapiExclusive(int sampleRate, int channels = 6)
     {
-        return WasapiExclusiveProbe.Probe(sampleRate);
+        return WasapiExclusiveProbe.Probe(sampleRate, channels);
     }
 
     public WinRtDolbyProbeResult ProbeWinRtDolbyAtmos()

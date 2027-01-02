@@ -79,7 +79,7 @@ public sealed class AudioSinkRouter
         // 1) 若启用直通，优先探测路由 C（WASAPI Exclusive IEC 61937）
         if (request.PassthroughEnabled)
         {
-            if (double.IsFinite(request.PlaybackRate) && Math.Abs(request.PlaybackRate - 1.0) > 0.01)
+            if (!double.IsFinite(request.PlaybackRate) || Math.Abs(request.PlaybackRate - 1.0) > 0.01)
             {
                 fallbackReason = $"当前倍速 {request.PlaybackRate:0.##}x 不支持 HDMI IEC 61937 源码直通，已回退";
             }
@@ -89,7 +89,9 @@ public sealed class AudioSinkRouter
             }
             else
             {
-                var wasapi = _probe.ProbeWasapiExclusive(request.SampleRate > 0 ? request.SampleRate : 48_000);
+                var wasapi = _probe.ProbeWasapiExclusive(
+                    request.SampleRate > 0 ? request.SampleRate : 48_000,
+                    request.Channels > 0 ? request.Channels : 6);
                 if (wasapi.Supported)
                 {
                     return new AudioRouteDecision(
