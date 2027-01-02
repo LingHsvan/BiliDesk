@@ -804,7 +804,13 @@ public class FlyleafPlaybackContractTests
         Assert.Contains(@"Licenses\FFmpeg-LGPL-3.0.txt", iss);
         Assert.Contains(@"Licenses\Flyleaf-LGPL-3.0.txt", iss);
         Assert.Contains("#pragma error \"载荷目录缺少必需的非空 FFmpeg 核心库: \" + _ffPattern + \" (\" + FfmpegPayloadDir + \")\"", iss);
+        Assert.Contains("#expr _ffFoundNonEmpty = 0", iss);
+        Assert.Contains("#expr _ffFoundNonEmpty = 1", iss);
+        Assert.DoesNotContain("#define _ffFoundNonEmpty 1", iss);
         var issLines = iss.Split(["\r\n", "\n"], StringSplitOptions.None);
+        Assert.Equal(7, issLines.Count(l => l.TrimStart().StartsWith("#expr _ffPattern = \"", StringComparison.Ordinal)));
+        Assert.Equal(1, issLines.Count(l => l.Trim() == "#define _ffPattern \"\""));
+        Assert.DoesNotContain(issLines, l => l.TrimStart().StartsWith("#define _ffPattern \"", StringComparison.Ordinal) && l.Trim() != "#define _ffPattern \"\"");
         Assert.Equal(7, issLines.Count(l => l.Trim() == "#expr _CheckFfmpegPattern"));
         Assert.DoesNotContain(issLines, l => l.Trim() == "_CheckFfmpegPattern");
         var downloadScript = File.ReadAllText(Path.Combine(root, "scripts", "Download-FFmpeg.ps1"));

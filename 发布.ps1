@@ -4,7 +4,7 @@
 #   1) 完整便携版(7z): 自包含 + 单文件压缩 + **内置字体**(抖音美好体/HarmonyOS Sans SC) —— 解压即用;
 #   2) 精简便携版(7z): 同 1 但 -p:EmbedFonts=false, **不嵌 26MB 内置字体**, 默认回落系统字体(微软雅黑) ——
 #      体积小 ~12MB; 两份便携包只差这一点, 安装器与完整便携版观感一致;
-#   3) 安装器载荷: 框架依赖(只含 app + Flyleaf/FFmpeg 原生库) + 内置字体 —— 配 Publish\installer.iss 打 Inno 安装包,
+#   3) 安装器载荷: 框架依赖(只含 app + Flyleaf/FFmpeg 原生库) + 内置字体 —— 配 Publish\installer.iss 打 Inno 安装包(约 41MiB),
 #      .NET 桌面运行时(10+)由安装器检测、全无时引导下载(见 installer.iss 的 [Code];
 #      程序在 csproj 配了 RollForward=Major, 只有 .NET 10+ 也能跑)。
 #
@@ -13,7 +13,7 @@
 #   Publish\BiliDesk-安装器-files\
 #   Publish\BiliDesk-<ver>-portable.7z         (完整便携版, LZMA2 固实压缩)
 #   Publish\BiliDesk-<ver>-portable-lite.7z    (精简便携版, LZMA2 固实压缩)
-#   便携包需要 7-Zip (7z.exe; PATH 或默认安装目录); 7z 比 zip/Deflate 每包小 ~19MB
+#   便携包需要 7-Zip (7z.exe; PATH 或默认安装目录); 实测完整版约 94MiB / 精简版约 83MiB(含约 92MB 未压缩 FFmpeg DLL)
 #   三套产物都会带 LICENSE 与 THIRD-PARTY-NOTICES.md (Flyleaf/FFmpeg 许可与源码获取方式)；
 #   安装器载荷里的文件会被 Publish\installer.iss 一并收进 setup.exe。
 # (2026-10-03 由 "Pulish" 更正为 "Publish" —— 这是拼写错误, 目录、脚本、.gitignore、.iss 一起改。)
@@ -42,12 +42,42 @@ if (-not (Test-Path $Out)) { New-Item -ItemType Directory -Path $Out -Force | Ou
 # 下面 5/6 那一步根本覆盖不到它。2026-11-07 连续两次发布都发现 setup.exe
 # 缺显式标签(靠父目录兜底才没出事), 所以留一个可以随时补跑的命令。
 # ============================================================
+function Set-IntegrityLevelMedium {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$Recursive
+    )
+    $icaclsArgs = @($Path, "/setintegritylevel", "Medium")
+    if ($Recursive) { $icaclsArgs += @("/T", "/C") }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & icacls @icaclsArgs 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $outputLines = @($output | ForEach-Object { $_.ToString() } | Where-Object { $_.Trim().Length -gt 0 })
+    $failedMatch = $outputLines | Where-Object { $_ -match '(?:Failed processing|处理失败)\s+([1-9]\d*)' } | Select-Object -Last 1
+    if ($exitCode -ne 0 -or $null -ne $failedMatch) {
+        $detail = if ($failedMatch) { $failedMatch.Trim() } else { ($outputLines | Select-Object -First 1) }
+        if ($detail) { $detail = $detail.Trim() }
+        Write-Warning ("无法将 {0} 设为 Medium 完整性(exit={1}): {2}。请确认文件未带 Low Mandatory Level，或在具备权限的会话复跑 发布.ps1 -FixIntegrity。" -f $Path, $exitCode, $detail)
+        return $false
+    }
+    return $true
+}
+
 if ($FixIntegrity) {
     Write-Host "== 补完整性标签(Publish\ 下全部文件) =="
-    icacls $Out /setintegritylevel Medium /T /C | Out-Null
+    $okAll = Set-IntegrityLevelMedium -Path $Out -Recursive
     foreach ($f in Get-ChildItem $Out -Filter *.exe) {
-        icacls $f.FullName /setintegritylevel Medium | Out-Null
-        Write-Host ("  {0}" -f $f.Name)
+        $okFile = Set-IntegrityLevelMedium -Path $f.FullName
+        Write-Host ("  {0} ({1})" -f $f.Name, $(if ($okFile) { "Medium OK" } else { "失败" }))
+    }
+    if (-not $okAll) {
+        Write-Warning "部分或全部文件未能设置 Medium 完整性标签，请检查上方告警。"
     }
     Write-Host "完成。"
     return
@@ -234,7 +264,9 @@ foreach ($pdir in @($PortableDir, $PortableLiteDir)) {
 # ★ 这条在 CI 或别的机器上跑是无害的空操作(那些文件本来就不是 Low)。
 # ============================================================
 Write-Host "== 5/6 提回 Medium 完整性(修 Low 标签导致的放不出视频 / 安装包打不开) =="
-icacls $Out /setintegritylevel Medium /T /C | Out-Null
+if (Set-IntegrityLevelMedium -Path $Out -Recursive) {
+    Write-Host "  Medium 完整性标签设置完成"
+}
 
 # ★★★ 注意: 这一步**管不到**稍后由 ISCC 生成的 setup.exe。
 #   ISCC 在 Publish\ 下新建的 exe 没有显式完整性标签(只继承目录的 ACE),
@@ -244,8 +276,8 @@ icacls $Out /setintegritylevel Medium /T /C | Out-Null
 
 Write-Host "== 6/6 打包两个便携版 (7z / LZMA2 固实压缩) =="
 # 文件名用纯 ASCII: GitHub 会把非 ASCII 的资产名截掉(1.2.0 的 zip 在下载页显示成 "BiliDesk-1.2.0-.zip")
-# 2026-12-19 起便携包由 zip(Deflate) 改为 7z(LZMA2): 原生 FFmpeg 等大型 DLL 用 Deflate 压缩率有限,
-# 7z 能压到 ~35MB, 每包小 ~19MB。Windows 11 资源管理器可直接解压, Windows 10 需 7-Zip/WinRAR 等。
+# 2026-12-19 起便携包由 zip(Deflate) 改为 7z(LZMA2); 随包携带约 92MB 未压缩 FFmpeg 原生 DLL 后,
+# 实测完整版约 94MiB、精简版约 83MiB(仍显著小于 zip/Deflate)。Windows 11 资源管理器可直接解压, Windows 10 需 7-Zip/WinRAR 等。
 $SevenZip = $null
 $cmd7z = Get-Command 7z.exe -ErrorAction SilentlyContinue
 if ($cmd7z) { $SevenZip = $cmd7z.Source }
