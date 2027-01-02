@@ -73,7 +73,7 @@ if (-not $Force) {
     if ($existingMissing.Count -eq 0 -and $hasLicense) {
         $existingCount = (Get-ChildItem -LiteralPath $DestDir -Filter "*.dll" -File -ErrorAction SilentlyContinue).Count
         Write-Host ("FFmpeg OK: {0} 已存在 ({1} 个 DLL，{2} 个核心库与 LICENSE.txt 齐全)，跳过下载。如需重下请加 -Force。" -f $DestDir, $existingCount, $RequiredPatterns.Count)
-        exit 0
+        return
     }
 }
 
@@ -240,4 +240,4 @@ finally {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-exit 0
+return

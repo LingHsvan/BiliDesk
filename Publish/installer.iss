@@ -77,23 +77,23 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
     #expr FindClose(_ffHandle)
   #endif
   #if !_ffFoundNonEmpty
-    #error "载荷目录缺少必需的非空 FFmpeg 核心库: " + _ffPattern + " (" + FfmpegPayloadDir + ")"
+    #pragma error "载荷目录缺少必需的非空 FFmpeg 核心库: " + _ffPattern + " (" + FfmpegPayloadDir + ")"
   #endif
 #endsub
 #define _ffPattern "avcodec*.dll"
-_CheckFfmpegPattern
+#expr _CheckFfmpegPattern
 #define _ffPattern "avformat*.dll"
-_CheckFfmpegPattern
+#expr _CheckFfmpegPattern
 #define _ffPattern "avutil*.dll"
-_CheckFfmpegPattern
+#expr _CheckFfmpegPattern
 #define _ffPattern "swresample*.dll"
-_CheckFfmpegPattern
+#expr _CheckFfmpegPattern
 #define _ffPattern "swscale*.dll"
-_CheckFfmpegPattern
+#expr _CheckFfmpegPattern
 #define _ffPattern "avdevice*.dll"
-_CheckFfmpegPattern
+#expr _CheckFfmpegPattern
 #define _ffPattern "avfilter*.dll"
-_CheckFfmpegPattern
+#expr _CheckFfmpegPattern
 #if !FileExists(FfmpegPayloadDir + "\LICENSE.txt") || FileSize(FfmpegPayloadDir + "\LICENSE.txt") <= 0
   #error 载荷目录缺少非空的 FFmpeg LGPL 许可文件 LICENSE.txt
 #endif

@@ -803,6 +803,12 @@ public class FlyleafPlaybackContractTests
         Assert.Contains("LICENSE.txt", iss);
         Assert.Contains(@"Licenses\FFmpeg-LGPL-3.0.txt", iss);
         Assert.Contains(@"Licenses\Flyleaf-LGPL-3.0.txt", iss);
+        Assert.Contains("#pragma error \"载荷目录缺少必需的非空 FFmpeg 核心库: \" + _ffPattern + \" (\" + FfmpegPayloadDir + \")\"", iss);
+        var issLines = iss.Split(["\r\n", "\n"], StringSplitOptions.None);
+        Assert.Equal(7, issLines.Count(l => l.Trim() == "#expr _CheckFfmpegPattern"));
+        Assert.DoesNotContain(issLines, l => l.Trim() == "_CheckFfmpegPattern");
+        var downloadScript = File.ReadAllText(Path.Combine(root, "scripts", "Download-FFmpeg.ps1"));
+        Assert.DoesNotContain("exit 0", downloadScript, StringComparison.Ordinal);
 
         // 5) 解决方案包含测试工程
         var sln = File.ReadAllText(Path.Combine(root, "BiliDesk.sln"));
@@ -902,6 +908,25 @@ public class FlyleafPlaybackContractTests
                 Assert.NotEqual(0, noLicProc.ExitCode);
             }
             Assert.Equal("top-level-lgpl-3.0", File.ReadAllText(Path.Combine(destDir, "LICENSE.txt")));
+
+            // 4) 作为子脚本被 & 调用时（已存在早退路径与 -Force 完整部署路径）不得通过 exit 0 提前终止父脚本
+            foreach (var extraArgs in new[] { "", "-Force " })
+            {
+                var callerPsi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "pwsh",
+                    Arguments = $"-NoProfile -Command \"& '{scriptPath.Replace("'", "''")}' {extraArgs}-LocalArchivePath '{zipPath.Replace("'", "''")}' -DestDir '{destDir.Replace("'", "''")}' -ExpectedSha256 '{validHash}'; Write-Output 'AFTER_DOWNLOAD_SCRIPT'\"",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                };
+                using var callerProc = System.Diagnostics.Process.Start(callerPsi)!;
+                var callerStdout = callerProc.StandardOutput.ReadToEnd();
+                var callerStderr = callerProc.StandardError.ReadToEnd();
+                Assert.True(callerProc.WaitForExit(15_000), callerStderr);
+                Assert.Equal(0, callerProc.ExitCode);
+                Assert.Contains("AFTER_DOWNLOAD_SCRIPT", callerStdout, StringComparison.Ordinal);
+            }
         }
         finally
         {
