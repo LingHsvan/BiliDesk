@@ -300,15 +300,18 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             log?.Invoke($"WinRT 冷启动静音唤醒(先 Play 后 Seek): coldStart=True, state={initState}, posMs={initPosMs}, targetMs={targetMs}");
             play();
 
-            long wakeWindowMs = Math.Clamp(totalBudgetMs / 3, 150L, 450L);
+            long wakeWindowMs = Math.Clamp(totalBudgetMs / 3, 250L, 900L);
             long wakeDeadlineMs = Math.Min(deadlineMs, startMs + wakeWindowMs);
             bool wakeBounceTried = false;
+            bool sawBuffering = false;
 
             while (shouldContinue() && !cancellationToken.IsCancellationRequested)
             {
                 var wakeState = readState();
                 long wakePosTicks = readPositionTicks();
-                if (wakeState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering || wakePosTicks > 0)
+                if (wakeState == MediaPlaybackState.Buffering)
+                    sawBuffering = true;
+                if (wakeState == MediaPlaybackState.Playing || wakePosTicks > 0)
                 {
                     awakened = true;
                     break;
@@ -326,7 +329,10 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 }
 
                 if (nowWakeMs >= wakeDeadlineMs)
+                {
+                    awakened = sawBuffering;
                     break;
+                }
 
                 try { await delayAsync(20, cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return false; }

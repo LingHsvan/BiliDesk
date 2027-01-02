@@ -905,8 +905,15 @@ public class WinRtDolbyPlaybackSyncTests
             delayAsync: (ms, _) =>
             {
                 nowMs += ms;
-                if (state == MediaPlaybackState.Playing)
+                if (playCount == 1 && state == MediaPlaybackState.Buffering && nowMs >= 100)
+                {
+                    events.Add($"state:Playing@{nowMs}");
+                    state = MediaPlaybackState.Playing;
+                }
+                else if (state == MediaPlaybackState.Playing)
+                {
                     posTicks += TimeSpan.FromMilliseconds(20).Ticks;
+                }
                 return System.Threading.Tasks.Task.CompletedTask;
             },
             log: msg => events.Add("log:" + msg),
@@ -915,9 +922,10 @@ public class WinRtDolbyPlaybackSyncTests
 
         Assert.True(coldOk);
         int firstPlayIdx = events.IndexOf("play:1");
+        int playingWakeIdx = events.IndexOf("state:Playing@100");
         int seekIdx = events.FindIndex(e => e.StartsWith("seek:", StringComparison.Ordinal));
         int secondPlayIdx = events.IndexOf("play:2");
-        Assert.True(firstPlayIdx >= 0 && seekIdx > firstPlayIdx && secondPlayIdx > seekIdx);
+        Assert.True(firstPlayIdx >= 0 && playingWakeIdx > firstPlayIdx && seekIdx > playingWakeIdx && secondPlayIdx > seekIdx);
 
         // 对照：热态（isColdStart=false）可直接先 Seek 后 Play
         var warmEvents = new System.Collections.Generic.List<string>();
@@ -959,6 +967,57 @@ public class WinRtDolbyPlaybackSyncTests
 
         Assert.True(warmOk);
         Assert.Equal(["seek:45", "play"], warmEvents);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WarmPlayColdStart_StuckInBuffering_FallsBackAfterBoundedWakeWindow()
+    {
+        var events = new System.Collections.Generic.List<string>();
+        var state = MediaPlaybackState.Paused;
+        long posTicks = 0;
+        long nowMs = 0;
+        int playCount = 0;
+        long seekAtMs = -1;
+
+        bool ok = await WinRtDolbyAudioBackend.ExecuteColdStartWarmPlayAsync(
+            isColdStart: true,
+            targetSeconds: 120.0,
+            canSeekProvider: () => true,
+            readState: () => state,
+            readPositionTicks: () => posTicks,
+            readSeekInFlight: () => false,
+            readDesiredPlaying: () => true,
+            shouldContinue: () => true,
+            play: () =>
+            {
+                playCount++;
+                events.Add($"play:{playCount}@{nowMs}");
+                state = playCount == 1 ? MediaPlaybackState.Buffering : MediaPlaybackState.Playing;
+            },
+            rawPlay: () => events.Add("raw-play"),
+            rawPause: () => events.Add("raw-pause"),
+            seek: sec =>
+            {
+                seekAtMs = nowMs;
+                events.Add($"seek:{sec:0.###}@{nowMs}");
+                posTicks = TimeSpan.FromSeconds(sec).Ticks;
+            },
+            nowMsProvider: () => nowMs,
+            delayAsync: (ms, _) =>
+            {
+                nowMs += ms;
+                if (state == MediaPlaybackState.Playing)
+                    posTicks += TimeSpan.FromMilliseconds(20).Ticks;
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            log: msg => events.Add("log:" + msg),
+            timeout: TimeSpan.FromMilliseconds(1500),
+            cancellationToken: System.Threading.CancellationToken.None);
+
+        Assert.True(ok);
+        // timeout=1500ms -> wakeWindowMs = clamp(1500/3, 250, 900) = 500ms
+        Assert.Equal(500L, seekAtMs);
+        Assert.Contains(events, e => e.Contains("awakened=True", StringComparison.Ordinal));
     }
 
     [Fact]
