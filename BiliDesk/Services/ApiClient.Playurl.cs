@@ -246,18 +246,36 @@ public partial class ApiClient
     private static long ToEpoch(DateTime local)
         => new DateTimeOffset(local).ToUnixTimeSeconds();
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _audioCodecByUrl = new(StringComparer.Ordinal);
+    private const int MaxAudioCodecCacheEntries = 64;
+    private static readonly object _audioCodecCacheGate = new();
+    private static readonly Dictionary<string, string> _audioCodecByUrl = new(StringComparer.Ordinal);
+    private static readonly Queue<string> _audioCodecFifoOrder = new();
 
-    private static void RememberAudioCodec(string? url, string? codecs)
+    internal static void RememberAudioCodec(string? url, string? codecs)
     {
         if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(codecs)) return;
-        if (_audioCodecByUrl.Count > 64) _audioCodecByUrl.Clear();
-        _audioCodecByUrl[url] = codecs;
+        lock (_audioCodecCacheGate)
+        {
+            if (!_audioCodecByUrl.ContainsKey(url))
+            {
+                while (_audioCodecByUrl.Count >= MaxAudioCodecCacheEntries && _audioCodecFifoOrder.Count > 0)
+                {
+                    var oldest = _audioCodecFifoOrder.Dequeue();
+                    _audioCodecByUrl.Remove(oldest);
+                }
+                _audioCodecFifoOrder.Enqueue(url);
+            }
+            _audioCodecByUrl[url] = codecs;
+        }
     }
 
     /// <summary>查询最近一次由 playurl 选出的音轨 URL 对应的 codecs 字符串（如 "ec-3"）。</summary>
     public static string? GetCachedAudioCodec(string? audioUrl)
-        => !string.IsNullOrEmpty(audioUrl) && _audioCodecByUrl.TryGetValue(audioUrl, out var c) ? c : null;
+    {
+        if (string.IsNullOrEmpty(audioUrl)) return null;
+        lock (_audioCodecCacheGate)
+            return _audioCodecByUrl.TryGetValue(audioUrl, out var c) ? c : null;
+    }
 
     /// <summary>一条 DASH 音轨候选(普通 AAC / 杜比 / Hi-Res 无损)。</summary>
     internal sealed class AudioCandidate
@@ -518,11 +536,6 @@ public partial class ApiClient
         {
             await EnsureBuvidAsync();
 
-            // DASH 请求始终携带 HDR(64) 与杜比视界(512) 能力位（16|64|512=592），
-            // 高音质/显式音轨（含 preferredAudioId）或高档位请求升级至 4048 以拉取无损/杜比音轨。
-            var wantHighQualityStreams = ShouldRequestHighQualityDashStreams(
-                Svc.Settings.PreferHighQualityAudio, qn, audioTier, preferredAudioId);
-
             // durl 合流单流按需优先(仅 ≤720P)。
             //
             // DASH 双流要用 `:input-slave` 把音轨挂到视频流上, 而 libvlc 3.0.20 在带 input-slave 的组合下,
@@ -543,7 +556,7 @@ public partial class ApiClient
                 // 起播延迟取两者较慢的那个, 而不是两次请求相加。失败返回空表, 下面回退
                 // 到 durl 自己的 accept_quality, 不影响能不能播。
                 var catalogTask = needFullQualityMenu
-                    ? FetchDashQualityCatalogAsync(bvid, cid, wantHighQualityStreams)
+                    ? FetchDashQualityCatalogAsync(bvid, cid)
                     : null;
 
                 var (mUrl, mBackups, mQn, mQualities, durMux, lastPlayMsMux, lastPlayCidMux) =
@@ -584,6 +597,8 @@ public partial class ApiClient
 
             // ---- DASH: 清晰度不受 html5 平台 720P 限制 ----
             // 始终带上 HDR(64) 与杜比视界(512) 能力位（592），高音质需求时升级为 4048（额外带出 FLAC/杜比音轨/AV1/8K）。
+            var wantHighQualityStreams = ShouldRequestHighQualityDashStreams(
+                Svc.Settings.PreferHighQualityAudio, qn, audioTier, preferredAudioId);
             var ps = new Dictionary<string, string>
             {
                 ["bvid"] = bvid,
@@ -927,6 +942,13 @@ public partial class ApiClient
     }
 
     /// <summary>
+    /// 构造 DASH 请求的 fnval 位掩码：默认 592（DASH=16 | HDR=64 | 杜比视界=512），
+    /// 高音质或目录探测场景升级为 4048。
+    /// </summary>
+    internal static string BuildDashFnval(bool wantHighQualityStreams)
+        => wantHighQualityStreams ? "4048" : "592";
+
+    /// <summary>
     /// 只取 DASH 的清晰度目录(dash.video[].id), 供播放器清晰度菜单使用。
     ///
     /// ≤720P 为了 seek 可靠走 durl(fnval=1)合流单流, 而 durl 封顶 720P, 它的 accept_quality 只有 [64,16] 这类低档;
@@ -934,19 +956,12 @@ public partial class ApiClient
     /// 它才是"这个视频实际能拿到哪些档"的完整目录。
     /// 只解析目录: 不选 CDN、不选音轨、不生成播放地址。与 FetchMuxedAsync 并行跑,
     /// 且只在"默认画质 ≤720P 的首次打开"调用一次(见 needFullQualityMenu); 切档由播放器合并旧列表。
-    /// 固定用 <see cref="QualityPreference.HighestQn"/>(120) 请求: qn 只决定默认选哪条,
+    /// 固定用 <see cref="QualityPreference.HighestQn"/>(126) 请求: qn 只决定默认选哪条,
     /// 不决定 dash.video 里列出哪些流(见 ApplyTryLook); 用最高请求档能一次问全账号 / 免登录 1080P 可用的档位。
     /// 失败返回空表, 调用方回退 durl 列表。
     /// </summary>
-    /// <summary>
-    /// 构造 DASH 请求的 fnval 位掩码：默认 592（DASH=16 | HDR=64 | 杜比视界=512），
-    /// 高音质或目录探测场景升级为 4048。
-    /// </summary>
-    internal static string BuildDashFnval(bool wantHighQualityStreams)
-        => wantHighQualityStreams ? "4048" : "592";
-
     private async Task<List<(int qn, string label)>> FetchDashQualityCatalogAsync(
-        string bvid, long cid, bool wantHighQualityStreams)
+        string bvid, long cid)
     {
         var catalog = new List<(int qn, string label)>();
         try
