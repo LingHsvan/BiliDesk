@@ -1536,6 +1536,7 @@ public partial class PlayerWindow : FluentWindow
         var bvid = _currentBvid;
         var cid = _currentCid;
         var qn = _currentQn;
+        var prevQn = _currentQn;
         var prevAudioId = _currentAudioId;
         var prevAudioCodecs = _currentAudioCodecs;
         var prevPreferredAudioId = _preferredAudioId;
@@ -1543,6 +1544,7 @@ public partial class PlayerWindow : FluentWindow
         var prevPlayUrl = _lastPlayUrl;
         var prevAudioUrl = _lastAudioUrl;
         var prevListenAudioUrl = _listenAudioUrl;
+        List<(int qn, string label)>? prevQualities = null;
         List<int>? prevAudioIds = null;
         long prevResumeAfterSwitchMs = 0;
         bool prevResumeIsSeekTarget = false;
@@ -1554,6 +1556,12 @@ public partial class PlayerWindow : FluentWindow
 
         void RollbackRebuildState()
         {
+            _currentQn = prevQn;
+            if (prevQualities != null)
+            {
+                _qualities.Clear();
+                _qualities.AddRange(prevQualities);
+            }
             _currentAudioId = prevAudioId;
             _currentAudioCodecs = prevAudioCodecs;
             _preferredAudioId = prevPreferredAudioId;
@@ -1577,7 +1585,7 @@ public partial class PlayerWindow : FluentWindow
             var hadPendingSeek = _pendingSeekMs >= 0;
             var resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
 
-            var (playOk, playErr, main, backups, _, _, actualQn, audioUrl, _,
+            var (playOk, playErr, main, backups, _, qualities, actualQn, audioUrl, _,
                  _, _, audioIds, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn,
                     Svc.Settings.PreferredAudioTier,
@@ -1671,6 +1679,11 @@ public partial class PlayerWindow : FluentWindow
             ShowLoading("正在切换音轨…");
             CancelRemuxPrefetch();
 
+            // 进入回退停流前重捕最新播放进度与总长，避免沿用数秒前的旧快照导致回跳
+            hadPendingSeek = _pendingSeekMs >= 0;
+            resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
+            var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
+
             var stopped = await StopPlayerGuardedAsync("切换音轨回退重建");
             if (_closing || gen != _loadGen || _currentCid != cid ||
                 requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
@@ -1683,8 +1696,22 @@ public partial class PlayerWindow : FluentWindow
                 return;
             }
 
+            if (_pendingSeekMs >= 0)
+            {
+                hadPendingSeek = true;
+                resumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
+            }
+            else
+            {
+                var latestResumeMs = ResumePolicy.CaptureSwitchResumeMs(_pendingSeekMs, CurrentPlaybackMs(), _lastKnownMs);
+                if (latestResumeMs > resumeMs)
+                    resumeMs = latestResumeMs;
+            }
+
             // 显式切轨始终保持音视频分离源：既避免命中不含音轨 id 的 ShortVideoCache，
             // 也确保杜比全景声(30250)等外挂音轨能正常进入三路音频路由。
+            prevQn = _currentQn;
+            prevQualities = new List<(int qn, string label)>(_qualities);
             prevAudioId = _currentAudioId;
             prevAudioCodecs = _currentAudioCodecs;
             prevPreferredAudioId = _preferredAudioId;
@@ -1700,6 +1727,12 @@ public partial class PlayerWindow : FluentWindow
             prevLastEofResumeMs = _lastEofResumeMs;
             rebuildMutated = true;
 
+            var mergedQualities = QualityMenuPolicy.Merge(_qualities, qualities);
+            _qualities.Clear();
+            _qualities.AddRange(mergedQualities);
+            var targetQn = actualQn > 0 ? actualQn : qn;
+            _currentQn = targetQn;
+
             _audioSwitchCommittedSeq = Math.Max(_audioSwitchCommittedSeq, requestSeq);
             _currentAudioId = actualAudioId;
             _currentAudioCodecs = audioCodecs;
@@ -1710,7 +1743,6 @@ public partial class PlayerWindow : FluentWindow
             // 起播后(Playing/PlaybackRestart 事件)自动恢复到切换前进度；> 2000ms 明确保留
             _resumeAfterSwitchMs = ResumePolicy.ResolveSwitchResumeTargetMs(resumeMs);
             _resumeIsSeekTarget = hadPendingSeek && _resumeAfterSwitchMs > 0;
-            var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
             var startMs = ResumePolicy.ResolveStartSeekMs(
                 _resumeAfterSwitchMs, effectiveLength, _resumeIsSeekTarget, isLocalPlayback: false);
             _resumeByStartTime = startMs > 0;
@@ -1731,6 +1763,7 @@ public partial class PlayerWindow : FluentWindow
                 if (!_closing)
                 {
                     Svc.Toast.Show("切换音轨失败：无法启动目标音轨");
+                    FillQualityMenu(_currentQn);
                     FillAudioTrackMenu(_currentAudioId);
                 }
                 UpdatePlayButton();
@@ -1739,6 +1772,7 @@ public partial class PlayerWindow : FluentWindow
 
             committed = true;
             RememberPlayUrlFreshness(url, backups);
+            FillQualityMenu(targetQn);
             FillAudioTrackMenu(targetAudioId);
 
             if (actualAudioId > 0 && actualAudioId != audioId)
@@ -1755,6 +1789,7 @@ public partial class PlayerWindow : FluentWindow
             if (rebuildMutated)
                 RollbackRebuildState();
             Svc.Toast.Show("切换音轨失败: " + ex.Message);
+            FillQualityMenu(_currentQn);
             FillAudioTrackMenu(_currentAudioId);
             HideLoading();
         }
@@ -1830,6 +1865,17 @@ public partial class PlayerWindow : FluentWindow
                 HideLoading();
                 return;
             }
+            var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
+            var stopped = await StopPlayerGuardedAsync("切换清晰度");
+            if (_closing || gen != _loadGen || _currentCid != cid) return;
+            if (!stopped)
+            {
+                HideLoading();
+                ShowFail(PlayerKernelHungText);
+                FillQualityMenu(_currentQn);
+                return;
+            }
+
             _currentAudioId = actualAudioId;
             _currentAudioCodecs = audioCodecs;
             var mergedAudioIds = AudioTrackMenuPolicy.Merge(_audioIds, audioIds);
@@ -1847,7 +1893,6 @@ public partial class PlayerWindow : FluentWindow
             // 起播时直接定位到切换前进度（避免从 0 起播后再二次 Seek）；> 2000ms 明确保留
             _resumeAfterSwitchMs = ResumePolicy.ResolveSwitchResumeTargetMs(resumeMs);
             _resumeIsSeekTarget = hadPendingSeek && _resumeAfterSwitchMs > 0;
-            var effectiveLength = EngineLengthMs > 0 ? EngineLengthMs : _totalMs;
             var startMs = ResumePolicy.ResolveStartSeekMs(
                 _resumeAfterSwitchMs, effectiveLength, _resumeIsSeekTarget, isLocalPlayback: local != null);
             _resumeByStartTime = startMs > 0;
@@ -1865,9 +1910,6 @@ public partial class PlayerWindow : FluentWindow
             _listenAudioUrl = audioUrl;
             // 地址保鲜信息随新档位一起更新(否则会拿上一条地址的 deadline 做判断)
             RememberPlayUrlFreshness(url, backups);
-            // 必须先 Stop: LibVLC 3 里已有 input 在播时 play() 会被直接忽略,
-            // 不 Stop 的话新 Media 根本不会起播 —— 表现为"切换清晰度没反应"
-            try { EngineStop(); } catch { }
             // 聆听态下切清晰度: 仍然只播音轨(不该突然出画面再切回去)。
             // 没有可用音轨时退回整路播放, 至少不会什么都不播。
             if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
@@ -1902,18 +1944,30 @@ public partial class PlayerWindow : FluentWindow
         if (_closing || _switchingQuality || _liveRoomId <= 0 || !_isLive) return;
 
         _switchingQuality = true;
+        var roomId = _liveRoomId;
+        var liveGen = _liveConnectionGen;
         try
         {
             ShowLoading("正在切换清晰度…");
             var (ok, err, url, actualQn, qualities, urls) =
-                await Svc.Api.GetLivePlayUrlAsync(_liveRoomId, qn);
-            if (_closing || !_isLive) return;
+                await Svc.Api.GetLivePlayUrlAsync(roomId, qn);
+            if (_closing || !_isLive || _liveRoomId != roomId || _liveConnectionGen != liveGen) return;
 
             if (!ok || string.IsNullOrEmpty(url))
             {
                 Svc.Toast.Show(string.IsNullOrEmpty(err) ? "该清晰度暂时不可用" : err);
                 FillQualityMenu(_currentQn);
                 HideLoading();
+                return;
+            }
+
+            var stopped = await StopPlayerGuardedAsync("直播切换清晰度");
+            if (_closing || !_isLive || _liveRoomId != roomId || _liveConnectionGen != liveGen) return;
+            if (!stopped)
+            {
+                HideLoading();
+                ShowFail(PlayerKernelHungText);
+                FillQualityMenu(_currentQn);
                 return;
             }
 
@@ -1931,9 +1985,7 @@ public partial class PlayerWindow : FluentWindow
             // 新 input 的媒体时间从 0 开始: 在飞的弹幕时间轴对不上, 清掉(右侧聊天列表保留)。
             ResetLiveDanmakuLayer();
 
-            // LibVLC 3 里已有 input 在播时 play() 会被忽略, 必须先 Stop(与点播切清晰度同款)。
-            try { EngineStop(); } catch { }
-            if (!PlayLiveStream(url, _liveRoomId))
+            if (!PlayLiveStream(url, roomId))
             {
                 ShowFail("直播流播放失败, 可能已经下播");
                 return;

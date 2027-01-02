@@ -190,8 +190,14 @@ public partial class PlayerWindow : FluentWindow
                     // (右侧聊天列表保留, 与「切换直播清晰度」同款)。
                     ResetLiveDanmakuLayer();
 
-                    // LibVLC 3 里已有 input 时 play() 会被忽略, 必须先 Stop。
-                    try { EngineStop(); } catch { /* 旧 input 可能已经拆解 */ }
+                    if (!await StopPlayerGuardedAsync("直播断流重连"))
+                    {
+                        if (!IsCurrentLiveSession(roomId, gen)) return;
+                        StopLiveDanmaku();
+                        ShowFail(PlayerKernelHungText);
+                        return;
+                    }
+                    if (!IsCurrentLiveSession(roomId, gen)) return;
 
                     // 直播缓冲自适应: 记一次断流, 之后同一条线路的 :live-caching 会加深。
                     BufferPolicy.ReportLiveReconnect(next);

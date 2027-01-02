@@ -2307,6 +2307,34 @@ public partial class PlayerWindow : FluentWindow
     /// LibVLC 官方警告: 绝不能在其事件回调线程里直接操作播放器(必死锁),
     /// 所以这里异步派发到 UI 线程。
     /// </summary>
+    private async Task ResumeFromEofAsync(long resumeMs, int gen, int mediaEpoch)
+    {
+        try
+        {
+            if (!await StopPlayerGuardedAsync("提前EOF续播"))
+            {
+                if (!_closing && gen == _loadGen && mediaEpoch == _mediaEpoch)
+                {
+                    _resumeAfterSwitchMs = 0;
+                    ShowFail(PlayerKernelHungText);
+                }
+                return;
+            }
+            if (_closing || gen != _loadGen || mediaEpoch != _mediaEpoch) return;
+
+            _resumeAfterSwitchMs = resumeMs;
+            _resumeByStartTime = false;
+            if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
+                PlayMedia(BuildMedia(_listenAudioUrl!, null));
+            else if (!string.IsNullOrEmpty(_lastPlayUrl))
+                PlayMedia(BuildMedia(_lastPlayUrl!, _lastAudioUrl));
+        }
+        catch (Exception ex)
+        {
+            WritePlayerDebug($"[EndReached] 提前 EOF 续播异常: {ex.Message}\n");
+        }
+    }
+
     private void HandleEndReached()
     {
         // 已经在「已播完」态: 重复的 EOF 事件(同一条 input 可能补发)不再处理,
@@ -2424,23 +2452,7 @@ public partial class PlayerWindow : FluentWindow
                 WritePlayerDebug(
                     $"[EndReached] 提前 EOF → 从 {resume}ms 续播(第{_eofResumeCount}次)\n");
                 ShowLoading("正在继续播放…");
-                // 起播后由 Playing 事件恢复到断点(见 _resumeAfterSwitchMs 那套机制)
-                _resumeAfterSwitchMs = resume;
-                _resumeByStartTime = false;
-                // 必须先 Stop: EOF 后那条 input 停在 ENDED, 直接 play() 会被忽略
-                // (与 RebuildMediaAndSeek 同一条 LibVLC 规则) —— 否则自救只是白转圈。
-                try { EngineStop(); } catch { }
-                // 聆听态只能续音轨(issue #81): BuildMedia(_lastPlayUrl, _lastAudioUrl) 会把
-                // "视频+音轨"整个塞回来(画面突然复活、还多拉一路视频流)。与 EnterListenMode /
-                // RebuildMediaAndSeek 的约定保持一致。
-                try
-                {
-                    if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
-                        PlayMedia(BuildMedia(_listenAudioUrl!, null));
-                    else
-                        PlayMedia(BuildMedia(_lastPlayUrl!, _lastAudioUrl));
-                }
-                catch { }
+                _ = ResumeFromEofAsync(resume, _loadGen, _mediaEpoch);
                 return;
             }
 

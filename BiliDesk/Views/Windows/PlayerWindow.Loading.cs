@@ -156,7 +156,6 @@ public partial class PlayerWindow : FluentWindow
         // 普通换片: 丢弃可能残留的「播放全部」待装配队列, 并结束上一次播放全部会话。
         ResetAutoPlaySession();
         EndPlayOrderSessionUi();
-        try { EngineStop(); } catch { }
         _currentBvid = bvid;
         _isLocalPlayback = false;
         _isLive = false;
@@ -169,7 +168,7 @@ public partial class PlayerWindow : FluentWindow
         _pendingFocusRpid = focusRpid;
         _pendingFocusRootRpid = focusRootRpid;
         _pendingPage = page > 0 ? page : 0;
-        _ = LoadVideoAsync();
+        _ = LoadVideoAsync(stopExistingBeforePlay: true);
     }
 
     // ------------------------------------------------------------ 简介折叠 + 相关视频
@@ -677,7 +676,6 @@ public partial class PlayerWindow : FluentWindow
     {
         if (_closing || roomId <= 0) return;
         if (_isLive && roomId == _liveRoomId && EngineIsPlaying) return;
-        try { EngineStop(); } catch { }
         _currentBvid = "";
         _isLocalPlayback = true;   // 没有在线上下文: 不打接口、不互动、不上报
         _isLive = true;
@@ -703,10 +701,12 @@ public partial class PlayerWindow : FluentWindow
 
         // issue #146: 这是一次新的直播连接会话 —— 作废还挂在 await 里的旧重连任务,
         // 并把断流重连预算清零(重试/换房间不该继承上一轮的次数)。
-        _liveConnectionGen++;
+        var liveGen = ++_liveConnectionGen;
+        var loadGen = ++_loadGen;
         _liveReconnectAttempts = 0;
         _liveReconnectInFlight = false;
         _livePlayingSince = 0;
+        Task<bool>? stopTask = _engine != null ? StopPlayerGuardedAsync("切换直播间") : null;
 
         try
         {
@@ -763,12 +763,23 @@ public partial class PlayerWindow : FluentWindow
             _ = LoadLiveRoomInfoAsync(roomId);
 
             var (ok, err, url, actualQn, qualities, urls) = await Svc.Api.GetLivePlayUrlAsync(roomId, _liveQn);
-            if (_closing) return;
+            if (!IsCurrentLiveSession(roomId, liveGen) || loadGen != _loadGen) return;
             if (!ok || string.IsNullOrEmpty(url))
             {
                 StopLiveDanmaku();
                 ShowFail(err ?? "无法获取直播流地址");
                 return;
+            }
+            if (stopTask != null)
+            {
+                var stopped = await stopTask;
+                if (!IsCurrentLiveSession(roomId, liveGen) || loadGen != _loadGen) return;
+                if (!stopped)
+                {
+                    StopLiveDanmaku();
+                    ShowFail(PlayerKernelHungText);
+                    return;
+                }
             }
             _lastPlayUrl = url;
             _lastAudioUrl = null;   // 直播是单流, 没有独立的音轨
@@ -849,7 +860,6 @@ public partial class PlayerWindow : FluentWindow
     public void PlayLocalFile(string path)
     {
         if (_closing || string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-        try { EngineStop(); } catch { }
         _currentBvid = "";
         _isLocalPlayback = true;
         _isLive = false;
@@ -860,8 +870,8 @@ public partial class PlayerWindow : FluentWindow
         ResetForNewMedia();
         // 本地文件没有 bvid, 自然也没有相关视频
         ClearRelatedPanel();
-        LoadLocalFile(path);
-        // 上/下一个视频: 本地文件同样算"一条"(标题与 LoadLocalFile 保持一致)。
+        _ = LoadLocalFileAsync(path);
+        // 上/下一个视频: 本地文件同样算"一条"(标题与 LoadLocalFileAsync 保持一致)。
         NoteHistoryOpened(PlayerHistoryEntry.ForLocal(path, Path.GetFileNameWithoutExtension(path)));
     }
 
@@ -879,7 +889,6 @@ public partial class PlayerWindow : FluentWindow
         }
 
         if (_closing || string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-        try { EngineStop(); } catch { }
         _currentBvid = "";
         _isLocalPlayback = true;
         _isLive = false;
@@ -888,7 +897,7 @@ public partial class PlayerWindow : FluentWindow
         EndPlayOrderSessionUi();
         ResetForNewMedia();
         ClearRelatedPanel();
-        LoadLocalFile(path, entry);
+        _ = LoadLocalFileAsync(path, entry);
         NoteHistoryOpened(PlayerHistoryEntry.ForLocal(path, Path.GetFileNameWithoutExtension(path)));
     }
 
@@ -1805,8 +1814,9 @@ public partial class PlayerWindow : FluentWindow
     /// 全程同步: 做成 <c>async Task</c> 却没有任何 await 时, 异常会进 Task 里而调用方
     /// 丢弃返回值, 等于无人观察。方法内已有 try/catch 兜底, 所以直接做成同步方法。
     /// </summary>
-    private void LoadLocalFile(string path, DownloadedVideoEntry? entry = null)
+    private async Task LoadLocalFileAsync(string path, DownloadedVideoEntry? entry = null)
     {
+        var gen = ++_loadGen;
         ShowLoading("正在打开本地文件…");
         FailOverlay.Visibility = Visibility.Collapsed;
         try
@@ -1851,6 +1861,16 @@ public partial class PlayerWindow : FluentWindow
             // 读完再回 UI 线程落地, 用 _localChapterGen 作废"已经换片"的结果。
             var chapterGen = ++_localChapterGen;
             _ = LoadLocalChaptersAsync(path, chapterGen);
+            if (_engine != null)
+            {
+                if (!await StopPlayerGuardedAsync("切换本地文件"))
+                {
+                    if (!_closing && gen == _loadGen)
+                        ShowFail(PlayerKernelHungText);
+                    return;
+                }
+                if (_closing || gen != _loadGen) return;
+            }
             PlayMedia(BuildLocalPlaybackRequest(path, audioPath));
 
             // 随包弹幕/字幕: 下载时保存的 sidecar, 直接读文件, 不请求接口。
@@ -1858,7 +1878,7 @@ public partial class PlayerWindow : FluentWindow
         }
         catch (Exception ex)
         {
-            if (!_closing) ShowFail("打开本地文件失败: " + ex.Message);
+            if (!_closing && gen == _loadGen) ShowFail("打开本地文件失败: " + ex.Message);
         }
     }
 
@@ -2075,7 +2095,7 @@ public partial class PlayerWindow : FluentWindow
     /// 分P 是同一个 bvid 切成几段, 换段只换 cid(见 SwitchToPageAsync),
     /// 所以这里用参数传, 不去改 _currentBvid —— 改了会把弹幕/历史/三连的归属整个搞错。
     /// </summary>
-    private async Task LoadVideoAsync(long cid = 0)
+    private async Task LoadVideoAsync(long cid = 0, bool stopExistingBeforePlay = false)
     {
         if (string.IsNullOrEmpty(_currentBvid)) return;
 
@@ -2101,6 +2121,7 @@ public partial class PlayerWindow : FluentWindow
         FailOverlay.Visibility = Visibility.Collapsed;
         // 换片先把标签收掉: 新视频的 tag 要等接口回来, 不能停在上一片上面
         ClearVideoTags();
+        Task<bool>? stopTask = stopExistingBeforePlay && _engine != null ? StopPlayerGuardedAsync("切换视频") : null;
         try
         {
             var (detailOk, detailErr, detail) = await Svc.Api.GetVideoAsync(_currentBvid);
@@ -2197,11 +2218,14 @@ public partial class PlayerWindow : FluentWindow
             _ = LoadPlayerInfoAsync(gen);
 
             SetLoadingText("正在获取播放地址…");
+            // 换片前 ResetForNewMedia 已将 _preferredAudioId 清零；此处非零表示同片重试，需保留用户手动锁定的音轨
+            var preferredAudioId = _preferredAudioId > 0 ? _preferredAudioId : (int?)null;
             // 默认请求 1080P(qn=80), B 站会按登录态/大会员返回实际可用的清晰度
             var (playOk, playErr, main, backups, durMs, qualities, actualQn, audioUrl, remux,
                  lastPlayMs, lastPlayCid, audioIds, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(_currentBvid, _currentCid, _currentQn,
-                    Svc.Settings.PreferredAudioTier, needFullQualityMenu: true);
+                    Svc.Settings.PreferredAudioTier, needFullQualityMenu: true,
+                    preferredAudioId: preferredAudioId);
             tPlayUrl = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;
             // 不判成败直接拿 main 往下走的话, 取不到地址时 main 是 null, 一路走到
@@ -2254,9 +2278,10 @@ public partial class PlayerWindow : FluentWindow
                 AudioTrackId = actualAudioId,
                 AudioCodecs = _currentAudioCodecs,
             });
-            // 杜比全景声需保持音视频分离源以触发三路音频路由，跳过本地合流单文件缓存
-            var local = isFirstPage && !isDolbyTrack ? ShortVideoCache.TryGet(_currentBvid, actualQn) : null;
-            if (local == null && isFirstPage && !isDolbyTrack && ShortVideoCache.WorthCaching(remux))
+            // 杜比全景声或同片重试手动锁定音轨时需保持音视频分离源，跳过本地合流单文件缓存
+            var skipShortVideoCache = isDolbyTrack || preferredAudioId.HasValue;
+            var local = isFirstPage && !skipShortVideoCache ? ShortVideoCache.TryGet(_currentBvid, actualQn) : null;
+            if (local == null && isFirstPage && !skipShortVideoCache && ShortVideoCache.WorthCaching(remux))
                 local = await PrepareShortVideoAsync(remux!, actualQn);
             tRemux = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;
@@ -2335,6 +2360,17 @@ public partial class PlayerWindow : FluentWindow
             await BeforePlayApplySponsorAsync(sponsorTask);
             tSponsor = sw.ElapsedMilliseconds;
             if (_closing || gen != _loadGen) return;
+
+            if (stopTask != null)
+            {
+                var stopped = await stopTask;
+                if (_closing || gen != _loadGen) return;
+                if (!stopped)
+                {
+                    ShowFail(PlayerKernelHungText);
+                    return;
+                }
+            }
 
             if (resumePlan != null)
                 WritePlayerDebug(

@@ -361,7 +361,6 @@ public partial class PlayerWindow : FluentWindow
             return;
         }
 
-        try { EngineStop(); } catch { }
         _currentBvid = first.Bvid;
         _isLocalPlayback = false;
         _isLive = false;
@@ -370,7 +369,7 @@ public partial class PlayerWindow : FluentWindow
         DiagnosticsState.Note($"开始播放 {first.Bvid}");
         SetBangumiPlaylist(null);
         ResetForNewMedia();
-        _ = LoadVideoAsync();
+        _ = LoadVideoAsync(stopExistingBeforePlay: true);
     }
 
     // ---------------------------------------------------------------- 取下一条

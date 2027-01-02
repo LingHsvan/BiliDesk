@@ -1364,4 +1364,32 @@ public class FlyleafPlaybackContractTests
         Assert.Contains("请修复后重启应用", lockedNull);
         Assert.DoesNotContain("后重试", lockedNull);
     }
+
+    [Fact]
+    public void PlayerWindow_HasNoSynchronousUiThreadEngineStopCalls()
+    {
+        var root = FindRepoRoot();
+        var windowsDir = Path.Combine(root, "BiliDesk", "Views", "Windows");
+        var hits = new System.Collections.Generic.List<string>();
+        foreach (var file in Directory.EnumerateFiles(windowsDir, "PlayerWindow*.cs", SearchOption.TopDirectoryOnly))
+        {
+            var fileName = Path.GetFileName(file);
+            var lines = File.ReadAllLines(file);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var trimmed = lines[i].TrimStart();
+                if (trimmed.StartsWith("//", StringComparison.Ordinal))
+                    continue;
+                int commentIdx = trimmed.IndexOf("//", StringComparison.Ordinal);
+                var code = commentIdx >= 0 ? trimmed[..commentIdx] : trimmed;
+                if (code.Contains("EngineStop(", StringComparison.Ordinal))
+                    hits.Add($"{fileName}:{i + 1}");
+            }
+        }
+
+        // EngineStop( 只允许出现在方法定义处 (PlayerWindow.Engine.cs) 与后台包装 StopPlayerAsync (PlayerWindow.Listen.cs)
+        Assert.Equal(2, hits.Count);
+        Assert.Contains(hits, h => h.StartsWith("PlayerWindow.Engine.cs:", StringComparison.Ordinal));
+        Assert.Contains(hits, h => h.StartsWith("PlayerWindow.Listen.cs:", StringComparison.Ordinal));
+    }
 }
