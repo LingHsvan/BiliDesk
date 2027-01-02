@@ -950,10 +950,14 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         bool demuxerOrDecoderEnded,
         int kickCount,
         bool resyncTried,
-        long elapsedSinceLastKickMs)
+        long elapsedSinceLastKickMs,
+        bool audioInitFailed = false)
     {
         if (!framesEmpty && isDeviceReady)
             return RouteAPrewarmWaitAction.Ready;
+
+        if (!framesEmpty && !isDeviceReady && audioInitFailed)
+            return RouteAPrewarmWaitAction.StopWaiting;
 
         if ((playerPlaying || wasPlaying)
             && (!audioDemuxerRunning || !audioDecoderRunning)
@@ -3248,7 +3252,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                                 ended,
                                 kickCount,
                                 resyncTried,
-                                nowMs - lastKickMs);
+                                nowMs - lastKickMs,
+                                audioInitFailed: _player.Audio.HasFailedInitialization);
 
                             if (waitAction is RouteAPrewarmWaitAction.Ready or RouteAPrewarmWaitAction.StopWaiting)
                                 break;
@@ -3313,7 +3318,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                                 $"ready={_player.Audio.IsDeviceReady} stream={_player.Audio.StreamIndexRealtime} " +
                                 $"enabled={_player.Audio.Enabled} demuxer={_player.AudioDemuxer.Status} " +
                                 $"decoder={_player.AudioDecoder.Status} frames={_player.AudioDecoder.Frames.Count} " +
-                                $"sampleFmt={_player.AudioDecoder.SampleFormat} sampleRate={_player.AudioDecoder.SampleRate} kicks={kickCount}");
+                                $"sampleFmt={_player.AudioDecoder.SampleFormat} sampleRate={_player.AudioDecoder.SampleRate} " +
+                                $"kicks={kickCount} lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
                         }
 
                         double commitVolume;
@@ -3368,6 +3374,14 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                         _player.ExternalAudioClock = null;
                         UpdateExternalStallWatchdog();
 
+                        if (!_player.Audio.IsDeviceReady)
+                        {
+                            _player.Audio.ClearInitializationFailureLatch();
+                            _player.Audio.EnsureInitializedFromDecoder();
+                            _player.Audio.Volume = (int)Math.Clamp(Math.Round(commitVolume), 0, 100);
+                            _player.Audio.Mute = commitMute;
+                        }
+
                         if (ShouldRecoverNativeAudioAfterCommit(
                                 _player.Audio.IsDeviceReady,
                                 _player.AudioDecoder.Frames.IsEmpty,
@@ -3380,6 +3394,8 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                                 _player.AudioDemuxer.Start();
                             if (!_player.AudioDecoder.Disposed && !_player.AudioDecoder.IsRunning)
                                 _player.AudioDecoder.Start();
+                            if (!_player.Audio.IsDeviceReady)
+                                _player.Audio.ClearInitializationFailureLatch();
                             _player.Audio.EnsureInitializedFromDecoder();
                             _player.Audio.Volume = (int)Math.Clamp(Math.Round(commitVolume), 0, 100);
                             _player.Audio.Mute = commitMute;
@@ -3393,7 +3409,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                                 _seekCoordinator.UserPaused))
                         {
                             SafeLog($"[audio-route] 切回路由 A 提交后启动有界恢复任务(ready={_player.Audio.IsDeviceReady}, frames={_player.AudioDecoder.Frames.Count}, screamer={screamerActive})");
-                            SchedulePostCommitRouteARecovery(version);
+                            SchedulePostCommitRouteARecovery(version, ticket.Version);
                         }
 
                         RefreshAudioTrackIds();
@@ -3424,17 +3440,19 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
             });
     }
 
-    private void SchedulePostCommitRouteARecovery(int loadVersion)
+    private void SchedulePostCommitRouteARecovery(int loadVersion, long switchVersion)
     {
         _ = Task.Run(async () =>
         {
             long startMs = Environment.TickCount64;
             long deadlineMs = startMs + 2_500L;
+            long lastInitRetryMs = startMs;
             bool extraResyncTried = false;
 
             while (!_disposed && Environment.TickCount64 < deadlineMs)
             {
-                if (loadVersion != Volatile.Read(ref _loadVersion))
+                if (loadVersion != Volatile.Read(ref _loadVersion)
+                    || switchVersion != Volatile.Read(ref _nativeAudioOwnerSwitchVersion))
                     return;
                 AudioRouteKind routeKind;
                 lock (_gate) routeKind = _activeRouteKind;
@@ -3445,8 +3463,16 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                     return;
                 }
 
+                long nowMs = Environment.TickCount64;
+                if (!_player.Audio.IsDeviceReady && nowMs - lastInitRetryMs >= 150L)
+                {
+                    lastInitRetryMs = nowMs;
+                    _player.Audio.ClearInitializationFailureLatch();
+                    _player.Audio.EnsureInitializedFromDecoder();
+                }
+
                 if (!extraResyncTried
-                    && Environment.TickCount64 - startMs >= 800L
+                    && nowMs - startMs >= 800L
                     && _player.AudioDecoder.Frames.IsEmpty
                     && !_player.AudioDecoder.OnVideoDemuxer
                     && !_player.AudioDemuxer.Disposed)
@@ -3479,13 +3505,16 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                 catch { return; }
             }
 
-            if (!_disposed && loadVersion == Volatile.Read(ref _loadVersion))
+            if (!_disposed
+                && loadVersion == Volatile.Read(ref _loadVersion)
+                && switchVersion == Volatile.Read(ref _nativeAudioOwnerSwitchVersion))
             {
                 SafeLog(
                     $"[audio-route] 切回路由 A 后置恢复超时: opened={_player.Audio.IsOpenedRealtime} " +
                     $"ready={_player.Audio.IsDeviceReady} demuxer={_player.AudioDemuxer.Status} " +
                     $"decoder={_player.AudioDecoder.Status} frames={_player.AudioDecoder.Frames.Count} " +
-                    $"sampleFmt={_player.AudioDecoder.SampleFormat} sampleRate={_player.AudioDecoder.SampleRate}");
+                    $"sampleFmt={_player.AudioDecoder.SampleFormat} sampleRate={_player.AudioDecoder.SampleRate} " +
+                    $"lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
             }
         });
     }
@@ -3603,6 +3632,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                     if (!CanHotSwitchExternalAudio(_disposed, _fileLoaded, _currentSource, _player.Status, _player.Video.IsOpened, newSource.AudioUrl))
                         return false;
 
+                    Volatile.Write(ref _nativeAudioOwnerSwitchVersion, ticket.Version);
                     int prevChannels = _player.Audio.Channels;
                     int prevSampleRate = _player.Audio.SampleRate;
                     var extAudio = BuildExternalAudioStream(newSource, options);
@@ -3614,14 +3644,40 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                         return false;
                     }
 
+                    bool initLatchCleared = false;
+                    if (_player.Status == Status.Playing)
+                    {
+                        long waitDeadlineMs = Environment.TickCount64 + 400L;
+                        while (IsSwitchStillValid(version, ticket, ct) && Environment.TickCount64 < waitDeadlineMs)
+                        {
+                            if (!_player.Audio.IsDeviceReady)
+                            {
+                                if (!initLatchCleared && _player.Audio.HasFailedInitialization)
+                                {
+                                    initLatchCleared = true;
+                                    _player.Audio.ClearInitializationFailureLatch();
+                                }
+                                _player.Audio.EnsureInitializedFromDecoder();
+                            }
+                            if (!_player.AudioDecoder.Frames.IsEmpty && _player.Audio.IsDeviceReady)
+                                break;
+                            Thread.Sleep(25);
+                        }
+                    }
+
                     _player.Audio.EnsureInitializedFromDecoder();
                     long liveTicks = Math.Max(0, _player.CurTime);
                     TrimStaleAudioFramesBeforeCommit(liveTicks, maxLagTicks: 2_000L * 10_000);
                     int curChannels = _player.Audio.Channels;
                     int curSampleRate = _player.Audio.SampleRate;
-                    if (!_player.Audio.IsDeviceReady || curChannels != prevChannels || curSampleRate != prevSampleRate)
+                    if (!_player.Audio.IsDeviceReady || _player.AudioDecoder.Frames.IsEmpty || curChannels != prevChannels || curSampleRate != prevSampleRate)
                     {
-                        SafeLog($"[audio-route] 路由 A 切轨音频状态: opened={_player.Audio.IsOpenedRealtime} ready={_player.Audio.IsDeviceReady} channels={curChannels} sampleRate={curSampleRate}");
+                        SafeLog(
+                            $"[audio-route] 路由 A 切轨音频状态: opened={_player.Audio.IsOpenedRealtime} " +
+                            $"ready={_player.Audio.IsDeviceReady} channels={curChannels} sampleRate={curSampleRate} " +
+                            $"demuxer={_player.AudioDemuxer.Status} decoder={_player.AudioDecoder.Status} " +
+                            $"frames={_player.AudioDecoder.Frames.Count} sampleFmt={_player.AudioDecoder.SampleFormat} " +
+                            $"lastInitErr={_player.Audio.LastInitializationError ?? "none"}");
                     }
                     var nativeTrackIds = CollectNativeAudioTrackIds();
 
@@ -3645,6 +3701,14 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
                     _player.Audio.Volume = (int)Math.Clamp(Math.Round(commitVolume), 0, 100);
                     _player.Audio.Mute = commitMute;
                     _player.EnsureNativeAudioStarted();
+                    if (ShouldRecoverNativeAudioAfterCommit(
+                            _player.Audio.IsDeviceReady,
+                            _player.AudioDecoder.Frames.IsEmpty,
+                            _player.Status,
+                            _seekCoordinator.UserPaused))
+                    {
+                        SchedulePostCommitRouteARecovery(version, ticket.Version);
+                    }
                     RefreshAudioTrackIds();
 
                     var (routeName, badge) = ResolveAudioRouteState(AudioRouteKind.NativeXAudio2, decision);

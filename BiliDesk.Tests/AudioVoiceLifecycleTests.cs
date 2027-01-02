@@ -418,4 +418,42 @@ public class AudioVoiceLifecycleTests
             lifecycle.EnsureInitializedFromDecoder(true, true, true, HiRes96kPcm, "dev-a", () => { }, _ => { }, (_, _) => fullRebuildCalls++));
         Assert.Equal(5, fullRebuildCalls);
     }
+
+    [Fact]
+    public void AudioDecoder_ResolveResyncTargetTicks_HandlesExplicitSeekAndStaleVideoStartTime()
+    {
+        const long noTs = long.MinValue;
+        const long cushion = FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.SeekResyncCushionTicks;
+        Assert.Equal(100L * 10_000, cushion);
+
+        // 1) 两者均为 AV_NOPTS_VALUE -> 返回 AV_NOPTS_VALUE
+        Assert.Equal(noTs, FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResolveResyncTargetTicks(noTs, noTs));
+
+        // 2) 显式音频 Seek 目标大于陈旧视频 StartTime（例如 60s -> 169.833s） -> 取 audioSeekTarget - 100ms
+        long staleVideoStart = 60_000L * 10_000;
+        long audioSeekTarget = 169_833L * 10_000;
+        Assert.Equal(
+            audioSeekTarget - cushion,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResolveResyncTargetTicks(staleVideoStart, audioSeekTarget));
+
+        // 3) 视频 StartTime 为 0 且音频切轨目标远大于 0
+        Assert.Equal(
+            audioSeekTarget - cushion,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResolveResyncTargetTicks(0, audioSeekTarget));
+
+        // 4) 接近 0 的显式音频 Seek 目标（50ms）-> 夹取至 0
+        Assert.Equal(
+            0L,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResolveResyncTargetTicks(noTs, 50L * 10_000));
+
+        // 5) 视频 StartTime 大于音频 Seek 目标 -> 取 videoStartTime
+        Assert.Equal(
+            200_000L * 10_000,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResolveResyncTargetTicks(200_000L * 10_000, 150_000L * 10_000));
+
+        // 6) 仅设置视频 StartTime -> 返回 videoStartTime
+        Assert.Equal(
+            staleVideoStart,
+            FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ResolveResyncTargetTicks(staleVideoStart, noTs));
+    }
 }

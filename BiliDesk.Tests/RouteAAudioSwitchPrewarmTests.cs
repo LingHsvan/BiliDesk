@@ -351,4 +351,34 @@ public class RouteAAudioSwitchPrewarmTests
             FlyleafPlayerEngine.ShouldRecoverNativeAudioAfterCommit(
                 isDeviceReady, framesEmpty, playerStatus, userPaused));
     }
+
+    [Fact]
+    public void EvaluateRouteAPrewarmWaitStep_StopsEarlyWhenFramesReadyButAudioInitLatchedFailed()
+    {
+        // 已有解码帧但 XAudio2 初始化锁存失败 -> 立即结束等待，避免空转 3s 阻塞切回提交
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.StopWaiting,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: false, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: true, audioDecoderRunning: true, demuxerOrDecoderEnded: false,
+                kickCount: 0, resyncTried: false, elapsedSinceLastKickMs: 0,
+                audioInitFailed: true));
+
+        // 尚无帧且设备未就绪（即使初始化已锁存失败）-> 仍需继续等待/拉起解码以凑齐帧
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.ContinueWait,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: true, audioDecoderRunning: true, demuxerOrDecoderEnded: false,
+                kickCount: 0, resyncTried: false, elapsedSinceLastKickMs: 0,
+                audioInitFailed: true));
+
+        Assert.Equal(
+            FlyleafPlayerEngine.RouteAPrewarmWaitAction.KickDemuxerAndDecoder,
+            FlyleafPlayerEngine.EvaluateRouteAPrewarmWaitStep(
+                framesEmpty: true, isDeviceReady: false, playerPlaying: true, wasPlaying: true,
+                audioDemuxerRunning: false, audioDecoderRunning: false, demuxerOrDecoderEnded: false,
+                kickCount: 0, resyncTried: false, elapsedSinceLastKickMs: 250,
+                audioInitFailed: true));
+    }
 }
