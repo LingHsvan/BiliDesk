@@ -923,9 +923,15 @@ public class WinRtDolbyPlaybackSyncTests
         Assert.True(coldOk);
         int firstPlayIdx = events.IndexOf("play:1");
         int playingWakeIdx = events.IndexOf("state:Playing@100");
+        int rawPauseIdx = events.IndexOf("raw-pause");
         int seekIdx = events.FindIndex(e => e.StartsWith("seek:", StringComparison.Ordinal));
         int secondPlayIdx = events.IndexOf("play:2");
-        Assert.True(firstPlayIdx >= 0 && playingWakeIdx > firstPlayIdx && seekIdx > playingWakeIdx && secondPlayIdx > seekIdx);
+        Assert.True(
+            firstPlayIdx >= 0
+            && playingWakeIdx > firstPlayIdx
+            && rawPauseIdx > playingWakeIdx
+            && seekIdx > rawPauseIdx
+            && secondPlayIdx > seekIdx);
 
         // 对照：热态（isColdStart=false）可直接先 Seek 后 Play
         var warmEvents = new System.Collections.Generic.List<string>();
@@ -1015,9 +1021,105 @@ public class WinRtDolbyPlaybackSyncTests
             cancellationToken: System.Threading.CancellationToken.None);
 
         Assert.True(ok);
-        // timeout=1500ms -> wakeWindowMs = clamp(1500/3, 250, 900) = 500ms
-        Assert.Equal(500L, seekAtMs);
+        // timeout=1500ms -> wakeWindowMs = clamp(1500/3, 250, 900) = 500ms，随后短暂 Pause 25ms 再 Seek
+        Assert.Equal(525L, seekAtMs);
         Assert.Contains(events, e => e.Contains("awakened=True", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void PrewarmSeekStallNudgeTracker_TracksFrozenInFlightSeek_WithCooldownCapAndReset()
+    {
+        var tracker = new WinRtDolbyAudioBackend.PrewarmSeekStallNudgeTracker();
+        long pos = TimeSpan.FromSeconds(140).Ticks;
+
+        // 非 seekInFlight 或非 Playing 不触发
+        Assert.False(tracker.ShouldNudge(false, true, MediaPlaybackState.Playing, pos, 0, out _));
+        Assert.False(tracker.ShouldNudge(true, true, MediaPlaybackState.Paused, pos, 600, out _));
+        Assert.False(tracker.ShouldNudge(true, false, MediaPlaybackState.Playing, pos, 1_200, out _));
+
+        // 首次进入冻结：500ms 前不触发，500ms 触发第 1 次
+        Assert.False(tracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos, 2_000, out _));
+        Assert.False(tracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos, 2_499, out _));
+        Assert.True(tracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos, 2_500, out var a1));
+        Assert.Equal(1, a1);
+
+        // 700ms 冷却内不触发，满 700ms 触发第 2 次
+        Assert.False(tracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos, 3_199, out _));
+        Assert.True(tracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos, 3_200, out var a2));
+        Assert.Equal(2, a2);
+
+        // 达上限 MaxNudges=2 后不再触发
+        Assert.False(tracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos, 5_000, out _));
+        Assert.Equal(WinRtDolbyAudioBackend.PrewarmSeekStallNudgeTracker.MaxNudges, tracker.NudgeCount);
+
+        // 位置推进（>=15ms）重置计时锚点
+        var moveTracker = new WinRtDolbyAudioBackend.PrewarmSeekStallNudgeTracker();
+        Assert.False(moveTracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos, 0, out _));
+        Assert.False(moveTracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos + TimeSpan.FromMilliseconds(20).Ticks, 450, out _));
+        Assert.False(moveTracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos + TimeSpan.FromMilliseconds(20).Ticks, 900, out _));
+        Assert.True(moveTracker.ShouldNudge(true, true, MediaPlaybackState.Playing, pos + TimeSpan.FromMilliseconds(20).Ticks, 950, out var movedAttempt));
+        Assert.Equal(1, movedAttempt);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WarmPlayColdStart_FrozenSeekInFlightInPlaying_PausePlayRefreshUnsticksAndSucceeds()
+    {
+        var events = new System.Collections.Generic.List<string>();
+        var state = MediaPlaybackState.Paused;
+        long posTicks = 0;
+        long nowMs = 0;
+        bool seekInFlight = false;
+        int rawPauseCount = 0;
+
+        bool ok = await WinRtDolbyAudioBackend.ExecuteColdStartWarmPlayAsync(
+            isColdStart: true,
+            targetSeconds: 244.566,
+            canSeekProvider: () => true,
+            readState: () => state,
+            readPositionTicks: () => posTicks,
+            readSeekInFlight: () => seekInFlight,
+            readDesiredPlaying: () => true,
+            shouldContinue: () => true,
+            play: () =>
+            {
+                events.Add($"play@{nowMs}");
+                state = MediaPlaybackState.Playing;
+            },
+            rawPlay: () =>
+            {
+                events.Add($"raw-play@{nowMs}");
+                state = MediaPlaybackState.Playing;
+            },
+            rawPause: () =>
+            {
+                rawPauseCount++;
+                events.Add($"raw-pause:{rawPauseCount}@{nowMs}");
+                state = MediaPlaybackState.Paused;
+                // 第 2 次 rawPause（即卡滞刷新）触发 Media Foundation 释放 SeekCompleted
+                if (rawPauseCount >= 2)
+                    seekInFlight = false;
+            },
+            seek: sec =>
+            {
+                events.Add($"seek:{sec:0.###}@{nowMs}");
+                posTicks = TimeSpan.FromSeconds(sec).Ticks;
+                seekInFlight = true;
+            },
+            nowMsProvider: () => nowMs,
+            delayAsync: (ms, _) =>
+            {
+                nowMs += ms;
+                if (!seekInFlight && state == MediaPlaybackState.Playing)
+                    posTicks += TimeSpan.FromMilliseconds(20).Ticks;
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            log: msg => events.Add("log:" + msg),
+            timeout: TimeSpan.FromMilliseconds(2000),
+            cancellationToken: System.Threading.CancellationToken.None);
+
+        Assert.True(ok);
+        Assert.True(rawPauseCount >= 2);
+        Assert.Contains(events, e => e.Contains("WinRT 预热 Seek 卡滞刷新(attempt=1/2", StringComparison.Ordinal));
     }
 
     [Fact]

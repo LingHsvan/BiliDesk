@@ -164,6 +164,66 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         }
     }
 
+    /// <summary>
+    /// 跟踪预热期间 <c>seekInFlight=true &amp;&amp; state=Playing</c> 且位置冻结的卡滞时长，
+    /// 触发有界 <c>Pause -> Play</c> 刷新以促发 Media Foundation 释放 <c>SeekCompleted</c>。
+    /// </summary>
+    internal struct PrewarmSeekStallNudgeTracker
+    {
+        public const long InitialDelayMs = 500;
+        public const long RepeatIntervalMs = 700;
+        public const int MaxNudges = 2;
+        public const long AdvanceEpsilonTicks = 15L * 10_000;
+
+        private bool _tracking;
+        private long _anchorPosTicks;
+        private long _frozenSinceMs;
+        private bool _hasNudged;
+        private long _lastNudgeMs;
+        private int _nudgeCount;
+
+        public readonly int NudgeCount => _nudgeCount;
+
+        public bool ShouldNudge(
+            bool isSeekInFlight,
+            bool desiredPlaying,
+            MediaPlaybackState state,
+            long positionTicks,
+            long nowMs,
+            out int attempt)
+        {
+            attempt = 0;
+            if (!isSeekInFlight || !desiredPlaying || state != MediaPlaybackState.Playing || positionTicks < 0)
+            {
+                _tracking = false;
+                return false;
+            }
+
+            if (_nudgeCount >= MaxNudges)
+                return false;
+
+            if (!_tracking || Math.Abs(positionTicks - _anchorPosTicks) >= AdvanceEpsilonTicks)
+            {
+                _tracking = true;
+                _anchorPosTicks = positionTicks;
+                _frozenSinceMs = nowMs;
+                return false;
+            }
+
+            if (nowMs - _frozenSinceMs < InitialDelayMs)
+                return false;
+
+            if (_hasNudged && nowMs - _lastNudgeMs < RepeatIntervalMs)
+                return false;
+
+            _nudgeCount++;
+            _hasNudged = true;
+            _lastNudgeMs = nowMs;
+            attempt = _nudgeCount;
+            return true;
+        }
+    }
+
     internal static double ComputePositionNudgeTargetSeconds(double currentSeconds, double fallbackTargetSeconds)
     {
         double baseSec = double.IsFinite(currentSeconds) && currentSeconds >= 0
@@ -347,6 +407,13 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 return false;
             }
 
+            // 管线唤醒后先短暂 Pause 再在 Paused 态执行目标 Seek，避免 Media Foundation 在 Playing 态下长期不派发 SeekCompleted
+            rawPause();
+            try { await delayAsync(25, cancellationToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return false; }
+            if (!shouldContinue() || cancellationToken.IsCancellationRequested)
+                return false;
+
             var postWakeState = readState();
             long postWakePosTicks = readPositionTicks();
             long postWakePosMs = postWakePosTicks >= 0 ? postWakePosTicks / 10_000L : -1;
@@ -372,6 +439,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
         var tracker = new PrewarmProgressTracker();
         var nudgeTracker = new PrewarmPausedNudgeTracker();
+        var seekStallTracker = new PrewarmSeekStallNudgeTracker();
         while (shouldContinue() && !cancellationToken.IsCancellationRequested)
         {
             var state = readState();
@@ -384,7 +452,19 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                 return true;
 
             long nowMs = nowMsProvider();
-            if (nudgeTracker.ShouldNudge(seekInFlight, readDesiredPlaying(), state, nowMs, out var nudgeAttempt, out var nudgeAction))
+            if (seekStallTracker.ShouldNudge(seekInFlight, readDesiredPlaying(), state, posTicks, nowMs, out var seekNudgeAttempt))
+            {
+                long curPosMs = posTicks >= 0 ? posTicks / 10_000L : -1;
+                log?.Invoke($"WinRT 预热 Seek 卡滞刷新(attempt={seekNudgeAttempt}/{PrewarmSeekStallNudgeTracker.MaxNudges}, coldStart={isColdStart}, state={state}, posMs={curPosMs}, targetMs={targetMs})");
+                rawPause();
+                try { await delayAsync(30, cancellationToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return false; }
+                if (!shouldContinue() || cancellationToken.IsCancellationRequested)
+                    return false;
+                if (readDesiredPlaying())
+                    rawPlay();
+            }
+            else if (nudgeTracker.ShouldNudge(seekInFlight, readDesiredPlaying(), state, nowMs, out var nudgeAttempt, out var nudgeAction))
             {
                 long curPosMs = posTicks >= 0 ? posTicks / 10_000L : -1;
                 double curSec = posTicks >= 0 ? posTicks / 10_000_000.0 : targetSeconds;
