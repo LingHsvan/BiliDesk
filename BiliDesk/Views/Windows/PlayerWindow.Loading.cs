@@ -2529,18 +2529,18 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>构造媒体源（保留 PlaybackCacheService 127.0.0.1 代理 URL 及原始 URL/音轨元数据）。</summary>
     private PlaybackRequest BuildMedia(string url, string? audioUrl, long startMs = 0, bool startSeekExact = false)
     {
+        var isListenAudio = _isListenMode &&
+                            string.Equals(url, _listenAudioUrl, StringComparison.Ordinal);
         var mediaUrl = url;
         var mediaAudio = audioUrl;
         if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
-            mediaUrl = TryRegisterPlayCacheUrl(url) ?? url;
+            mediaUrl = TryRegisterPlayCacheUrl(url, synthesizeMfra: isListenAudio) ?? url;
             if (!string.IsNullOrEmpty(audioUrl) &&
                 audioUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                 mediaAudio = TryRegisterPlayCacheUrl(audioUrl, synthesizeMfra: true) ?? audioUrl;
         }
 
-        var isListenAudio = _isListenMode &&
-                            string.Equals(url, _listenAudioUrl, StringComparison.Ordinal);
         _isReliableSeekSource = string.IsNullOrEmpty(audioUrl) && !isListenAudio;
 
         if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
