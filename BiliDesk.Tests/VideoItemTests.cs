@@ -67,9 +67,13 @@ public class VideoItemTests
     [Fact]
     public void FormatViewTime_更早显示几月几日几点几分()
     {
-        // 用"今天 - 3 天"而不是写死日期: 硬编码的某一天会在跨年后变成"去年", 断言就跟着挂
-        var t = DateTime.Today.AddDays(-3).AddHours(8).AddMinutes(7);
-        Assert.Equal($"{t.Month}月{t.Day}日 08:07", VideoItem.FormatViewTime(Ts(t)));
+        // "今天 - 3 天"在每年 1 月 1~3 日会落入上一年，期望格式需与 FormatViewTime 的跨年口径一致
+        var today = DateTime.Today;
+        var t = today.AddDays(-3).AddHours(8).AddMinutes(7);
+        var expected = t.Year == today.Year
+            ? $"{t.Month}月{t.Day}日 08:07"
+            : $"{t:yyyy-MM-dd} 08:07";
+        Assert.Equal(expected, VideoItem.FormatViewTime(Ts(t)));
     }
 
     [Fact]
