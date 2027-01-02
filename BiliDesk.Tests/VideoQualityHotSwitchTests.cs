@@ -324,4 +324,41 @@ public sealed class VideoQualityHotSwitchTests
         info.SwPixFmt = AVPixelFormat.None;
         Assert.True(Renderer.RequiresHWFramesReallocForSwPixFmt(info, AVPixelFormat.YUV420P));
     }
+
+    [Fact]
+    public void Interrupter_RedirectTo_ForwardsInterruptAndPreventsCycles()
+    {
+        var config = new FlyleafLib.Config.DemuxerConfig();
+        var host = new Demuxer(config, FlyleafLib.MediaType.Video, uniqueId: 1, useAVSPackets: true, synchronizeCollections: false)
+        {
+            allowReadInterrupts = true,
+        };
+        var staging1 = new Demuxer(config, FlyleafLib.MediaType.Video, uniqueId: 2, useAVSPackets: true, synchronizeCollections: false);
+        var staging2 = new Demuxer(config, FlyleafLib.MediaType.Video, uniqueId: 3, useAVSPackets: true, synchronizeCollections: false);
+
+        staging1.Interrupter.RedirectTo(host.Interrupter);
+        staging2.Interrupter.RedirectTo(staging1.Interrupter);
+        // 尝试反向成环以及自引用都应被忽略
+        host.Interrupter.RedirectTo(staging2.Interrupter);
+        host.Interrupter.RedirectTo(host.Interrupter);
+
+        Assert.Same(host.Interrupter, staging1.Interrupter.RedirectTarget);
+        Assert.Same(host.Interrupter, staging2.Interrupter.RedirectTarget);
+        Assert.Null(host.Interrupter.RedirectTarget);
+
+        // 重定向后转发至 host 的取消与中断状态（不依赖 Flyleaf Engine/Logger 静态初始化）
+        using var hostCts = new CancellationTokenSource();
+        host.Interrupter.OperationCancellation = hostCts.Token;
+        host.Interrupter.ReadRequest();
+        Assert.Equal(0, staging2.Interrupter.InvokeShouldInterrupt());
+
+        hostCts.Cancel();
+        Assert.Equal(1, staging2.Interrupter.InvokeShouldInterrupt());
+        Assert.Equal(1, staging1.Interrupter.InvokeShouldInterrupt());
+
+        // host 重置请求并清空取消令牌后应立即恢复非中断态
+        host.Interrupter.OperationCancellation = default;
+        host.Interrupter.ReadRequest();
+        Assert.Equal(0, staging1.Interrupter.InvokeShouldInterrupt());
+    }
 }
