@@ -42,6 +42,9 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     private uint _bufferFrames;
     private volatile bool _running;
     private volatile bool _paused;
+    private volatile bool _muted;
+    private volatile bool _volumeMuted;
+    private bool IsEffectivelyMuted => _muted || _volumeMuted;
     private int _disposedFlag;
     private bool _disposed => Volatile.Read(ref _disposedFlag) != 0;
     private int _backpressureWaiters;
@@ -63,6 +66,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     public Guid NegotiatedSubFormat => _negotiatedSubFormat;
     internal int QueuedBurstCount { get { lock (_queueGate) return _queue.Count; } }
     internal bool IsRunningForTest => _running;
+    internal bool IsMutedForTest => IsEffectivelyMuted;
     internal bool IsDisposedForTest => _disposed;
     internal int BackpressureWaiterCountForTest => Volatile.Read(ref _backpressureWaiters);
     internal int StateGateWaiterCountForTest => Volatile.Read(ref _stateGateWaiters);
@@ -98,6 +102,8 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         _bufferFrames = Iec61937Eac3Packetizer.FrameSizeBytes / WaveFormatExtensibleIec61937.DefaultBlockAlign;
         Interlocked.Exchange(ref _faultSignaled, 0);
         _paused = false;
+        _muted = false;
+        _volumeMuted = false;
         Volatile.Write(ref _disposedFlag, 0);
         _running = true;
     }
@@ -820,7 +826,10 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             }
 
             int copy = Math.Min(bytesToWrite - written, burst.Length - offset);
-            Marshal.Copy(burst, offset, dstPtr + written, copy);
+            if (IsEffectivelyMuted)
+                FillSilence(dstPtr + written, copy);
+            else
+                Marshal.Copy(burst, offset, dstPtr + written, copy);
             _pendingOffset = offset + copy;
             written += copy;
         }
@@ -941,9 +950,14 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
     }
 
-    // 源码直通模式不可在 PCM 域缩放音量，交给外接功放/回音壁控制
-    public void SetVolume(double volume) { }
-    public void SetMute(bool mute) { }
+    // 源码直通模式不可在 PCM 域缩放非零音量，交给外接功放/回音壁控制；
+    // 但显式静音或音量 <= 0 时输出静音 burst 并照常消费队列与推进时钟，绝不调用 Pause()。
+    public void SetVolume(double volume)
+    {
+        if (!double.IsFinite(volume)) return;
+        _volumeMuted = volume <= 0.0;
+    }
+    public void SetMute(bool mute) => _muted = mute;
     public void SetPlaybackRate(double rate)
     {
         // WASAPI 独占直通时钟由硬件载波 1.0x 驱动，忽略非 1.0 倍速以免主时钟与实际音频漂移

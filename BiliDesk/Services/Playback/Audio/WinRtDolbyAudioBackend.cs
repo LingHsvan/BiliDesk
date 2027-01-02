@@ -652,8 +652,14 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         internal const long SeekSupersededMatchToleranceTicks = 1_000L * 10_000; // 1s
         internal const long StablePlayingResetTicks = 1_000L * 10_000;      // 1s
 
+        internal readonly record struct SeekTimeoutExpiryResult(
+            bool Expired,
+            bool NotifyClockSeekCompleted,
+            bool ShouldResumePlay);
+
         private readonly object _gate = new();
         private readonly Func<long> _qpcTicksProvider;
+        private readonly Action<SeekTimeoutExpiryResult>? _onSeekExpired;
 
         private bool _desiredPlaying;
         private bool _deferredPlayPending;
@@ -673,9 +679,12 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         private bool _hasEnteredPlaying;
         private bool _disposed;
 
-        public PlaybackStateMachine(Func<long>? qpcTicksProvider = null)
+        public PlaybackStateMachine(
+            Func<long>? qpcTicksProvider = null,
+            Action<SeekTimeoutExpiryResult>? onSeekExpired = null)
         {
             _qpcTicksProvider = qpcTicksProvider ?? DefaultQpcTicks;
+            _onSeekExpired = onSeekExpired;
         }
 
         public bool DesiredPlaying
@@ -711,7 +720,48 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
         public bool SeekInFlight
         {
-            get { lock (_gate) return _seekInFlight; }
+            get
+            {
+                long now = _qpcTicksProvider();
+                SeekTimeoutExpiryResult expired;
+                bool inFlight;
+                lock (_gate)
+                {
+                    expired = ExpireSeekIfTimedOutLocked(now);
+                    inFlight = _seekInFlight;
+                }
+                if (expired.Expired)
+                    _onSeekExpired?.Invoke(expired);
+                return inFlight;
+            }
+        }
+
+        /// <summary>幂等检查并清理已超过 4s 上限的在途 Seek 状态（锁外通知时钟与补发 Play）。</summary>
+        public SeekTimeoutExpiryResult TryExpireSeekTimeout()
+        {
+            long now = _qpcTicksProvider();
+            SeekTimeoutExpiryResult expired;
+            lock (_gate)
+                expired = ExpireSeekIfTimedOutLocked(now);
+            if (expired.Expired)
+                _onSeekExpired?.Invoke(expired);
+            return expired;
+        }
+
+        private SeekTimeoutExpiryResult ExpireSeekIfTimedOutLocked(long now)
+        {
+            if (_disposed || !_seekInFlight || now < _seekDeadlineQpcTicks)
+                return default;
+
+            bool shouldResumePlay = _desiredPlaying && !_prewarmInternalPauseActive;
+            _seekInFlight = false;
+            _activeSeekGeneration = 0;
+            _supersededSeekCount = 0;
+            _deferredPlayPending = false;
+            _activeSeekTargetTicks = null;
+            _pendingSeekTargetTicks = null;
+            _seekDeadlineQpcTicks = 0;
+            return new SeekTimeoutExpiryResult(Expired: true, NotifyClockSeekCompleted: true, ShouldResumePlay: shouldResumePlay);
         }
 
         public int PlayRetryCount
@@ -765,6 +815,9 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
 
         public bool RequestPlay(out bool isSeeking)
         {
+            long now = _qpcTicksProvider();
+            SeekTimeoutExpiryResult expired;
+            bool accepted;
             lock (_gate)
             {
                 if (_disposed)
@@ -772,14 +825,18 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
                     isSeeking = false;
                     return false;
                 }
+                expired = ExpireSeekIfTimedOutLocked(now);
                 _desiredPlaying = true;
                 _playRetryCount = 0;
                 _retryExhaustedLogged = false;
                 _hasPlayRetryQpc = false;
                 isSeeking = _seekInFlight;
                 _deferredPlayPending = _seekInFlight;
-                return true;
+                accepted = true;
             }
+            if (expired.Expired)
+                _onSeekExpired?.Invoke(expired with { ShouldResumePlay = false });
+            return accepted;
         }
 
         public bool RequestPause()
@@ -1069,7 +1126,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
     private readonly MediaPlayer _player;
     private readonly WinRtAudioClock _clock;
     private readonly Action<string>? _log;
-    private readonly PlaybackStateMachine _state = new();
+    private readonly PlaybackStateMachine _state;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly object _diagGate = new();
     private readonly Dictionary<string, (string Signature, long TickMs)> _diagHistory = new(StringComparer.Ordinal);
@@ -1124,12 +1181,30 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
             Volume = 1.0,
             IsMuted = false,
         };
+        _clock = new WinRtAudioClock(new MediaPlaybackSessionProvider(_player.PlaybackSession));
+        _state = new PlaybackStateMachine(onSeekExpired: HandleSeekTimeoutExpired);
         _player.MediaFailed += OnMediaFailed;
         _player.PlaybackSession.SeekCompleted += OnSeekCompleted;
         _player.PlaybackSession.PlaybackStateChanged += OnPlaybackStateChanged;
         _player.PlaybackSession.BufferingStarted += OnBufferingStarted;
         _player.PlaybackSession.BufferingEnded += OnBufferingEnded;
-        _clock = new WinRtAudioClock(new MediaPlaybackSessionProvider(_player.PlaybackSession));
+    }
+
+    private void HandleSeekTimeoutExpired(PlaybackStateMachine.SeekTimeoutExpiryResult expiry)
+    {
+        if (expiry.NotifyClockSeekCompleted)
+            _clock.NotifySeekCompleted();
+        LogDiag(
+            "seek-timeout-expired",
+            $"{expiry.ShouldResumePlay}:{IsDisposed}",
+            $"WinRT 在途 Seek 超过 {PlaybackStateMachine.SeekInFlightTimeoutTicks / 10_000}ms 自动过期清理(resumePlay={expiry.ShouldResumePlay})",
+            minIntervalMs: 100);
+        if (expiry.ShouldResumePlay && !IsDisposed)
+        {
+            DispatchDeferredPlayAsync(
+                canResume: () => !IsDisposed && _state.DesiredPlaying && !_state.SeekInFlight,
+                playAction: () => _player.Play());
+        }
     }
 
     public async Task<bool> StartAsync(AudioRouteRequest request, CancellationToken cancellationToken = default)
@@ -1773,6 +1848,7 @@ public sealed class WinRtDolbyAudioBackend : IAudioSinkBackend
         }
         catch (TimeoutException)
         {
+            _state.TryExpireSeekTimeout();
             return false;
         }
         catch (OperationCanceledException)

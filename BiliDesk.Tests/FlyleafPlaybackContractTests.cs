@@ -1254,4 +1254,114 @@ public class FlyleafPlaybackContractTests
             expected,
             FlyleafLib.MediaFramework.MediaDecoder.AudioDecoder.ShouldRaiseRawPacketEndOfStream(status, hasRawPacketTap));
     }
+
+    [Fact]
+    public void ApplyLoadOptions_CapsOpenTimeoutToReasonableUpperBound()
+    {
+        var source = PlaybackMediaSource.VodDash(
+            "http://127.0.0.1:8888/v",
+            "http://127.0.0.1:8888/a",
+            "https://cdn.example/v.m4s",
+            "https://cdn.example/a.m4s");
+        var options = new PlaybackLoadOptions();
+
+        static FlyleafLib.Config CreateHeadlessConfig() => (FlyleafLib.Config)Activator.CreateInstance(
+            typeof(FlyleafLib.Config),
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+            null,
+            [true],
+            null)!;
+
+        // 默认 5 分钟必须钳位至 MaxOpenTimeoutTicks (15s)
+        var defaultConfig = CreateHeadlessConfig();
+        Assert.True(defaultConfig.Demuxer.OpenTimeout > FlyleafOptionsBuilder.MaxOpenTimeoutTicks);
+        FlyleafOptionsBuilder.ApplyLoadOptions(defaultConfig, source, options);
+        Assert.Equal(FlyleafOptionsBuilder.MaxOpenTimeoutTicks, defaultConfig.Demuxer.OpenTimeout);
+
+        // 0 或负值也修正为上限
+        var zeroConfig = CreateHeadlessConfig();
+        zeroConfig.Demuxer.OpenTimeout = 0;
+        FlyleafOptionsBuilder.ApplyLoadOptions(zeroConfig, source, options);
+        Assert.Equal(FlyleafOptionsBuilder.MaxOpenTimeoutTicks, zeroConfig.Demuxer.OpenTimeout);
+
+        // 小于上限的显式值保留
+        var customTimeout = TimeSpan.FromSeconds(8).Ticks;
+        var smallConfig = CreateHeadlessConfig();
+        smallConfig.Demuxer.OpenTimeout = customTimeout;
+        FlyleafOptionsBuilder.ApplyLoadOptions(smallConfig, source, options);
+        Assert.Equal(customTimeout, smallConfig.Demuxer.OpenTimeout);
+    }
+
+    [Fact]
+    public void StopLockWaitBudget_StaysWellBelowPlayerStopGuardTimeout()
+    {
+        var totalBudget = FlyleafPlayerEngine.StopNativeAudioPrepDrainTimeout + FlyleafPlayerEngine.StopRouteGateWaitTimeout;
+        Assert.Equal(TimeSpan.FromMilliseconds(500), FlyleafPlayerEngine.StopNativeAudioPrepDrainTimeout);
+        Assert.Equal(TimeSpan.FromMilliseconds(2_000), FlyleafPlayerEngine.StopRouteGateWaitTimeout);
+        Assert.True(totalBudget < TimeSpan.FromMilliseconds(PlayerStopGuard.DefaultTimeoutMs));
+    }
+
+    [Theory]
+    [InlineData(false, true, false, true, nameof(FlyleafPlayerEngine.ProbePhaseCRestoreOutcome.EmitError))]
+    [InlineData(false, false, false, true, nameof(FlyleafPlayerEngine.ProbePhaseCRestoreOutcome.EmitError))]
+    [InlineData(false, true, false, false, nameof(FlyleafPlayerEngine.ProbePhaseCRestoreOutcome.KeepPaused))]
+    [InlineData(true, true, false, true, nameof(FlyleafPlayerEngine.ProbePhaseCRestoreOutcome.ResumePlayback))]
+    [InlineData(true, false, false, true, nameof(FlyleafPlayerEngine.ProbePhaseCRestoreOutcome.KeepPaused))]
+    [InlineData(true, true, true, true, nameof(FlyleafPlayerEngine.ProbePhaseCRestoreOutcome.KeepPaused))]
+    [InlineData(true, true, false, false, nameof(FlyleafPlayerEngine.ProbePhaseCRestoreOutcome.KeepPaused))]
+    public void ResolveProbePhaseCRestoreOutcome_EmitsErrorInsteadOfSilentPlayWhenRestoreFailed(
+        bool openedRestore,
+        bool wasPlaying,
+        bool userPaused,
+        bool canRollbackStillValid,
+        string expected)
+    {
+        Assert.Equal(
+            expected,
+            FlyleafPlayerEngine.ResolveProbePhaseCRestoreOutcome(
+                openedRestore,
+                wasPlaying,
+                userPaused,
+                canRollbackStillValid).ToString());
+    }
+
+    [Theory]
+    [InlineData(false, false, false, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, true, true, true)]
+    public void ShouldCommitRouteBHotDowngrade_RejectsFailedOrTimedOutColdPrime(
+        bool startSucceeded,
+        bool needsColdPrime,
+        bool primeSucceeded,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            FlyleafPlayerEngine.ShouldCommitRouteBHotDowngrade(startSucceeded, needsColdPrime, primeSucceeded));
+    }
+
+    [Fact]
+    public void FormatEngineInitFailureMessage_DistinguishesRetryablePrecheckFromLockedEngineStartFailure()
+    {
+        var ffmpegEx = new FileNotFoundException("Loading FFmpeg libraries 'C:\\app\\FFmpeg\\win-x64' failed: missing avcodec*.dll");
+        var retryableFfmpeg = FlyleafBootstrap.FormatEngineInitFailureMessage(ffmpegEx, null, isStartLocked: false);
+        Assert.Contains("后重试", retryableFfmpeg);
+        Assert.DoesNotContain("重启应用", retryableFfmpeg);
+
+        var lockedFfmpeg = FlyleafBootstrap.FormatEngineInitFailureMessage(ffmpegEx, null, isStartLocked: true);
+        Assert.Equal(FlyleafBootstrap.FFmpegLoadLockedErrorMessage, lockedFfmpeg);
+        Assert.Contains("请修复后重启应用", lockedFfmpeg);
+        Assert.DoesNotContain("后重试", lockedFfmpeg);
+
+        var lockedGeneric = FlyleafBootstrap.FormatEngineInitFailureMessage(new InvalidOperationException("engine boom"), null, isStartLocked: true);
+        Assert.Contains("engine boom", lockedGeneric);
+        Assert.Contains("请修复后重启应用", lockedGeneric);
+        Assert.DoesNotContain("后重试", lockedGeneric);
+
+        var lockedNull = FlyleafBootstrap.FormatEngineInitFailureMessage(null, null, isStartLocked: true);
+        Assert.Contains("请修复后重启应用", lockedNull);
+        Assert.DoesNotContain("后重试", lockedNull);
+    }
 }

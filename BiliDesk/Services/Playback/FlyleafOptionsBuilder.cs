@@ -21,6 +21,8 @@ public static class FlyleafOptionsBuilder
     public const string VodAnalyzeDuration = "1000000";
     public const string LiveProbeSize = "5242880";
     public const string LiveAnalyzeDuration = "5000000";
+    /// <summary>单次媒体打开（含探测流信息）超时上限（15s，100ns ticks），避免慢 CDN 长时间阻塞切流。</summary>
+    public const long MaxOpenTimeoutTicks = 15L * 1000 * 10_000;
 
     /// <summary>把字符串日志级别归一化为规范值（no / warn / info / v）。</summary>
     public static string NormalizeLogLevel(string? level)
@@ -115,6 +117,8 @@ public static class FlyleafOptionsBuilder
         config.Demuxer.MaxAudioPackets = 0;
         if (config.Demuxer.IOStreamBufferSize < 0x200000)
             config.Demuxer.IOStreamBufferSize = 0x200000;
+        if (config.Demuxer.OpenTimeout <= 0 || config.Demuxer.OpenTimeout > MaxOpenTimeoutTicks)
+            config.Demuxer.OpenTimeout = MaxOpenTimeoutTicks;
 
         // 由 FlyleafPlayerEngine 显式控制 Play() 时序（方便挂接外部音轨/起始定位）
         config.Playback.AutoPlay = false;

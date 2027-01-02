@@ -19,6 +19,8 @@ public static class FlyleafBootstrap
     public const string DefaultEngineInitErrorMessage = "播放器初始化失败";
     public const string FFmpegMissingErrorMessage =
         "播放器初始化失败：未找到或无法加载 FFmpeg 动态库，请将匹配的 x64 FFmpeg DLL 放入程序目录的 FFmpeg\\win-x64 文件夹后重试";
+    public const string FFmpegLoadLockedErrorMessage =
+        "播放器初始化失败：无法加载 FFmpeg 动态库，请将匹配的 x64 FFmpeg DLL 放入程序目录的 FFmpeg\\win-x64 文件夹；请修复后重启应用";
 
     private const int MaxErrorDetailLength = 200;
     private const string EngineInitPrefix = "Flyleaf 引擎初始化失败：";
@@ -107,17 +109,30 @@ public static class FlyleafBootstrap
     }
 
     public static string FormatEngineInitFailureMessage(Exception? ex)
-        => FormatEngineInitFailureMessage(ex, LastError);
+    {
+        Exception? bootstrapLastError;
+        bool isStartLocked;
+        lock (Gate)
+        {
+            bootstrapLastError = _lastError;
+            isStartLocked = _started && !Engine.IsLoaded && _lastError != null;
+        }
+        return FormatEngineInitFailureMessage(ex, bootstrapLastError, isStartLocked);
+    }
 
-    internal static string FormatEngineInitFailureMessage(Exception? ex, Exception? bootstrapLastError)
+    internal static string FormatEngineInitFailureMessage(
+        Exception? ex,
+        Exception? bootstrapLastError,
+        bool isStartLocked = false)
     {
         if (IsFFmpegLoadFailure(ex) || IsFFmpegLoadFailure(bootstrapLastError))
-            return FFmpegMissingErrorMessage;
+            return isStartLocked ? FFmpegLoadLockedErrorMessage : FFmpegMissingErrorMessage;
 
         var detail = ExtractConciseErrorDetail(ex) ?? ExtractConciseErrorDetail(bootstrapLastError);
-        return string.IsNullOrEmpty(detail)
+        var message = string.IsNullOrEmpty(detail)
             ? DefaultEngineInitErrorMessage
             : $"{DefaultEngineInitErrorMessage}：{detail}";
+        return isStartLocked ? $"{message}，请修复后重启应用" : message;
     }
 
     internal static bool IsFFmpegLoadFailure(Exception? error, int depth = 0)

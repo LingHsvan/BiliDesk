@@ -964,4 +964,94 @@ public class WasapiExclusiveDolbyBackendTests
         Assert.Empty(errors);
         Assert.True(backend.UnderrunSilenceRemainderForTest >= 0);
     }
+
+    private sealed class StopSpyAudioClient : IAudioClient
+    {
+        public int StopCalls;
+        public int Initialize(int shareMode, uint streamFlags, long hnsBufferDuration, long hnsPeriodicity, IntPtr pFormat, IntPtr audioSessionGuid) => 0;
+        public int GetBufferSize(out uint pNumBufferFrames) { pNumBufferFrames = 6144; return 0; }
+        public int GetStreamLatency(out long phnsLatency) { phnsLatency = 0; return 0; }
+        public int GetCurrentPadding(out uint pNumPaddingFrames) { pNumPaddingFrames = 0; return 0; }
+        public int IsFormatSupported(int shareMode, IntPtr pFormat, out IntPtr ppClosestMatch) { ppClosestMatch = IntPtr.Zero; return 0; }
+        public int GetMixFormat(out IntPtr ppDeviceFormat) { ppDeviceFormat = IntPtr.Zero; return 0; }
+        public int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod) { phnsDefaultDevicePeriod = 0; phnsMinimumDevicePeriod = 0; return 0; }
+        public int Start() => 0;
+        public int Stop() { Interlocked.Increment(ref StopCalls); return 0; }
+        public int Reset() => 0;
+        public int SetEventHandle(IntPtr eventHandle) => 0;
+        public int GetService(ref Guid riid, out object ppv) { ppv = null!; return unchecked((int)0x80004002); }
+    }
+
+    [Fact]
+    public void MuteAndZeroVolume_OutputSilenceWhileConsumingBurstsAndAdvancingClockWithoutPause()
+    {
+        var clockSource = new FakeWasapiClockSource { PositionBytes = 0 };
+        var clock = new WasapiExclusiveAudioClock(clockSource, () => 0, deferHwOrigin: true) { IsActive = true };
+        var ac = new StopSpyAudioClient();
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock, ac);
+
+        for (ushort i = 0; i < 6; i++)
+        {
+            var pkt = MakeEac3SingleBurstPacket(i, ptsTicks: i * 320_000L);
+            Assert.True(backend.OnRawAudioPacket(in pkt));
+        }
+        // E-AC-3 bsid > 10 保留 1 组边界缓存，队列内已有 5 个 burst (seq 0..4)
+        Assert.Equal(5, backend.QueuedBurstCount);
+        Assert.Equal(0L, clock.GetPositionTicks());
+
+        var outBuf = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
+
+        // 1) SetMute(true)：输出全零静音，照常出队消费 burst，时钟持续推进且不调用 Pause/Stop
+        backend.SetMute(true);
+        Assert.True(backend.IsMutedForTest);
+        backend.RenderIntoBufferForTest(outBuf);
+        clockSource.PositionBytes += (ulong)outBuf.Length;
+        Assert.All(outBuf, b => Assert.Equal(0, b));
+        Assert.Equal(4, backend.QueuedBurstCount);
+        Assert.Equal(320_000L, clock.GetPositionTicks());
+        Assert.Equal(0, ac.StopCalls);
+
+        // 2) 显式静音期间调用非零 SetVolume(80) 不解除静音
+        backend.SetVolume(80);
+        Assert.True(backend.IsMutedForTest);
+        backend.RenderIntoBufferForTest(outBuf);
+        clockSource.PositionBytes += (ulong)outBuf.Length;
+        Assert.All(outBuf, b => Assert.Equal(0, b));
+        Assert.Equal(3, backend.QueuedBurstCount);
+        Assert.Equal(640_000L, clock.GetPositionTicks());
+
+        // 3) 解除静音后恢复原样未缩放输出 (seq=2)
+        backend.SetMute(false);
+        Assert.False(backend.IsMutedForTest);
+        backend.RenderIntoBufferForTest(outBuf);
+        clockSource.PositionBytes += (ulong)outBuf.Length;
+        Assert.Equal((ushort)2, ReadBurstSeq(outBuf));
+        Assert.Equal(2, backend.QueuedBurstCount);
+        Assert.Equal(960_000L, clock.GetPositionTicks());
+
+        // 4) SetVolume(0) / SetVolume(-5) 启用静音并照常消费 (seq=3)
+        backend.SetVolume(0);
+        Assert.True(backend.IsMutedForTest);
+        backend.RenderIntoBufferForTest(outBuf);
+        clockSource.PositionBytes += (ulong)outBuf.Length;
+        Assert.All(outBuf, b => Assert.Equal(0, b));
+        Assert.Equal(1, backend.QueuedBurstCount);
+
+        // 5) 同时置位 _mute 与 _volumeMuted：仅解除其一仍保持静音
+        backend.SetMute(true);
+        backend.SetVolume(-5);
+        backend.SetVolume(50);
+        Assert.True(backend.IsMutedForTest);
+        backend.SetMute(false);
+        Assert.False(backend.IsMutedForTest);
+
+        // 两者均解除后恢复原样输出 (seq=4)
+        backend.RenderIntoBufferForTest(outBuf);
+        clockSource.PositionBytes += (ulong)outBuf.Length;
+        Assert.Equal((ushort)4, ReadBurstSeq(outBuf));
+        Assert.Equal(0, backend.QueuedBurstCount);
+        Assert.Equal(0, ac.StopCalls);
+        Assert.Equal(1_600_000L, clock.GetPositionTicks());
+    }
 }

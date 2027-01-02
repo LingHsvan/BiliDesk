@@ -443,4 +443,114 @@ public class HttpRangeRandomAccessStreamTests
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             stream.ReadAsync(buf2, 256, InputStreamOptions.None).AsTask());
     }
+
+    private sealed class PartialFailingStream(byte[] prefix, Exception failure) : System.IO.Stream
+    {
+        private bool _sentPrefix;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+            => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_sentPrefix)
+            {
+                _sentPrefix = true;
+                int len = Math.Min(prefix.Length, buffer.Length);
+                prefix.AsSpan(0, len).CopyTo(buffer.Span);
+                return ValueTask.FromResult(len);
+            }
+            return ValueTask.FromException<int>(failure);
+        }
+        public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class PartialFailingContent(byte[] prefix, Exception failure) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(System.IO.Stream stream, TransportContext? context)
+            => throw new NotSupportedException();
+        protected override Task<System.IO.Stream> CreateContentReadStreamAsync()
+            => Task.FromResult<System.IO.Stream>(new PartialFailingStream(prefix, failure));
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 4096;
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task FetchChunkAsync_PartialReadFailureOrCancel_DoesNotCorruptExistingCache()
+    {
+        var payload = MakePayload(20_000);
+        int zeroOffsetRequests = 0;
+        bool failWithCancel = false;
+        var handler = new CustomResponseHandler((req, _) =>
+        {
+            long from = req.Headers.Range?.Ranges.FirstOrDefault()?.From ?? 0;
+            if (from == 0)
+            {
+                zeroOffsetRequests++;
+                var ok = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(payload[..4096]),
+                };
+                ok.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, 4095, payload.Length);
+                ok.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+                return Task.FromResult(ok);
+            }
+
+            // 故意写入与原区间完全不同的字节后在中途抛 IOException / OperationCanceledException
+            var dirtyPrefix = Enumerable.Repeat((byte)0xEE, 512).ToArray();
+            Exception ex = failWithCancel
+                ? new OperationCanceledException("simulated mid-stream cancel")
+                : new System.IO.IOException("simulated mid-stream io error");
+            var failing = new HttpResponseMessage(HttpStatusCode.PartialContent)
+            {
+                Content = new PartialFailingContent(dirtyPrefix, ex),
+            };
+            failing.Content.Headers.ContentRange = new ContentRangeHeaderValue(from, from + 4095, payload.Length);
+            failing.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+            return Task.FromResult(failing);
+        });
+
+        using var stream = await HttpRangeRandomAccessStream.OpenAsync(
+            new Uri("https://cdn.example/dolby.m4s"),
+            "https://www.bilibili.com/",
+            "TestAgent/1.0",
+            chunkSize: 4096,
+            handler: handler);
+        Assert.Equal(1, zeroOffsetRequests);
+
+        // 1) 中途 IOException：回读旧区间 [0..1024) 必须命中完整未污染缓存，无二次回源
+        stream.Seek(8192);
+        var bufFail = new Windows.Storage.Streams.Buffer(1024);
+        await Assert.ThrowsAsync<System.IO.IOException>(() =>
+            stream.ReadAsync(bufFail, 1024, InputStreamOptions.None).AsTask());
+
+        stream.Seek(0);
+        var bufCheck1 = new Windows.Storage.Streams.Buffer(1024);
+        var res1 = await stream.ReadAsync(bufCheck1, 1024, InputStreamOptions.None).AsTask();
+        Assert.Equal(1024u, res1.Length);
+        Assert.Equal(payload.AsSpan(0, 1024).ToArray(), res1.ToArray());
+        Assert.Equal(1, zeroOffsetRequests);
+
+        // 2) 中途取消：回读旧区间 [0..1024) 仍须完整无损，无二次回源
+        failWithCancel = true;
+        stream.Seek(8192);
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            stream.ReadAsync(bufFail, 1024, InputStreamOptions.None).AsTask());
+
+        stream.Seek(0);
+        var bufCheck2 = new Windows.Storage.Streams.Buffer(1024);
+        var res2 = await stream.ReadAsync(bufCheck2, 1024, InputStreamOptions.None).AsTask();
+        Assert.Equal(1024u, res2.Length);
+        Assert.Equal(payload.AsSpan(0, 1024).ToArray(), res2.ToArray());
+        Assert.Equal(1, zeroOffsetRequests);
+    }
 }

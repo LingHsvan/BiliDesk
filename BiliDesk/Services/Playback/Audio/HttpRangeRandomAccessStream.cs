@@ -377,19 +377,19 @@ public sealed class HttpRangeRandomAccessStream : IRandomAccessStreamWithContent
         }
 
         int expected = checked((int)(to - from + 1));
-        if (_cacheBuffer.Length < expected)
-            _cacheBuffer = new byte[expected];
+        var nextBuffer = new byte[expected];
 
         int readTotal = 0;
         using var body = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         while (readTotal < expected)
         {
-            int n = await body.ReadAsync(_cacheBuffer.AsMemory(readTotal, expected - readTotal), cancellationToken)
+            int n = await body.ReadAsync(nextBuffer.AsMemory(readTotal, expected - readTotal), cancellationToken)
                 .ConfigureAwait(false);
             if (n <= 0) break;
             readTotal += n;
         }
 
+        _cacheBuffer = nextBuffer;
         _cacheStart = start;
         _cacheLength = readTotal;
     }

@@ -1618,4 +1618,71 @@ public class WinRtDolbyPlaybackSyncTests
         Assert.Equal("音轨重建中…", BiliDesk.Views.PlayerWindow.FormatEffectiveAudioRouteStatus("", true, false, 0));
         Assert.Equal("XAudio2", BiliDesk.Views.PlayerWindow.FormatEffectiveAudioRouteStatus("XAudio2", false, false, 0));
     }
+
+    [Fact]
+    public void LostSeekCompleted_WithoutNewSeek_AutoExpiresAfter4Seconds_NotifiesClockAndResumesPlay()
+    {
+        long qpc = 0;
+        var provider = new FakeWinRtProvider { Position = TimeSpan.FromSeconds(10), IsPlaying = false };
+        var clock = new WinRtAudioClock(provider, () => qpc) { IsActive = true };
+        int expiryCount = 0;
+        int resumeCount = 0;
+
+        var sm = new WinRtDolbyAudioBackend.PlaybackStateMachine(
+            () => qpc,
+            expiry =>
+            {
+                expiryCount++;
+                if (expiry.NotifyClockSeekCompleted)
+                    clock.NotifySeekCompleted();
+                if (expiry.ShouldResumePlay)
+                    resumeCount++;
+            });
+
+        // 1) 发起 Seek 并请求播放（此时被暂缓）
+        long targetTicks = TimeSpan.FromSeconds(60).Ticks;
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(targetTicks));
+        clock.NotifySeek(targetTicks);
+        Assert.True(sm.RequestPlay(out bool isSeeking));
+        Assert.True(isSeeking);
+        Assert.Equal(targetTicks, clock.GetPositionTicks());
+
+        // 2) 未满 4s：保持 SeekInFlight，不触发过期
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks - 1;
+        Assert.True(sm.SeekInFlight);
+        Assert.False(sm.TryExpireSeekTimeout().Expired);
+        Assert.Equal(0, expiryCount);
+        Assert.Equal(0, resumeCount);
+
+        // 3) 达到 4s 且无新 Seek：读取 SeekInFlight 自动过期、通知时钟解除屏蔽并补发一次 Play
+        qpc += 1;
+        provider.Position = TimeSpan.FromSeconds(60);
+        Assert.False(sm.SeekInFlight);
+        Assert.Equal(1, expiryCount);
+        Assert.Equal(1, resumeCount);
+        Assert.Equal(targetTicks, clock.GetPositionTicks());
+
+        // 4) 严格幂等：重复读取 SeekInFlight 或调用 TryExpireSeekTimeout 不再触发回调
+        Assert.False(sm.SeekInFlight);
+        Assert.False(sm.TryExpireSeekTimeout().Expired);
+        Assert.Equal(1, expiryCount);
+        Assert.Equal(1, resumeCount);
+
+        // 5) 用户暂停态下过期：仅通知时钟解除屏蔽，不补发 Play
+        Assert.True(sm.RequestPause());
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(90).Ticks));
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks;
+        Assert.False(sm.SeekInFlight);
+        Assert.Equal(2, expiryCount);
+        Assert.Equal(1, resumeCount);
+
+        // 6) 超时后调用 RequestPlay：先清理过期 Seek（isSeeking == false），通知时钟但不重复置 ShouldResumePlay
+        Assert.Equal(WinRtDolbyAudioBackend.SeekRequestAction.Dispatch, sm.RequestSeek(TimeSpan.FromSeconds(120).Ticks));
+        qpc += WinRtDolbyAudioBackend.PlaybackStateMachine.SeekInFlightTimeoutTicks;
+        Assert.True(sm.RequestPlay(out bool seekingAfterExpiry));
+        Assert.False(seekingAfterExpiry);
+        Assert.False(sm.SeekInFlight);
+        Assert.Equal(3, expiryCount);
+        Assert.Equal(1, resumeCount);
+    }
 }
