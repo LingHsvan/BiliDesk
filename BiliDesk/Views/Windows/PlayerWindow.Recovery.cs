@@ -176,15 +176,33 @@ public partial class PlayerWindow : FluentWindow
 
         var gen = _loadGen;
         var qn = _currentQn;
+        var audioSwitchSeq = _audioSwitchCommittedSeq;
+        var preferredAudioId = _preferredAudioId;
         _urlRefreshInFlight = true;
         _urlRefreshAttemptAt = Environment.TickCount64;
         try
         {
             var (ok, err, main, backups, _, _, _, audioUrl, _, _, _, _, actualAudioId) =
                 await Svc.Api.GetPlayUrlAsync(bvid, cid, qn, Svc.Settings.PreferredAudioTier,
-                    preferredAudioId: _preferredAudioId > 0 ? _preferredAudioId : null);
-            // 期间换了片/换了分P: 结果是上一条的, 丢掉
-            if (_closing || gen != _loadGen || _currentCid != cid) return;
+                    preferredAudioId: preferredAudioId > 0 ? preferredAudioId : null);
+            // 期间换片/换分P/正在切音轨或清晰度/已提交音轨序号或偏好音轨或清晰度发生变化: 结果已陈旧, 丢弃
+            if (!Helpers.AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(
+                    _closing,
+                    gen == _loadGen && _currentCid == cid,
+                    _switchingAudioTrack,
+                    _switchingQuality,
+                    audioSwitchSeq,
+                    _audioSwitchCommittedSeq,
+                    preferredAudioId,
+                    _preferredAudioId,
+                    qn,
+                    _currentQn))
+            {
+                WritePlayerDebug(
+                    $"[UrlFresh] 丢弃陈旧刷新响应 switchingAudio={_switchingAudioTrack} switchingQuality={_switchingQuality} " +
+                    $"seq={audioSwitchSeq}->{_audioSwitchCommittedSeq} prefAudio={preferredAudioId}->{_preferredAudioId} qn={qn}->{_currentQn}\n");
+                return;
+            }
             if (!ok || string.IsNullOrEmpty(main))
             {
                 WritePlayerDebug($"[UrlFresh] 重取地址失败: {err}\n");

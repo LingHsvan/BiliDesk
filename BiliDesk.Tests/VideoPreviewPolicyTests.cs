@@ -123,4 +123,43 @@ public class VideoPreviewPolicyTests
         Assert.Equal(expectedW, fitW);
         Assert.Equal(expectedH, fitH);
     }
+
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    public void ShouldNotifyPreviewOpenFailed_OnlyWhenFailedAndNotDisposed(bool failedToOpen, bool disposed, bool expected)
+        => Assert.Equal(expected, VideoPreviewService.ShouldNotifyPreviewOpenFailed(failedToOpen, disposed));
+
+    [Fact]
+    public void WaitForRenderThreadExit_JoinsCompletedThread_AndTimesOutStuckThread()
+    {
+        Assert.True(VideoPreviewService.WaitForRenderThreadExit(null, 50));
+        Assert.True(VideoPreviewService.WaitForRenderThreadExit(Thread.CurrentThread, 50));
+
+        var done = new ManualResetEventSlim(false);
+        var quick = new Thread(() =>
+        {
+            Thread.Sleep(30);
+            done.Set();
+        })
+        { IsBackground = true };
+        quick.Start();
+        Assert.True(VideoPreviewService.WaitForRenderThreadExit(quick, 2_000));
+        Assert.True(done.IsSet);
+
+        var gate = new ManualResetEventSlim(false);
+        var stuck = new Thread(() => gate.Wait(TimeSpan.FromSeconds(5))) { IsBackground = true };
+        stuck.Start();
+        try
+        {
+            Assert.False(VideoPreviewService.WaitForRenderThreadExit(stuck, 50));
+        }
+        finally
+        {
+            gate.Set();
+            stuck.Join(2_000);
+        }
+    }
 }

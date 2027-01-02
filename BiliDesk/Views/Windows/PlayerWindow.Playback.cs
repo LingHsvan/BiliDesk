@@ -993,12 +993,44 @@ public partial class PlayerWindow : FluentWindow
     // 这个检测同时覆盖了"快进后卡住"和"看着看着网络卡住"两种情况 —— 用户感知都是同一件事。
     private long _stallLastMs = -1;
     private int _stallTicks;
+    private bool _stallPendingReport;
+    private bool _stallReported;
 
     /// <summary>连续几次心跳没推进才算卡顿(2 * 500ms ≈ 1 秒, 正常的缓冲抖动不会被判成卡顿)</summary>
     private const int StallTicksToReport = 2;
 
     /// <summary>判定"没推进"的阈值(毫秒): 500ms 的心跳间隔下正常播放至少推进几百毫秒</summary>
     private const long StallIdleToleranceMs = 60;
+
+    internal static bool ShouldShowBufferingOverlayOnStall(
+        int stallTicks,
+        bool loadingVisible,
+        bool bufferingOverlayPending,
+        bool failOverlayVisible)
+        => stallTicks >= StallTicksToReport
+           && !loadingVisible
+           && !bufferingOverlayPending
+           && !failOverlayVisible;
+
+    internal static bool ShouldReportStallNow(
+        bool loadingVisible,
+        bool bufferingOverlayPending,
+        bool alreadyReported)
+        => loadingVisible && !bufferingOverlayPending && !alreadyReported;
+
+    private void ReportCurrentStall(long nowMs)
+    {
+        _stallPendingReport = false;
+        _stallReported = true;
+        // 给 BufferPolicy 记一笔(按 CDN host 归因): 同一线路 60s 内卡 2 次,
+        // 后续媒体自动加深 1s 预读 —— 只影响下一条, 不动当前在播的源。
+        // 用"真正在拉的那条流": 聆听态是音轨 host, 拿视频地址归因会记错 CDN。
+        BufferPolicy.ReportStall(CurrentMediaUrl);
+        // 诊断: 这行能区分"位置冻住了"与"没起播"
+        WritePlayerDebug(
+            $"[Stall] 播放位置冻结 pos={nowMs}ms listen={_isListenMode} " +
+            $"host={HostOf(CurrentMediaUrl)}\n");
+    }
 
     private void UpdateStallDetector(bool inSeekGrace)
     {
@@ -1085,6 +1117,8 @@ public partial class PlayerWindow : FluentWindow
         {
             _stallTicks = 0;
             _stallLastMs = now;
+            _stallPendingReport = false;
+            _stallReported = false;
             _stallPolicy.Reset();
             HideBufferingIfShown();
             return;
@@ -1093,21 +1127,24 @@ public partial class PlayerWindow : FluentWindow
         if (_stallLastMs >= 0 && Math.Abs(now - _stallLastMs) < StallIdleToleranceMs)
         {
             _stallTicks++;
-            if (_stallTicks >= StallTicksToReport && LoadingOverlay != null &&
-                LoadingOverlay.Visibility != Visibility.Visible &&
-                // 失败遮罩(含"自动重连失败，请点重试")已经在屏幕上时不要再弹缓冲遮罩
-                (FailOverlay == null || FailOverlay.Visibility != Visibility.Visible))
+            var loadingVisible = LoadingOverlay != null && LoadingOverlay.Visibility == Visibility.Visible;
+            var failVisible = FailOverlay != null && FailOverlay.Visibility == Visibility.Visible;
+            if (LoadingOverlay != null &&
+                ShouldShowBufferingOverlayOnStall(_stallTicks, loadingVisible, _bufferingOverlayPending, failVisible))
             {
                 // 遮罩上已经有别的内容(切清晰度等)就不抢, 免得把对方的文案顶掉
                 ShowLoading(BufferingText);
-                // 给 BufferPolicy 记一笔(按 CDN host 归因): 同一线路 60s 内卡 2 次,
-                // 后续媒体自动加深 1s 预读 —— 只影响下一条, 不动当前在播的源。
-                // 用"真正在拉的那条流": 聆听态是音轨 host, 拿视频地址归因会记错 CDN。
-                BufferPolicy.ReportStall(CurrentMediaUrl);
-                // 诊断: 这行能区分"位置冻住了"与"没起播"
-                WritePlayerDebug(
-                    $"[Stall] 播放位置冻结 pos={now}ms listen={_isListenMode} " +
-                    $"host={HostOf(CurrentMediaUrl)}\n");
+                loadingVisible = LoadingOverlay.Visibility == Visibility.Visible;
+                if (ShouldReportStallNow(loadingVisible, _bufferingOverlayPending, _stallReported))
+                    ReportCurrentStall(now);
+                else if (_bufferingOverlayPending)
+                    _stallPendingReport = true;
+            }
+            else if (_stallPendingReport &&
+                     LoadingOverlay != null &&
+                     ShouldReportStallNow(loadingVisible, _bufferingOverlayPending, _stallReported))
+            {
+                ReportCurrentStall(now);
             }
 
             // ---- 卡顿自愈(issue #81) ----
@@ -1126,6 +1163,8 @@ public partial class PlayerWindow : FluentWindow
         // 位置推进了 -> 解除冻结态; 仅在持续稳定推进越过阈值时才重置自愈预算(防关键帧回弹死循环)
         _stallLastMs = now;
         _stallTicks = 0;
+        _stallPendingReport = false;
+        _stallReported = false;
         _stallPolicy.OnAdvance(Environment.TickCount64, now);
         HideBufferingIfShown();
     }
@@ -1138,6 +1177,8 @@ public partial class PlayerWindow : FluentWindow
     {
         _stallTicks = 0;
         _stallLastMs = -1;
+        _stallPendingReport = false;
+        _stallReported = false;
         _stallPolicy.OnUnfrozen();
     }
 
@@ -1146,6 +1187,8 @@ public partial class PlayerWindow : FluentWindow
     {
         _stallTicks = 0;
         _stallLastMs = -1;
+        _stallPendingReport = false;
+        _stallReported = false;
         _stallPolicy.Reset();
         HideBufferingIfShown();
     }

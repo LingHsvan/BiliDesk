@@ -156,7 +156,7 @@ public sealed class VideoPreviewService
                 return;
             }
             var dispatcher = _dispatcher;
-            session = await Task.Run(() => new PreviewSession(target, dispatcher));
+            session = await Task.Run(() => new PreviewSession(target, dispatcher, HandleSessionOpenFailed));
             if (token != _token || !ReferenceEquals(_target, target))
             {
                 session.TeardownInBackground();
@@ -292,6 +292,30 @@ public sealed class VideoPreviewService
         session.TeardownInBackground();
     }
 
+    private void HandleSessionOpenFailed(PreviewSession session)
+    {
+        if (!ReferenceEquals(_session, session)) return;
+        _token++;
+        _loopTimer?.Stop();
+        _session = null;
+        try { session.Target.OnPreviewFailed(); }
+        catch (Exception ex) { App.ReportError(ex); }
+        session.TeardownInBackground();
+    }
+
+    internal const int TeardownJoinTimeoutMs = 5_000;
+
+    internal static bool ShouldNotifyPreviewOpenFailed(bool failedToOpen, bool disposed)
+        => failedToOpen && !disposed;
+
+    internal static bool WaitForRenderThreadExit(Thread? thread, int timeoutMs = TeardownJoinTimeoutMs)
+    {
+        if (thread == null || !thread.IsAlive || thread == Thread.CurrentThread)
+            return true;
+        try { return thread.Join(timeoutMs); }
+        catch { return false; }
+    }
+
     // ============================================================ 一次预览会话
 
     /// <summary>
@@ -310,6 +334,7 @@ public sealed class VideoPreviewService
         private int _framesSeen;
 
         private readonly Dispatcher _dispatcher;
+        private readonly Action<PreviewSession>? _onOpenFailed;
         private readonly Thread _renderThread;
         private readonly object _frameGate = new();
 
@@ -323,13 +348,15 @@ public sealed class VideoPreviewService
         private WriteableBitmap? _frame;
         private int _uiPumpQueued;
         private int _teardownStarted;
+        private int _openFailedNotified;
         private volatile bool _disposed;
         private bool _runtimeRegistered;
 
-        public PreviewSession(IVideoPreviewTarget target, Dispatcher dispatcher)
+        public PreviewSession(IVideoPreviewTarget target, Dispatcher dispatcher, Action<PreviewSession>? onOpenFailed = null)
         {
             Target = target;
             _dispatcher = dispatcher;
+            _onOpenFailed = onOpenFailed;
 
             var config = new Config();
             config.Playback.AutoPlay = true;
@@ -370,6 +397,7 @@ public sealed class VideoPreviewService
         private void RenderLoop()
         {
             long lastPresented = -1;
+            bool failedToOpen = false;
             try
             {
                 while (!_disposed)
@@ -383,11 +411,17 @@ public sealed class VideoPreviewService
                         {
                             // 在 _renderThread 上同步打开预览流，彻底消除 OpenAsync 与 Dispose 的并发竞态
                             var openArgs = Player.Open(pendingUrl, defaultPlaylistItem: true, defaultVideo: true, defaultAudio: false, defaultSubtitles: false);
-                            if (_disposed || !openArgs.Success)
+                            if (_disposed) break;
+                            if (!openArgs.Success)
+                            {
+                                failedToOpen = true;
                                 break;
+                            }
                         }
                         catch
                         {
+                            if (!_disposed)
+                                failedToOpen = true;
                             break;
                         }
                         continue;
@@ -443,7 +477,11 @@ public sealed class VideoPreviewService
                     Thread.Sleep(33);
                 }
             }
-            catch { }
+            catch
+            {
+                if (!_disposed)
+                    failedToOpen = true;
+            }
             finally
             {
                 try { Player.CancelCurrentOperation(); } catch { }
@@ -453,7 +491,21 @@ public sealed class VideoPreviewService
                     _runtimeRegistered = false;
                     PlayerRuntime.UnregisterPlayer();
                 }
+                if (ShouldNotifyPreviewOpenFailed(failedToOpen, _disposed))
+                    NotifyOpenFailed();
             }
+        }
+
+        private void NotifyOpenFailed()
+        {
+            var callback = _onOpenFailed;
+            if (callback == null || Interlocked.Exchange(ref _openFailedNotified, 1) != 0)
+                return;
+            try
+            {
+                _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => callback(this)));
+            }
+            catch { }
         }
 
         private void QueueUiPump()
@@ -506,6 +558,11 @@ public sealed class VideoPreviewService
             _disposed = true;
             Volatile.Write(ref _pendingUrl, null);
             try { Player.CancelCurrentOperation(); } catch { }
+            var renderThread = _renderThread;
+            if (renderThread.IsAlive && renderThread != Thread.CurrentThread)
+            {
+                Task.Run(() => WaitForRenderThreadExit(renderThread, TeardownJoinTimeoutMs));
+            }
         }
     }
 

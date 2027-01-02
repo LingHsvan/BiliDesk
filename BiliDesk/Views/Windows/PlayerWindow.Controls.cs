@@ -1527,8 +1527,39 @@ public partial class PlayerWindow : FluentWindow
         var prevAudioId = _currentAudioId;
         var prevAudioCodecs = _currentAudioCodecs;
         var prevPreferredAudioId = _preferredAudioId;
+        var prevCommittedSeq = _audioSwitchCommittedSeq;
+        var prevPlayUrl = _lastPlayUrl;
+        var prevAudioUrl = _lastAudioUrl;
+        var prevListenAudioUrl = _listenAudioUrl;
+        List<int>? prevAudioIds = null;
+        long prevResumeAfterSwitchMs = 0;
+        bool prevResumeIsSeekTarget = false;
+        bool prevResumeByStartTime = false;
+        int prevEofResumeCount = 0;
+        long prevLastEofResumeMs = 0;
         var committed = false;
         var rebuildMutated = false;
+
+        void RollbackRebuildState()
+        {
+            _currentAudioId = prevAudioId;
+            _currentAudioCodecs = prevAudioCodecs;
+            _preferredAudioId = prevPreferredAudioId;
+            _audioSwitchCommittedSeq = prevCommittedSeq;
+            _lastPlayUrl = prevPlayUrl;
+            _lastAudioUrl = prevAudioUrl;
+            _listenAudioUrl = prevListenAudioUrl;
+            if (prevAudioIds != null)
+            {
+                _audioIds.Clear();
+                _audioIds.AddRange(prevAudioIds);
+            }
+            _resumeAfterSwitchMs = prevResumeAfterSwitchMs;
+            _resumeIsSeekTarget = prevResumeIsSeekTarget;
+            _resumeByStartTime = prevResumeByStartTime;
+            _eofResumeCount = prevEofResumeCount;
+            _lastEofResumeMs = prevLastEofResumeMs;
+        }
         try
         {
             var hadPendingSeek = _pendingSeekMs >= 0;
@@ -1628,24 +1659,40 @@ public partial class PlayerWindow : FluentWindow
             ShowLoading("正在切换音轨…");
             CancelRemuxPrefetch();
 
+            var stopped = await StopPlayerGuardedAsync("切换音轨回退重建");
+            if (_closing || gen != _loadGen || _currentCid != cid ||
+                requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
+                return;
+            if (!stopped)
+            {
+                ShowFail(PlayerKernelHungText);
+                FillAudioTrackMenu(_currentAudioId);
+                return;
+            }
+
             // 显式切轨始终保持音视频分离源：既避免命中不含音轨 id 的 ShortVideoCache，
             // 也确保杜比全景声(30250)等外挂音轨能正常进入三路音频路由。
             prevAudioId = _currentAudioId;
             prevAudioCodecs = _currentAudioCodecs;
             prevPreferredAudioId = _preferredAudioId;
+            prevCommittedSeq = _audioSwitchCommittedSeq;
+            prevPlayUrl = _lastPlayUrl;
+            prevAudioUrl = _lastAudioUrl;
+            prevListenAudioUrl = _listenAudioUrl;
+            prevAudioIds = new List<int>(_audioIds);
+            prevResumeAfterSwitchMs = _resumeAfterSwitchMs;
+            prevResumeIsSeekTarget = _resumeIsSeekTarget;
+            prevResumeByStartTime = _resumeByStartTime;
+            prevEofResumeCount = _eofResumeCount;
+            prevLastEofResumeMs = _lastEofResumeMs;
             rebuildMutated = true;
-            committed = true;
+
             _audioSwitchCommittedSeq = Math.Max(_audioSwitchCommittedSeq, requestSeq);
             _currentAudioId = actualAudioId;
             _currentAudioCodecs = audioCodecs;
             _preferredAudioId = targetAudioId;
-
             _audioIds.Clear();
             _audioIds.AddRange(mergedAudioIds);
-            FillAudioTrackMenu(targetAudioId);
-
-            if (actualAudioId > 0 && actualAudioId != audioId)
-                Svc.Toast.Show($"所选音轨暂不可用，已切换为 {AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId)}");
 
             // 起播后(Playing/PlaybackRestart 事件)自动恢复到切换前进度；> 2000ms 明确保留
             _resumeAfterSwitchMs = ResumePolicy.ResolveSwitchResumeTargetMs(resumeMs);
@@ -1659,13 +1706,30 @@ public partial class PlayerWindow : FluentWindow
             _lastPlayUrl = url;
             _lastAudioUrl = audioUrl;
             _listenAudioUrl = audioUrl;
-            RememberPlayUrlFreshness(url, backups);
 
-            try { EngineStop(); } catch { }
-            if (_isListenMode && !string.IsNullOrEmpty(_listenAudioUrl))
-                PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs, startSeekExact: startMs > 0));
-            else
-                PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs, startSeekExact: startMs > 0));
+            var started = _isListenMode && !string.IsNullOrEmpty(_listenAudioUrl)
+                ? PlayMedia(BuildMedia(_listenAudioUrl!, null, startMs, startSeekExact: startMs > 0))
+                : PlayMedia(BuildMedia(url!, _lastAudioUrl, startMs, startSeekExact: startMs > 0));
+
+            if (AudioTrackMenuPolicy.ShouldRollbackAudioRebuild(started))
+            {
+                RollbackRebuildState();
+                rebuildMutated = false;
+                if (!_closing)
+                {
+                    Svc.Toast.Show("切换音轨失败：无法启动目标音轨");
+                    FillAudioTrackMenu(_currentAudioId);
+                }
+                UpdatePlayButton();
+                return;
+            }
+
+            committed = true;
+            RememberPlayUrlFreshness(url, backups);
+            FillAudioTrackMenu(targetAudioId);
+
+            if (actualAudioId > 0 && actualAudioId != audioId)
+                Svc.Toast.Show($"所选音轨暂不可用，已切换为 {AudioTrackMenuPolicy.ButtonLabelOf(actualAudioId)}");
             UpdatePlayButton();
         }
         catch (OperationCanceledException) when (requestSeq != _audioSwitchRequestSeq || requestCts.IsCancellationRequested)
@@ -1676,11 +1740,7 @@ public partial class PlayerWindow : FluentWindow
         {
             if (_closing || gen != _loadGen || _currentCid != cid || requestSeq != _audioSwitchRequestSeq) return;
             if (rebuildMutated)
-            {
-                _currentAudioId = prevAudioId;
-                _currentAudioCodecs = prevAudioCodecs;
-                _preferredAudioId = prevPreferredAudioId;
-            }
+                RollbackRebuildState();
             Svc.Toast.Show("切换音轨失败: " + ex.Message);
             FillAudioTrackMenu(_currentAudioId);
             HideLoading();

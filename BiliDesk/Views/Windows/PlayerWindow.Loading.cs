@@ -1210,6 +1210,8 @@ public partial class PlayerWindow : FluentWindow
         // 卡顿检测状态同样要清: 换片后上一片"时间停在哪"的参照已经没意义, 留着会立刻误判成卡顿
         _stallLastMs = -1;
         _stallTicks = 0;
+        _stallPendingReport = false;
+        _stallReported = false;
         // 卡顿自愈的预算与地址保鲜信息同属"这一片": 重建次数、签名到期时间、候选线路全部重来。
         // _stallRecoveryInFlight 也要清: 上一片的自愈任务可能还挂在 await 上, 它自己会用
         // _loadGen 作废旧结果; 但闸门留着会让新片的第一次卡顿永远等不到重建。
@@ -1426,6 +1428,7 @@ public partial class PlayerWindow : FluentWindow
         nameof(_bufferingOverlayPending),
         // 卡顿检测
         nameof(_stallLastMs), nameof(_stallTicks),
+        nameof(_stallPendingReport), nameof(_stallReported),
         // 卡顿自愈与播放地址保鲜(issue #81): 都属于"这一片" ——
         // 换片后重建预算、地址到期时间、在途闸全部要重来。
         nameof(_stallRecoveryInFlight),

@@ -372,4 +372,46 @@ public class AudioTrackMenuAndOverrideTests
         Assert.False(cancelledFail.ShouldSyncCommittedTrack);
         Assert.True(cancelledFail.ShouldReturnImmediately);
     }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void ShouldRollbackAudioRebuild_RollsBackWhenPlayMediaReturnsFalse(bool playMediaAccepted, bool expectedRollback)
+    {
+        Assert.Equal(expectedRollback, AudioTrackMenuPolicy.ShouldRollbackAudioRebuild(playMediaAccepted));
+    }
+
+    [Fact]
+    public void ShouldApplyRefreshedPlayUrl_DiscardsStaleResponsesDuringOrAfterTrackAndQualityChanges()
+    {
+        // 正常未发生任何变化 -> 允许写回
+        Assert.True(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(
+            closing: false,
+            sameLoadContext: true,
+            switchingAudioTrack: false,
+            switchingQuality: false,
+            snapshotAudioSwitchCommittedSeq: 2,
+            currentAudioSwitchCommittedSeq: 2,
+            snapshotPreferredAudioId: 30280,
+            currentPreferredAudioId: 30280,
+            snapshotQn: 80,
+            currentQn: 80));
+
+        // 关窗或换片 -> 丢弃
+        Assert.False(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(true, true, false, false, 2, 2, 30280, 30280, 80, 80));
+        Assert.False(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(false, false, false, false, 2, 2, 30280, 30280, 80, 80));
+
+        // 切轨/切清晰度在途 -> 丢弃
+        Assert.False(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(false, true, true, false, 2, 2, 30280, 30280, 80, 80));
+        Assert.False(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(false, true, false, true, 2, 2, 30280, 30280, 80, 80));
+
+        // 在途期间音轨已热切提交（序号变化） -> 丢弃
+        Assert.False(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(false, true, false, false, 2, 3, 30280, 30280, 80, 80));
+
+        // 偏好音轨变化 -> 丢弃
+        Assert.False(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(false, true, false, false, 2, 2, 30280, 30250, 80, 80));
+
+        // 清晰度变化 -> 丢弃
+        Assert.False(AudioTrackMenuPolicy.ShouldApplyRefreshedPlayUrl(false, true, false, false, 2, 2, 30280, 30280, 80, 112));
+    }
 }

@@ -163,4 +163,34 @@ public static class AudioTrackMenuPolicy
             ShouldShowFallbackToast: false,
             ShouldReturnImmediately: isSupersededOrCancelled);
     }
+
+    /// <summary>判断切轨回退完整重建是否需要回滚已写入的元数据与地址状态。</summary>
+    public static bool ShouldRollbackAudioRebuild(bool playMediaAccepted) => !playMediaAccepted;
+
+    /// <summary>
+    /// 判断在途 <c>RefreshPlayUrlAsync</c> 响应返回时是否仍可安全写入当前播放态元数据与回退地址。
+    /// 若期间发生关窗、切集、正在切轨/切清晰度，或已提交音轨序号/偏好音轨/清晰度任一变化，则丢弃陈旧响应。
+    /// </summary>
+    public static bool ShouldApplyRefreshedPlayUrl(
+        bool closing,
+        bool sameLoadContext,
+        bool switchingAudioTrack,
+        bool switchingQuality,
+        int snapshotAudioSwitchCommittedSeq,
+        int currentAudioSwitchCommittedSeq,
+        int snapshotPreferredAudioId,
+        int currentPreferredAudioId,
+        int snapshotQn,
+        int currentQn)
+    {
+        if (closing || !sameLoadContext)
+            return false;
+
+        if (switchingAudioTrack || switchingQuality)
+            return false;
+
+        return snapshotAudioSwitchCommittedSeq == currentAudioSwitchCommittedSeq
+               && snapshotPreferredAudioId == currentPreferredAudioId
+               && snapshotQn == currentQn;
+    }
 }
