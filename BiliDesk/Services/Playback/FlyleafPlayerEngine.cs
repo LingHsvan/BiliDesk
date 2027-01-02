@@ -996,7 +996,84 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     private readonly RouteGateLifecycle _routeLifecycle = new();
     private readonly RouteAPrewarmCleanupTracker _routeAPrewarmCleanup = new();
     private readonly ExternalSeekBufferingCoordinator _seekCoordinator = new();
+    /// <summary>
+    /// 管理动态热切视频清晰度的版本号与取消令牌抢占，确保快速连点切换时仅最后一次目标生效。
+    /// </summary>
+    internal sealed class VideoHotSwitchCoordinator
+    {
+        public readonly record struct SwitchTicket(long Version, CancellationToken Token, CancellationTokenSource OwnedCts);
+
+        private readonly object _gate = new();
+        private long _activeVersion;
+        private CancellationTokenSource? _activeCts;
+
+        public long ActiveVersion
+        {
+            get { lock (_gate) return _activeVersion; }
+        }
+
+        public SwitchTicket BeginSwitch(CancellationToken callerToken = default)
+        {
+            var next = callerToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(callerToken)
+                : new CancellationTokenSource();
+
+            CancellationTokenSource? prev;
+            long version;
+            lock (_gate)
+            {
+                version = ++_activeVersion;
+                prev = _activeCts;
+                _activeCts = next;
+            }
+
+            SafeCancel(prev);
+            return new SwitchTicket(version, next.Token, next);
+        }
+
+        public void CancelActive()
+        {
+            CancellationTokenSource? prev;
+            lock (_gate)
+            {
+                _activeVersion++;
+                prev = _activeCts;
+                _activeCts = null;
+            }
+
+            SafeCancel(prev);
+        }
+
+        public bool IsCurrent(long version, CancellationToken token)
+        {
+            if (token.IsCancellationRequested)
+                return false;
+            lock (_gate)
+                return version == _activeVersion;
+        }
+
+        public void Complete(SwitchTicket ticket)
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_activeCts, ticket.OwnedCts))
+                    _activeCts = null;
+            }
+
+            try { ticket.OwnedCts.Dispose(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        private static void SafeCancel(CancellationTokenSource? cts)
+        {
+            if (cts == null) return;
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
     private readonly AudioHotSwitchCoordinator _hotSwitchCoordinator = new();
+    private readonly VideoHotSwitchCoordinator _videoHotSwitchCoordinator = new();
     private readonly SwitchProbePauseTracker _probePauseTracker = new();
     private readonly SemaphoreSlim _nativeAudioPrepGate = new(1, 1);
     private readonly SemaphoreSlim _vsrGate = new(1, 1);
@@ -1125,6 +1202,43 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         if (string.IsNullOrWhiteSpace(newAudioUrl))
             return false;
         return true;
+    }
+
+    internal static bool CanHotSwitchVideoStream(
+        bool disposed,
+        bool fileLoaded,
+        PlaybackMediaSource? currentSource,
+        Status playerStatus,
+        bool hasVideoOpened,
+        string? newVideoUrl)
+    {
+        if (disposed || !fileLoaded || currentSource == null)
+            return false;
+        if (currentSource.IsLive || currentSource.Kind != PlaybackMediaKind.VodDash || !currentSource.HasSeparateAudio)
+            return false;
+        if (!hasVideoOpened)
+            return false;
+        if (playerStatus is not (Status.Playing or Status.Paused))
+            return false;
+        if (string.IsNullOrWhiteSpace(newVideoUrl))
+            return false;
+        return true;
+    }
+
+    internal static PlaybackMediaSource WithSwitchedVideo(
+        PlaybackMediaSource current,
+        string videoUrl,
+        string? originalVideoUrl)
+    {
+        if (current is null) throw new ArgumentNullException(nameof(current));
+        return PlaybackMediaSource.VodDash(
+            videoUrl,
+            current.AudioUrl,
+            string.IsNullOrWhiteSpace(originalVideoUrl) ? videoUrl : originalVideoUrl,
+            current.OriginalAudioUrl,
+            current.AudioTrackId,
+            current.AudioCodecs,
+            current.AudioSampleRate);
     }
 
     internal static PlaybackMediaSource WithSwitchedAudio(
@@ -1432,6 +1546,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         options ??= new PlaybackLoadOptions();
         _routeLifecycle.ClearPendingStop();
         _hotSwitchCoordinator.CancelActive();
+        _videoHotSwitchCoordinator.CancelActive();
         _probePauseTracker.Clear();
         _externalPausedRecoveryTracker.Reset();
         var version = Interlocked.Increment(ref _loadVersion);
@@ -1630,6 +1745,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
 
         // 抢占在途热切换，并严格按 _nativeAudioPrepGate -> _routeLifecycle 锁序串行化，避免与后台预热并发操作 _player
         _hotSwitchCoordinator.CancelActive();
+        _videoHotSwitchCoordinator.CancelActive();
         bool prepEntered = false;
         bool entered = false;
         double appliedRate = ReadDesiredSpeed(targetRate);
@@ -2653,6 +2769,159 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         catch
         {
             return false;
+        }
+    }
+
+    public Task<VideoHotSwitchOutcome> SwitchVideoStreamAsync(
+        string videoUrl,
+        string? originalVideoUrl,
+        IReadOnlyList<string>? backupProxyUrls = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromResult(VideoHotSwitchOutcome.Cancelled);
+        if (_disposed || string.IsNullOrWhiteSpace(videoUrl))
+            return Task.FromResult(VideoHotSwitchOutcome.Ineligible);
+
+        var version = Volatile.Read(ref _loadVersion);
+        var ticket = _videoHotSwitchCoordinator.BeginSwitch(cancellationToken);
+        return Task.Run(() =>
+        {
+            try
+            {
+                return SwitchVideoStreamCore(videoUrl, originalVideoUrl, backupProxyUrls, version, ticket);
+            }
+            finally
+            {
+                _videoHotSwitchCoordinator.Complete(ticket);
+            }
+        });
+    }
+
+    private bool IsVideoSwitchStillValid(int loadVersion, VideoHotSwitchCoordinator.SwitchTicket ticket, CancellationToken linkedToken)
+        => !_disposed
+           && loadVersion == Volatile.Read(ref _loadVersion)
+           && Volatile.Read(ref _hotDowngradeInProgress) == 0
+           && !linkedToken.IsCancellationRequested
+           && _videoHotSwitchCoordinator.IsCurrent(ticket.Version, ticket.Token);
+
+    private VideoHotSwitchOutcome SwitchVideoStreamCore(
+        string videoUrl,
+        string? originalVideoUrl,
+        IReadOnlyList<string>? backupProxyUrls,
+        int version,
+        VideoHotSwitchCoordinator.SwitchTicket ticket)
+    {
+        var activeLoadCt = ReadActiveLoadToken();
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ticket.Token, activeLoadCt);
+        var ct = linkedCts.Token;
+        var startedAt = Environment.TickCount64;
+
+        try
+        {
+            if (!IsVideoSwitchStillValid(version, ticket, ct))
+                return VideoHotSwitchOutcome.Cancelled;
+
+            PlaybackMediaSource? currentSource;
+            PlaybackLoadOptions? options;
+            bool fileLoaded;
+            lock (_gate)
+            {
+                currentSource = _currentSource;
+                options = _currentOptions;
+                fileLoaded = _fileLoaded;
+            }
+
+            if (options == null || !CanHotSwitchVideoStream(
+                    _disposed,
+                    fileLoaded,
+                    currentSource,
+                    _player.Status,
+                    _player.Video.IsOpened,
+                    videoUrl))
+            {
+                return VideoHotSwitchOutcome.Ineligible;
+            }
+
+            var candidates = new List<string> { videoUrl };
+            if (backupProxyUrls != null)
+            {
+                foreach (var backup in backupProxyUrls)
+                {
+                    if (!string.IsNullOrWhiteSpace(backup) && !candidates.Contains(backup, StringComparer.Ordinal))
+                        candidates.Add(backup);
+                }
+            }
+
+            var effRef = string.IsNullOrWhiteSpace(options.Referrer)
+                ? FlyleafOptionsBuilder.DefaultReferrer
+                : options.Referrer!.Trim();
+            var effUa = string.IsNullOrWhiteSpace(options.UserAgent)
+                ? FlyleafOptionsBuilder.DefaultUserAgent
+                : options.UserAgent!.Trim();
+            var formatOpt = FlyleafOptionsBuilder.BuildFormatOptions(effRef, effUa, isLive: false);
+
+            var outcome = VideoHotSwitchOutcome.Failed;
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                if (!IsVideoSwitchStillValid(version, ticket, ct))
+                    return VideoHotSwitchOutcome.Cancelled;
+
+                var candidateUrl = candidates[i];
+                var extVideo = new ExternalVideoStream
+                {
+                    Url = candidateUrl,
+                    Referrer = effRef,
+                    HTTPHeaders = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["Referer"] = effRef,
+                        ["User-Agent"] = effUa,
+                    },
+                    FormatOpt = formatOpt,
+                };
+
+                // 不持 _routeGate、不暂停音频，直接在独立暂存解复用器上预缓冲并原子换视频管线
+                var result = _player.HotSwitchVideoStream(extVideo, ct);
+                if (result == VideoHotSwitchResult.Succeeded)
+                {
+                    if (!IsVideoSwitchStillValid(version, ticket, ct) && version != Volatile.Read(ref _loadVersion))
+                        return VideoHotSwitchOutcome.Cancelled;
+
+                    var effectiveOrig = !string.IsNullOrWhiteSpace(originalVideoUrl) ? originalVideoUrl : candidateUrl;
+                    lock (_gate)
+                    {
+                        if (_disposed || version != Volatile.Read(ref _loadVersion) || _currentSource == null)
+                            return VideoHotSwitchOutcome.Cancelled;
+                        _currentSource = WithSwitchedVideo(_currentSource, candidateUrl, effectiveOrig);
+                    }
+
+                    SafeLog($"[video-switch] hot-switch ok elapsed={Environment.TickCount64 - startedAt}ms candidate={i + 1}/{candidates.Count}");
+                    SafeInvoke(() => VideoReconfig?.Invoke());
+                    EmitSnapshot();
+                    return VideoHotSwitchOutcome.Succeeded;
+                }
+
+                if (result == VideoHotSwitchResult.Cancelled)
+                    return VideoHotSwitchOutcome.Cancelled;
+                if (result == VideoHotSwitchResult.Ineligible)
+                    return VideoHotSwitchOutcome.Ineligible;
+
+                outcome = VideoHotSwitchOutcome.Failed;
+                SafeLog($"[video-switch] hot-switch candidate failed {i + 1}/{candidates.Count}");
+            }
+
+            return outcome;
+        }
+        catch (OperationCanceledException)
+        {
+            return VideoHotSwitchOutcome.Cancelled;
+        }
+        catch (Exception ex)
+        {
+            SafeLog($"[video-switch] hot-switch exception: {ex.Message}");
+            return IsVideoSwitchStillValid(version, ticket, ct)
+                ? VideoHotSwitchOutcome.Failed
+                : VideoHotSwitchOutcome.Cancelled;
         }
     }
 
@@ -4703,6 +4972,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
     {
         var stopVersion = Interlocked.Increment(ref _loadVersion);
         _hotSwitchCoordinator.CancelActive();
+        _videoHotSwitchCoordinator.CancelActive();
         _probePauseTracker.Clear();
         CancellationTokenSource? cts;
         lock (_gate) cts = _loadCts;
@@ -5463,6 +5733,7 @@ public sealed class FlyleafPlayerEngine : IPlayerEngine
         _disposed = true;
         Interlocked.Increment(ref _loadVersion);
         _hotSwitchCoordinator.CancelActive();
+        _videoHotSwitchCoordinator.CancelActive();
         _probePauseTracker.Clear();
         CancellationTokenSource? cts;
         lock (_gate)

@@ -5,6 +5,15 @@ using System.Threading.Tasks;
 
 namespace BiliDesk.Services.Playback;
 
+/// <summary>点播视频清晰度后台预缓冲热切结果。</summary>
+public enum VideoHotSwitchOutcome
+{
+    Succeeded,
+    Ineligible,
+    Cancelled,
+    Failed,
+}
+
 /// <summary>
 /// 与具体播放内核解耦的引擎抽象。
 /// 让 PlayerWindow、PlayerService 与上层业务不再直接依赖 libmpv 或 FlyleafLib 类型。
@@ -67,6 +76,16 @@ public interface IPlayerEngine : IDisposable
         string? audioCodecs,
         int sampleRate = 48_000,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 在不停止音频、不中断当前播放的前提下，后台预缓冲并热切换点播 DASH 视频流。
+    /// </summary>
+    Task<VideoHotSwitchOutcome> SwitchVideoStreamAsync(
+        string videoUrl,
+        string? originalVideoUrl,
+        IReadOnlyList<string>? backupProxyUrls = null,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(VideoHotSwitchOutcome.Ineligible);
 
     /// <summary>
     /// 异步执行音频链路软重置（区分“用户禁轨”与“音频自愈软重置”）：
