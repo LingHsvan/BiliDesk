@@ -22,7 +22,7 @@ if ([string]::IsNullOrWhiteSpace($DestDir)) {
     $DestDir = Join-Path $Root "BiliDesk\FFmpeg\win-x64"
 }
 $DestDir = [System.IO.Path]::GetFullPath($DestDir)
-$RequiredPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")
+$RequiredPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll", "avdevice*.dll", "avfilter*.dll")
 
 $NormalizedExpectedSha256 = ($ExpectedSha256 -replace '\s+', '').ToUpperInvariant()
 if ($NormalizedExpectedSha256 -notmatch '^[0-9A-F]{64}$') {
@@ -36,18 +36,43 @@ function Get-MissingCoreDllPatterns {
     }
     $missing = @()
     foreach ($pat in $RequiredPatterns) {
-        if (-not (Get-ChildItem -LiteralPath $Dir -Filter $pat -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        $hit = Get-ChildItem -LiteralPath $Dir -Filter $pat -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 0 } |
+            Select-Object -First 1
+        if (-not $hit) {
             $missing += $pat
         }
     }
     return @($missing)
 }
 
+function Test-LicenseFilePresent {
+    param([string]$Dir)
+    $licPath = Join-Path $Dir "LICENSE.txt"
+    if (-not (Test-Path -LiteralPath $licPath -PathType Leaf)) {
+        return $false
+    }
+    return ((Get-Item -LiteralPath $licPath).Length -gt 0)
+}
+
+function Get-RelativePathCompat {
+    param(
+        [string]$BaseDir,
+        [string]$FullPath
+    )
+    $base = $BaseDir.TrimEnd('\', '/')
+    if ($FullPath.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $FullPath.Substring($base.Length).TrimStart('\', '/')
+    }
+    return [System.IO.Path]::GetFileName($FullPath)
+}
+
 if (-not $Force) {
     $existingMissing = Get-MissingCoreDllPatterns -Dir $DestDir
-    if ($existingMissing.Count -eq 0) {
+    $hasLicense = Test-LicenseFilePresent -Dir $DestDir
+    if ($existingMissing.Count -eq 0 -and $hasLicense) {
         $existingCount = (Get-ChildItem -LiteralPath $DestDir -Filter "*.dll" -File -ErrorAction SilentlyContinue).Count
-        Write-Host ("FFmpeg OK: {0} 已存在 ({1} 个 DLL，5 个核心库齐全)，跳过下载。如需重下请加 -Force。" -f $DestDir, $existingCount)
+        Write-Host ("FFmpeg OK: {0} 已存在 ({1} 个 DLL，{2} 个核心库与 LICENSE.txt 齐全)，跳过下载。如需重下请加 -Force。" -f $DestDir, $existingCount, $RequiredPatterns.Count)
         exit 0
     }
 }
@@ -105,10 +130,10 @@ try {
     $DllSourceDir = $avcodecHit.DirectoryName
     Write-Host ("已定位原生 DLL 目录: {0}" -f $DllSourceDir)
 
-    # 先校验源目录已具备全部 5 个核心库
+    # 先校验源目录已具备全部 7 个非空核心库
     $sourceMissing = Get-MissingCoreDllPatterns -Dir $DllSourceDir
     if ($sourceMissing.Count -gt 0) {
-        throw ("FFmpeg 压缩包目录 {0} 缺少核心动态库: {1}" -f $DllSourceDir, ($sourceMissing -join ", "))
+        throw ("FFmpeg 压缩包目录 {0} 缺少核心动态库(或为空文件): {1}" -f $DllSourceDir, ($sourceMissing -join ", "))
     }
 
     # 先拷入同级临时 staging 目录并完成校验，再原子替换目标目录（失败回滚保留旧目录）
@@ -120,16 +145,61 @@ try {
         Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $StagingDir $dll.Name) -Force
     }
 
-    # 同步复制压缩包内携带的许可证文件（若有）
-    $licenseFiles = Get-ChildItem -LiteralPath $ExtractDir -Recurse -File |
-        Where-Object { $_.Name -match '^(LICENSE|COPYING)(\..+)?$' }
-    foreach ($lic in $licenseFiles) {
-        Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $StagingDir $lic.Name) -Force
+    # 同步复制压缩包内携带的许可证文件：优先保留顶层/最浅层主 FFmpeg 的 LICENSE.txt，
+    # 子目录同名许可文件按相对路径前缀区分，禁止扁平覆盖。
+    $licenseEntries = @(Get-ChildItem -LiteralPath $ExtractDir -Recurse -File |
+        Where-Object { $_.Name -match '^(LICENSE|COPYING)(\..+)?$' } |
+        ForEach-Object {
+            $rel = Get-RelativePathCompat -BaseDir $ExtractDir -FullPath $_.FullName
+            $relDir = [System.IO.Path]::GetDirectoryName($rel)
+            if ($null -eq $relDir) { $relDir = "" }
+            $depth = if ([string]::IsNullOrEmpty($relDir)) { 0 } else { @($relDir -split '[\\/]' | Where-Object { $_ }).Count }
+            [pscustomobject]@{
+                File = $_
+                RelPath = $rel
+                RelDir = $relDir
+                Depth = $depth
+                IsPrimaryName = if ($_.Name -ieq "LICENSE.txt") { 0 } else { 1 }
+            }
+        } |
+        Sort-Object IsPrimaryName, Depth, @{ Expression = { $_.RelPath.Length } }, RelPath)
+
+    $primaryLicense = $licenseEntries | Where-Object { $_.IsPrimaryName -eq 0 } | Select-Object -First 1
+    $copiedLicenseNames = New-Object 'System.Collections.Generic.List[string]'
+    $usedTargets = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($entry in $licenseEntries) {
+        $lic = $entry.File
+        if ($primaryLicense -and $lic.FullName -eq $primaryLicense.File.FullName) {
+            $destName = "LICENSE.txt"
+        }
+        elseif ([string]::IsNullOrEmpty($entry.RelDir)) {
+            $destName = $lic.Name
+        }
+        else {
+            $prefix = ($entry.RelDir -replace '[\\/]+', '-').Trim('-')
+            $destName = "{0}-{1}" -f $prefix, $lic.Name
+        }
+
+        $candidateName = $destName
+        $suffix = 1
+        while (-not $usedTargets.Add($candidateName)) {
+            $baseName = [System.IO.Path]::GetFileNameWithoutExtension($destName)
+            $ext = [System.IO.Path]::GetExtension($destName)
+            $candidateName = "{0}-{1}{2}" -f $baseName, $suffix, $ext
+            $suffix++
+        }
+
+        Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $StagingDir $candidateName) -Force
+        $copiedLicenseNames.Add($candidateName)
     }
 
     $stagingMissing = Get-MissingCoreDllPatterns -Dir $StagingDir
     if ($stagingMissing.Count -gt 0) {
-        throw ("Staging 目录 {0} 缺少核心动态库: {1}，已中止替换并保留旧目录。" -f $StagingDir, ($stagingMissing -join ", "))
+        throw ("Staging 目录 {0} 缺少核心动态库(或为空文件): {1}，已中止替换并保留旧目录。" -f $StagingDir, ($stagingMissing -join ", "))
+    }
+    if (-not (Test-LicenseFilePresent -Dir $StagingDir)) {
+        throw ("Staging 目录 {0} 缺少非空的 LICENSE.txt 许可文件，已中止替换并保留旧目录。" -f $StagingDir)
     }
 
     $hadExisting = Test-Path -LiteralPath $DestDir
@@ -155,8 +225,8 @@ try {
 
     $finalCount = (Get-ChildItem -LiteralPath $DestDir -Filter "*.dll" -File).Count
     Write-Host ("FFmpeg OK: 已部署 {0} 个 DLL 到 {1}。" -f $finalCount, $DestDir)
-    if ($licenseFiles -and $licenseFiles.Count -gt 0) {
-        Write-Host ("  许可证文件: {0}" -f (($licenseFiles | Select-Object -ExpandProperty Name -Unique) -join ", "))
+    if ($copiedLicenseNames.Count -gt 0) {
+        Write-Host ("  许可证文件: {0}" -f ($copiedLicenseNames -join ", "))
     }
 }
 finally {

@@ -22,13 +22,16 @@ public static class FlyleafBootstrap
 
     private const int MaxErrorDetailLength = 200;
     private const string EngineInitPrefix = "Flyleaf 引擎初始化失败：";
-    private static readonly string[] CoreFFmpegPatterns =
+    // 与 Engine.Start 的 FFmpegLoadProfile = LoadProfile.All 保持严格一致，防止预检放行后启动失败永久锁死 _started。
+    internal static readonly string[] CoreFFmpegPatterns =
     [
         "avcodec*.dll",
         "avformat*.dll",
         "avutil*.dll",
         "swresample*.dll",
         "swscale*.dll",
+        "avdevice*.dll",
+        "avfilter*.dll",
     ];
 
     private static readonly object Gate = new();
@@ -176,11 +179,31 @@ public static class FlyleafBootstrap
         var missing = new List<string>();
         foreach (var pattern in CoreFFmpegPatterns)
         {
-            if (!Directory.EnumerateFiles(resolvedDir, pattern, SearchOption.TopDirectoryOnly).Any())
+            if (!HasNonEmptyFile(resolvedDir, pattern))
                 missing.Add(pattern);
         }
         return (resolvedDir, missing.ToArray());
     }
+
+    private static bool HasNonEmptyFile(string dir, string pattern)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly)
+                .Any(path =>
+                {
+                    try { return new FileInfo(path).Length > 0; }
+                    catch { return false; }
+                });
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool DirectoryHasNonEmptyDll(string dir)
+        => Directory.Exists(dir) && HasNonEmptyFile(dir, "*.dll");
 
     public static string ResolveFFmpegPath()
         => ResolveFFmpegPath(AppContext.BaseDirectory, Environment.GetEnvironmentVariable("BILIDESK_FFMPEG_PATH"));
@@ -191,11 +214,11 @@ public static class FlyleafBootstrap
             return envPath.Trim();
 
         var winX64 = Path.Combine(baseDir, "FFmpeg", "win-x64");
-        if (Directory.Exists(winX64))
+        if (DirectoryHasNonEmptyDll(winX64))
             return winX64;
 
         var direct = Path.Combine(baseDir, "FFmpeg");
-        if (Directory.Exists(direct))
+        if (DirectoryHasNonEmptyDll(direct))
             return direct;
 
         return ":FFmpeg";

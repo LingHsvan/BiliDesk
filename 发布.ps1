@@ -53,22 +53,39 @@ foreach ($dir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
 }
 
-Write-Host "== 0/6 检查原生 FFmpeg x64 动态库(缺失时自动拉取) =="
-$RequiredFfmpegPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")
-$SourceFfmpegDir = Join-Path $Root "BiliDesk\FFmpeg\win-x64"
-$SourceFfmpegMissing = @()
-if (-not (Test-Path -LiteralPath $SourceFfmpegDir)) {
-    $SourceFfmpegMissing = @($RequiredFfmpegPatterns)
+Write-Host "== 0/6 检查原生 FFmpeg x64 动态库与 LGPL 许可(缺失时自动拉取) =="
+# 与 FlyleafBootstrap.CoreFFmpegPatterns (LoadProfile.All) 保持一致: 校验全部 7 个非空 DLL 及 LICENSE.txt
+$RequiredFfmpegPatterns = @("avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll", "avdevice*.dll", "avfilter*.dll")
+function Test-NonEmptyFfmpegDir {
+    param([string]$Dir)
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    return $null -ne (Get-ChildItem -LiteralPath $Dir -Filter "*.dll" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Length -gt 0 } | Select-Object -First 1)
 }
-else {
+function Get-MissingFfmpegPatterns {
+    param([string]$Dir)
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return @($RequiredFfmpegPatterns) }
+    $missing = @()
     foreach ($pat in $RequiredFfmpegPatterns) {
-        if (-not (Get-ChildItem -LiteralPath $SourceFfmpegDir -Filter $pat -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-            $SourceFfmpegMissing += $pat
-        }
+        $hit = Get-ChildItem -LiteralPath $Dir -Filter $pat -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -gt 0 } | Select-Object -First 1
+        if (-not $hit) { $missing += $pat }
     }
+    return @($missing)
 }
-if ($SourceFfmpegMissing.Count -gt 0) {
-    Write-Host ("  BiliDesk\FFmpeg\win-x64 缺少核心库: {0}，正在调用 scripts\Download-FFmpeg.ps1..." -f ($SourceFfmpegMissing -join ", "))
+function Test-NonEmptyLicenseFile {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    return ((Get-Item -LiteralPath $Path).Length -gt 0)
+}
+$SourceFfmpegDir = Join-Path $Root "BiliDesk\FFmpeg\win-x64"
+$SourceFfmpegMissing = Get-MissingFfmpegPatterns -Dir $SourceFfmpegDir
+$SourceLicenseMissing = -not (Test-NonEmptyLicenseFile -Path (Join-Path $SourceFfmpegDir "LICENSE.txt"))
+if ($SourceFfmpegMissing.Count -gt 0 -or $SourceLicenseMissing) {
+    $reasons = @()
+    if ($SourceFfmpegMissing.Count -gt 0) { $reasons += ("核心库: {0}" -f ($SourceFfmpegMissing -join ", ")) }
+    if ($SourceLicenseMissing) { $reasons += "非空 LICENSE.txt" }
+    Write-Host ("  BiliDesk\FFmpeg\win-x64 缺少 {0}，正在调用 scripts\Download-FFmpeg.ps1..." -f ($reasons -join "；"))
     $downloadScript = Join-Path $Root "scripts\Download-FFmpeg.ps1"
     if (-not (Test-Path -LiteralPath $downloadScript)) {
         throw "缺少脚本 scripts\Download-FFmpeg.ps1，无法自动拉取原生 FFmpeg 动态库。"
@@ -76,9 +93,14 @@ if ($SourceFfmpegMissing.Count -gt 0) {
     $global:LASTEXITCODE = 0
     & $downloadScript
     if ($LASTEXITCODE -ne 0) { throw "自动拉取原生 FFmpeg 动态库失败" }
+    $SourceFfmpegMissing = Get-MissingFfmpegPatterns -Dir $SourceFfmpegDir
+    $SourceLicenseMissing = -not (Test-NonEmptyLicenseFile -Path (Join-Path $SourceFfmpegDir "LICENSE.txt"))
+    if ($SourceFfmpegMissing.Count -gt 0 -or $SourceLicenseMissing) {
+        throw ("自动拉取后 BiliDesk\FFmpeg\win-x64 仍不完整(缺失库: {0}; 缺少LICENSE: {1})" -f ($SourceFfmpegMissing -join ", "), $SourceLicenseMissing)
+    }
 }
 else {
-    Write-Host "  FFmpeg 源目录校验通过"
+    Write-Host "  FFmpeg 源目录校验通过(7 个核心库与 LICENSE.txt 齐全)"
 }
 
 Write-Host "== 1/6 完整便携版(自包含 + 压缩 + 内置字体) =="
@@ -101,26 +123,29 @@ dotnet publish (Join-Path $Root "BiliDesk\BiliDesk.csproj") -c Release -r win-x6
     -o $InstallerDir
 if ($LASTEXITCODE -ne 0) { throw "安装器载荷发布失败" }
 
-Write-Host "== 3.2/6 校验原生 FFmpeg 动态库完整性(防打出无法播放的残缺包) =="
+Write-Host "== 3.2/6 校验原生 FFmpeg 动态库与 LGPL 许可完整性(防打出无法播放或缺失许可的残缺包) =="
 foreach ($pdir in @($PortableDir, $PortableLiteDir, $InstallerDir)) {
     $ffDirWinX64 = Join-Path $pdir "FFmpeg\win-x64"
     $ffDirDirect = Join-Path $pdir "FFmpeg"
-    $ffDir = if (Test-Path $ffDirWinX64) { $ffDirWinX64 } elseif (Test-Path $ffDirDirect) { $ffDirDirect } else { $null }
+    $ffDir = if (Test-NonEmptyFfmpegDir -Dir $ffDirWinX64) { $ffDirWinX64 } elseif (Test-NonEmptyFfmpegDir -Dir $ffDirDirect) { $ffDirDirect } else { $null }
     if (-not $ffDir) {
-        throw ("发布产物缺少原生 FFmpeg 目录: {0}\FFmpeg\win-x64 (或 FFmpeg\)。" +
+        throw ("发布产物缺少原生 FFmpeg 目录或非空 DLL: {0}\FFmpeg\win-x64 (或 FFmpeg\)。" +
                "Flyleaf.FFmpeg.ABI 仅包含托管绑定，请先将 x64 原生 FFmpeg DLL 放入 BiliDesk\FFmpeg\win-x64\ 后重新发布。") -f $pdir
     }
-    $missing = @()
-    foreach ($pat in $RequiredFfmpegPatterns) {
-        if (-not (Get-ChildItem -Path $ffDir -Filter $pat -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-            $missing += $pat
-        }
-    }
+    $missing = Get-MissingFfmpegPatterns -Dir $ffDir
     if ($missing.Count -gt 0) {
-        throw ("发布产物 {0} 缺少核心 FFmpeg 动态库: {1}。请补全 BiliDesk\FFmpeg\win-x64\ 后重新发布。" -f $ffDir, ($missing -join ", "))
+        throw ("发布产物 {0} 缺少核心 FFmpeg 动态库(或为空文件): {1}。请补全 BiliDesk\FFmpeg\win-x64\ 后重新发布。" -f $ffDir, ($missing -join ", "))
     }
-    $dllCount = (Get-ChildItem -Path $ffDir -Filter "*.dll" -File).Count
-    Write-Host ("  FFmpeg OK ({0} 个 DLL)  ({1})" -f $dllCount, (Split-Path $pdir -Leaf))
+    $ffLic = Join-Path $ffDir "LICENSE.txt"
+    $bundleFfmpegLic = Join-Path $pdir "Licenses\FFmpeg-LGPL-3.0.txt"
+    if (-not (Test-NonEmptyLicenseFile -Path $ffLic)) {
+        throw ("发布产物 {0} 缺少非空的 FFmpeg LGPL-3.0 许可文件 LICENSE.txt。" -f $ffDir)
+    }
+    if (-not (Test-NonEmptyLicenseFile -Path $bundleFfmpegLic)) {
+        throw ("发布产物 {0} 缺少非空的 Licenses\FFmpeg-LGPL-3.0.txt 许可文件。" -f $pdir)
+    }
+    $dllCount = (Get-ChildItem -LiteralPath $ffDir -Filter "*.dll" -File | Where-Object { $_.Length -gt 0 }).Count
+    Write-Host ("  FFmpeg OK ({0} 个 DLL + LICENSE.txt)  ({1})" -f $dllCount, (Split-Path $pdir -Leaf))
 }
 
 Write-Host "== 3.5/6 拷贝 LICENSE 与第三方组件声明到三套产物 =="

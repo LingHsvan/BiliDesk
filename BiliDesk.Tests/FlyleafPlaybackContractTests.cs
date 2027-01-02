@@ -26,15 +26,25 @@ public class FlyleafPlaybackContractTests
             // 1) 无任何目录 -> ":FFmpeg"
             Assert.Equal(":FFmpeg", FlyleafBootstrap.ResolveFFmpegPath(tempRoot, null));
 
-            // 2) 仅 FFmpeg 目录 -> FFmpeg
+            // 2) 空 FFmpeg / 空 FFmpeg\win-x64 均不应命中，仍返回 ":FFmpeg"
             Directory.CreateDirectory(ffmpegDir);
+            Directory.CreateDirectory(winX64Dir);
+            Assert.Equal(":FFmpeg", FlyleafBootstrap.ResolveFFmpegPath(tempRoot, null));
+
+            // 3) 仅 FFmpeg 含非空 DLL（且 FFmpeg\win-x64 为空目录）-> 必须回退命中 FFmpeg
+            File.WriteAllBytes(Path.Combine(ffmpegDir, "avcodec-63.dll"), [1]);
             Assert.Equal(ffmpegDir, FlyleafBootstrap.ResolveFFmpegPath(tempRoot, null));
 
-            // 3) 同时存在 FFmpeg 与 FFmpeg\win-x64 -> 必须优先命中 FFmpeg\win-x64
-            Directory.CreateDirectory(winX64Dir);
+            // 4) FFmpeg\win-x64 仅含 0 字节文件 -> 仍回退命中 FFmpeg
+            var emptyWinX64Dll = Path.Combine(winX64Dir, "avcodec-63.dll");
+            File.WriteAllBytes(emptyWinX64Dll, []);
+            Assert.Equal(ffmpegDir, FlyleafBootstrap.ResolveFFmpegPath(tempRoot, null));
+
+            // 5) FFmpeg\win-x64 含非空 DLL -> 优先命中 FFmpeg\win-x64
+            File.WriteAllBytes(emptyWinX64Dll, [1]);
             Assert.Equal(winX64Dir, FlyleafBootstrap.ResolveFFmpegPath(tempRoot, null));
 
-            // 4) 环境变量 BILIDESK_FFMPEG_PATH 指向存在目录 -> 最高优先级
+            // 6) 环境变量 BILIDESK_FFMPEG_PATH 指向存在目录 -> 最高优先级
             Directory.CreateDirectory(envDir);
             Assert.Equal(envDir, FlyleafBootstrap.ResolveFFmpegPath(tempRoot, envDir));
         }
@@ -696,27 +706,28 @@ public class FlyleafPlaybackContractTests
             var (missingDir, allMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(":FFmpeg", nestedBase);
             Assert.Null(missingDir);
             Assert.Equal(
-                ["avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll"],
+                ["avcodec*.dll", "avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll", "avdevice*.dll", "avfilter*.dll"],
                 allMissing);
 
-            // 2) 上级存在空 FFmpeg 目录 -> 命中目录但缺失全部 5 个核心库
+            // 2) 上级存在空 FFmpeg 目录 -> 命中目录但缺失全部 7 个核心库
             var parentFfmpeg = Path.Combine(tempRoot, "FFmpeg");
             Directory.CreateDirectory(parentFfmpeg);
             var (emptyDir, emptyMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(":FFmpeg", nestedBase);
             Assert.Equal(parentFfmpeg, emptyDir);
-            Assert.Equal(5, emptyMissing.Length);
+            Assert.Equal(7, emptyMissing.Length);
 
-            // 3) 仅放部分 DLL -> 仅报告剩余缺失项
-            File.WriteAllBytes(Path.Combine(parentFfmpeg, "avcodec-61.dll"), []);
+            // 3) 仅放非空 avcodec -> 报告剩余 6 个缺失项（0 字节文件同样视为缺失）
+            File.WriteAllBytes(Path.Combine(parentFfmpeg, "avcodec-63.dll"), [1]);
+            File.WriteAllBytes(Path.Combine(parentFfmpeg, "avdevice-63.dll"), []);
             var (partialDir, partialMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(parentFfmpeg, nestedBase);
             Assert.Equal(parentFfmpeg, partialDir);
             Assert.Equal(
-                ["avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll"],
+                ["avformat*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll", "avdevice*.dll", "avfilter*.dll"],
                 partialMissing);
 
-            // 4) 补齐全部 5 个核心 DLL -> 探测通过
-            foreach (var name in new[] { "avformat-61.dll", "avutil-59.dll", "swresample-5.dll", "swscale-8.dll" })
-                File.WriteAllBytes(Path.Combine(parentFfmpeg, name), []);
+            // 4) 补齐全部 7 个非空核心 DLL -> 探测通过
+            foreach (var name in new[] { "avformat-63.dll", "avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "avdevice-63.dll", "avfilter-12.dll" })
+                File.WriteAllBytes(Path.Combine(parentFfmpeg, name), [1]);
 
             var (okDir, okMissing) = FlyleafBootstrap.ProbeFFmpegRuntime(":FFmpeg", nestedBase);
             Assert.Equal(parentFfmpeg, okDir);
@@ -782,8 +793,12 @@ public class FlyleafPlaybackContractTests
             var sentinelPath = Path.Combine(destDir, "old-sentinel.dll");
             File.WriteAllText(sentinelPath, "old");
 
-            foreach (var name in new[] { "avcodec-63.dll", "avformat-63.dll", "avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "LICENSE.txt" })
+            foreach (var name in new[] { "avcodec-63.dll", "avformat-63.dll", "avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "avdevice-63.dll", "avfilter-12.dll" })
                 File.WriteAllText(Path.Combine(srcDir, name), "dummy-" + name);
+            File.WriteAllText(Path.Combine(srcDir, "LICENSE.txt"), "top-level-lgpl-3.0");
+            var subLicDir = Path.Combine(srcDir, "sub");
+            Directory.CreateDirectory(subLicDir);
+            File.WriteAllText(Path.Combine(subLicDir, "LICENSE.txt"), "subdir-license");
             System.IO.Compression.ZipFile.CreateFromDirectory(srcDir, zipPath);
 
             var validHash = Convert.ToHexString(
@@ -822,9 +837,37 @@ public class FlyleafPlaybackContractTests
             }
             Assert.False(File.Exists(sentinelPath));
             Assert.True(File.Exists(Path.Combine(destDir, "avcodec-63.dll")));
-            Assert.True(File.Exists(Path.Combine(destDir, "LICENSE.txt")));
+            Assert.True(File.Exists(Path.Combine(destDir, "avdevice-63.dll")));
+            Assert.True(File.Exists(Path.Combine(destDir, "avfilter-12.dll")));
+            Assert.Equal("top-level-lgpl-3.0", File.ReadAllText(Path.Combine(destDir, "LICENSE.txt")));
+            Assert.Equal("subdir-license", File.ReadAllText(Path.Combine(destDir, "sub-LICENSE.txt")));
             // 确认同级未残留 staging / backup 临时目录
             Assert.Single(Directory.GetDirectories(Path.Combine(tempRoot, "dest")));
+
+            // 3) 缺失/空 LICENSE.txt 必须失败并保留既有目录
+            var noLicSrc = Path.Combine(tempRoot, "src-no-lic");
+            var noLicZip = Path.Combine(tempRoot, "ffmpeg-no-lic.zip");
+            Directory.CreateDirectory(noLicSrc);
+            foreach (var name in new[] { "avcodec-63.dll", "avformat-63.dll", "avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "avdevice-63.dll", "avfilter-12.dll" })
+                File.WriteAllText(Path.Combine(noLicSrc, name), "dummy-" + name);
+            File.WriteAllText(Path.Combine(noLicSrc, "LICENSE.txt"), "");
+            System.IO.Compression.ZipFile.CreateFromDirectory(noLicSrc, noLicZip);
+            var noLicHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(noLicZip)));
+            var noLicPsi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "pwsh",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -Force -LocalArchivePath \"{noLicZip}\" -DestDir \"{destDir}\" -ExpectedSha256 {noLicHash}",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            using (var noLicProc = System.Diagnostics.Process.Start(noLicPsi)!)
+            {
+                Assert.True(noLicProc.WaitForExit(15_000));
+                Assert.NotEqual(0, noLicProc.ExitCode);
+            }
+            Assert.Equal("top-level-lgpl-3.0", File.ReadAllText(Path.Combine(destDir, "LICENSE.txt")));
         }
         finally
         {
@@ -1076,6 +1119,63 @@ public class FlyleafPlaybackContractTests
         Assert.True(failStarted);
         Assert.NotNull(failLastError);
         Assert.Equal(1, failAttempts);
+    }
+
+    [Fact]
+    public void FlyleafBootstrap_EnsureStartedCore_RejectsMissingAvdeviceAndAvfilterWithoutLockingStarted()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "bilidesk-ffmpeg-7dll-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var winX64 = Path.Combine(tempRoot, "FFmpeg", "win-x64");
+            Directory.CreateDirectory(winX64);
+            foreach (var name in new[] { "avcodec-63.dll", "avformat-63.dll", "avutil-61.dll", "swresample-7.dll", "swscale-10.dll" })
+                File.WriteAllBytes(Path.Combine(winX64, name), [1]);
+
+            bool started = false;
+            Exception? lastError = null;
+            bool engineLoaded = false;
+            int startAttempts = 0;
+
+            Assert.False(FlyleafBootstrap.EnsureStartedCore(
+                ref started,
+                ref lastError,
+                isEngineLoaded: () => engineLoaded,
+                resolvePath: () => FlyleafBootstrap.ResolveFFmpegPath(tempRoot, null),
+                probeRuntime: path => FlyleafBootstrap.ProbeFFmpegRuntime(path, tempRoot),
+                startEngine: _ =>
+                {
+                    startAttempts++;
+                    engineLoaded = true;
+                }));
+            Assert.False(started);
+            Assert.Equal(0, startAttempts);
+            Assert.NotNull(lastError);
+            Assert.Contains("avdevice*.dll", lastError!.Message);
+            Assert.Contains("avfilter*.dll", lastError.Message);
+
+            // 补齐 avdevice 与 avfilter 后允许重新启动并成功
+            File.WriteAllBytes(Path.Combine(winX64, "avdevice-63.dll"), [1]);
+            File.WriteAllBytes(Path.Combine(winX64, "avfilter-12.dll"), [1]);
+            Assert.True(FlyleafBootstrap.EnsureStartedCore(
+                ref started,
+                ref lastError,
+                isEngineLoaded: () => engineLoaded,
+                resolvePath: () => FlyleafBootstrap.ResolveFFmpegPath(tempRoot, null),
+                probeRuntime: path => FlyleafBootstrap.ProbeFFmpegRuntime(path, tempRoot),
+                startEngine: _ =>
+                {
+                    startAttempts++;
+                    engineLoaded = true;
+                }));
+            Assert.True(started);
+            Assert.Null(lastError);
+            Assert.Equal(1, startAttempts);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 
     [Fact]

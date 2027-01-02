@@ -79,18 +79,43 @@
 
   <ItemGroup>
     <!-- 原生 FFmpeg 动态库（Flyleaf.FFmpeg.ABI 仅包含托管绑定，不携带原生 DLL）：
-         将 DLL 放入 BiliDesk\FFmpeg\win-x64\ 或 BiliDesk\FFmpeg\ 后，构建与发布会自动复制到输出目录。
+         将 DLL 与 LICENSE.txt 放入 BiliDesk\FFmpeg\win-x64\（或回退目录 BiliDesk\FFmpeg\）后，构建与发布会自动复制到输出目录。
          先移除 SDK 默认纳入的 None 项，避免 EnableDefaultNoneItems=true 产生重复项或 NETSDK1152。
-         ExcludeFromSingleFile=true 确保单文件便携版仍以独立文件输出到 FFmpeg\ 目录供 FlyleafBootstrap 加载。 -->
-    <None Remove="FFmpeg\**\*.dll" />
-    <None Include="FFmpeg\win-x64\*.dll" Condition="Exists('FFmpeg\win-x64')">
+         ExcludeFromSingleFile=true 确保单文件便携版仍以独立文件输出到 FFmpeg\ / Licenses\ 目录供 FlyleafBootstrap 加载与合规随附。 -->
+    <None Remove="FFmpeg\**\*.dll;FFmpeg\**\LICENSE*;FFmpeg\**\COPYING*;FFmpeg\**\*-LICENSE*;FFmpeg\**\*-COPYING*" />
+    <_FfmpegWinX64Dlls Include="FFmpeg\win-x64\*.dll" Condition="Exists('FFmpeg\win-x64')" />
+    <None Include="FFmpeg\win-x64\*.dll" Condition="'@(_FfmpegWinX64Dlls)' != ''">
       <Link>FFmpeg\win-x64\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </None>
-    <None Include="FFmpeg\*.dll" Condition="Exists('FFmpeg')">
+    <None Include="FFmpeg\*.dll" Condition="'@(_FfmpegWinX64Dlls)' == '' and Exists('FFmpeg')">
       <Link>FFmpeg\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </None>
+    <None Include="FFmpeg\win-x64\LICENSE*;FFmpeg\win-x64\COPYING*;FFmpeg\win-x64\*-LICENSE*;FFmpeg\win-x64\*-COPYING*" Condition="'@(_FfmpegWinX64Dlls)' != ''">
+      <Link>FFmpeg\win-x64\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </None>
+    <None Include="FFmpeg\LICENSE*;FFmpeg\COPYING*;FFmpeg\*-LICENSE*;FFmpeg\*-COPYING*" Condition="'@(_FfmpegWinX64Dlls)' == '' and Exists('FFmpeg')">
+      <Link>FFmpeg\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </None>
+    <None Include="FFmpeg\win-x64\LICENSE.txt" Condition="'@(_FfmpegWinX64Dlls)' != '' and Exists('FFmpeg\win-x64\LICENSE.txt')">
+      <Link>Licenses\FFmpeg-LGPL-3.0.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </None>
+    <None Include="FFmpeg\LICENSE.txt" Condition="'@(_FfmpegWinX64Dlls)' == '' and Exists('FFmpeg\LICENSE.txt')">
+      <Link>Licenses\FFmpeg-LGPL-3.0.txt</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
