@@ -91,7 +91,7 @@ public sealed class Iec61937Eac3Packetizer
                 _filledBytes = data.Length;
                 _independentFrames = 1;
             }
-            else if (bsid <= 10)
+            else
             {
                 _deferUntilNextIndependent = false;
             }

@@ -368,4 +368,33 @@ public class Iec61937Eac3PacketizerTests
         Assert.Equal(18, outAc3Second.PayloadBytes);
         Assert.Equal(500, outAc3Second.PtsTicks);
     }
+
+    [Fact]
+    public void PushPacket_DeferredFullGroupFollowedByOversizedEac3Independent_FlushesPreviousAndResetsDeferState()
+    {
+        var pkt = new Iec61937Eac3Packetizer();
+        // 先聚满 1 组 E-AC-3 (bsid=16, numblkscod=3 -> repeat=1)，处于 _deferUntilNextIndependent=true 待延迟输出态
+        var validFull = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 120, seed: 0x11);
+        var oversizedEac3 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: Iec61937Eac3Packetizer.MaxPayloadBytes + 1, seed: 0x22);
+
+        Assert.False(pkt.PushPacket(validFull, ptsTicks: 100, out _));
+        Assert.Equal(120, pkt.BufferedBytes);
+
+        // 超大 E-AC-3 独立帧到达：先输出前一组，再丢弃自身并复位延迟标志
+        Assert.True(pkt.PushPacket(oversizedEac3, ptsTicks: 200, out var flushed));
+        Assert.Equal(120, flushed.PayloadBytes);
+        Assert.Equal(100, flushed.PtsTicks);
+        Assert.Equal(0, pkt.BufferedBytes);
+
+        // 若延迟标志已正确复位，随后到达的孤立附属子流仍会被安全隔离，再来的正常 E-AC-3 组完整封包输出
+        var nextValid1 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 20, seed: 0x33);
+        var nextValid2 = MakeEac3Frame(bsid: 16, fscod: 0, numblkscod: 3, strmtyp: 0, length: 24, seed: 0x44);
+        Assert.False(pkt.PushPacket(nextValid1, ptsTicks: 300, out _));
+        Assert.True(pkt.PushPacket(nextValid2, ptsTicks: 400, out var emitted));
+        Assert.Equal(20, emitted.PayloadBytes);
+        Assert.Equal(300, emitted.PtsTicks);
+        Assert.True(pkt.TryFlush(out var tail));
+        Assert.Equal(24, tail.PayloadBytes);
+        Assert.Equal(400, tail.PtsTicks);
+    }
 }

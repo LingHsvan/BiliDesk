@@ -40,7 +40,6 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
     private long _lastValidQpc100Ns;
     private long _lastReturnedTicks;
     private long _underrunSilenceTicks;
-    private double _playbackRate = 1.0;
 
     public WasapiExclusiveAudioClock(IWasapiClockSource source, Func<long>? qpc100NsProvider = null, bool deferHwOrigin = false)
     {
@@ -57,8 +56,8 @@ public sealed class WasapiExclusiveAudioClock : IAudioClock
 
     public double PlaybackRate
     {
-        get { lock (_gate) return _playbackRate; }
-        set { lock (_gate) _playbackRate = double.IsFinite(value) && value > 0 ? value : 1.0; }
+        get => 1.0;
+        set { /* 独占直通仅支持硬件 1.0x 速率 */ }
     }
 
     public bool IsDiscontinuous

@@ -21,6 +21,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     private const int AudclntEInvalidDevicePeriod = unchecked((int)0x88890020);
     internal const int QueueCapacity = MaxQueuedBursts;
     private readonly Iec61937Eac3Packetizer _packetizer = new();
+    private readonly Action<string>? _log;
     private readonly Queue<Iec61937BurstFrame> _queue = new();
     private readonly object _packetGate = new();
     private readonly object _queueGate = new();
@@ -37,10 +38,14 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     private WasapiExclusiveAudioClock? _clock;
     private AutoResetEvent? _bufferEvent;
     private Thread? _renderThread;
+    private Thread? _timedOutRenderThread;
     private uint _bufferFrames;
     private volatile bool _running;
     private volatile bool _paused;
-    private volatile bool _disposed;
+    private int _disposedFlag;
+    private bool _disposed => Volatile.Read(ref _disposedFlag) != 0;
+    private int _backpressureWaiters;
+    private int _stateGateWaiters;
     private bool _anchored;
     private int _negotiatedSampleRate;
     private uint _negotiatedBytesPerSec = 768_000;
@@ -58,11 +63,19 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     public Guid NegotiatedSubFormat => _negotiatedSubFormat;
     internal int QueuedBurstCount { get { lock (_queueGate) return _queue.Count; } }
     internal bool IsRunningForTest => _running;
+    internal bool IsDisposedForTest => _disposed;
+    internal int BackpressureWaiterCountForTest => Volatile.Read(ref _backpressureWaiters);
+    internal int StateGateWaiterCountForTest => Volatile.Read(ref _stateGateWaiters);
     internal bool HasQueueSpaceForTest => _queueHasSpace.IsSet;
     internal int FlushEpochForTest => Volatile.Read(ref _flushEpoch);
     internal long UnderrunSilenceRemainderForTest { get { lock (_queueGate) return _underrunSilenceBytesRemainder; } }
 
     public event Action<string>? Faulted;
+
+    public WasapiExclusiveDolbyBackend(Action<string>? log = null)
+    {
+        _log = log;
+    }
 
     internal void EnableTestSession(int negotiatedSampleRate = 48_000, WasapiExclusiveAudioClock? clock = null, IAudioClient? audioClient = null)
     {
@@ -85,7 +98,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         _bufferFrames = Iec61937Eac3Packetizer.FrameSizeBytes / WaveFormatExtensibleIec61937.DefaultBlockAlign;
         Interlocked.Exchange(ref _faultSignaled, 0);
         _paused = false;
-        _disposed = false;
+        Volatile.Write(ref _disposedFlag, 0);
         _running = true;
     }
 
@@ -122,6 +135,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         if (_queueHasSpace.IsSet)
             return true;
 
+        Interlocked.Increment(ref _backpressureWaiters);
         try
         {
             _queueHasSpace.Wait(cancellationToken);
@@ -133,6 +147,10 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         catch (ObjectDisposedException)
         {
             return false;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _backpressureWaiters);
         }
 
         return !_disposed && _running && !cancellationToken.IsCancellationRequested;
@@ -148,6 +166,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     {
         _running = false;
         ReleaseBackpressureWaiters();
+        if (_disposed) return;
         if (Interlocked.Exchange(ref _faultSignaled, 1) == 0)
             Faulted?.Invoke(reason);
     }
@@ -306,9 +325,15 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         Action? startRenderThread = null)
     {
         // 统一锁序 _stateGate -> _renderIoGate，与 Dispose() -> CleanupCom() 严格互斥发布到实例字段。
-        lock (_stateGate)
+        bool decremented = false;
+        Interlocked.Increment(ref _stateGateWaiters);
+        try
         {
-            lock (_renderIoGate)
+            lock (_stateGate)
+            {
+                Interlocked.Decrement(ref _stateGateWaiters);
+                decremented = true;
+                lock (_renderIoGate)
             {
                 if (_disposed || cancellationToken.IsCancellationRequested)
                     return false;
@@ -350,6 +375,12 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 }
                 return true;
             }
+        }
+        }
+        finally
+        {
+            if (!decremented)
+                Interlocked.Decrement(ref _stateGateWaiters);
         }
     }
 
@@ -620,25 +651,50 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         {
             while (_running && !_disposed)
             {
-                var ev = _bufferEvent;
+                AutoResetEvent? ev;
+                lock (_renderIoGate)
+                {
+                    if (!_running || _disposed) break;
+                    ev = _bufferEvent;
+                }
                 if (ev == null) break;
 
-                bool signaled = ev.WaitOne(50);
+                bool signaled;
+                try
+                {
+                    signaled = ev.WaitOne(50);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+
                 if (!_running || _disposed) break;
 
                 // 事件超时或暂停状态绝不调用 GetBuffer，防止无意义唤醒
                 if (!signaled || _paused) continue;
 
-                var rc = _renderClient;
-                if (rc == null || _bufferFrames == 0) continue;
+                IAudioRenderClient? rc;
+                uint bufferFrames;
+                lock (_renderIoGate)
+                {
+                    if (!_running || _disposed || _paused) continue;
+                    rc = _renderClient;
+                    bufferFrames = _bufferFrames;
+                }
+                if (rc == null || bufferFrames == 0) continue;
 
                 if (!ExecuteRenderIteration(rc))
                     break;
             }
         }
+        catch (ObjectDisposedException)
+        {
+            // Dispose/CleanupCom 并发释放事件句柄时正常退出，绝不误报 Fault
+        }
         catch (Exception ex)
         {
-            SignalFault($"WASAPI 独占渲染线程异常: {ex.Message}");
+            SignalFaultIfNotDisposed($"WASAPI 独占渲染线程异常: {ex.Message}");
         }
     }
 
@@ -674,6 +730,10 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 }
             }
         }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
         catch (Exception ex)
         {
             faultReason = $"WASAPI 独占渲染线程异常: {ex.Message}";
@@ -681,7 +741,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
         }
 
         if (faultReason != null)
-            SignalFault(faultReason);
+            SignalFaultIfNotDisposed(faultReason);
         return ok;
     }
 
@@ -823,7 +883,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             }
         }
         if (faultReason != null)
-            SignalFault(faultReason);
+            SignalFaultIfNotDisposed(faultReason);
     }
 
     public void Pause()
@@ -859,7 +919,7 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
             }
         }
         if (faultReason != null)
-            SignalFault(faultReason);
+            SignalFaultIfNotDisposed(faultReason);
     }
 
     /// <summary>
@@ -886,32 +946,61 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
     public void SetMute(bool mute) { }
     public void SetPlaybackRate(double rate)
     {
-        if (_clock != null) _clock.PlaybackRate = rate;
+        // WASAPI 独占直通时钟由硬件载波 1.0x 驱动，忽略非 1.0 倍速以免主时钟与实际音频漂移
+        if (double.IsFinite(rate) && Math.Abs(rate - 1.0) > 0.01)
+            _log?.Invoke($"[audio-route] WASAPI 独占直通仅支持 1.0x 时钟速率，忽略 SetPlaybackRate({rate:0.##})");
     }
 
-    public void Stop()
+    public void Stop() => StopCore();
+
+    private bool StopCore()
     {
         _running = false;
         _clock?.Detach();
         ReleaseBackpressureWaiters();
         try { _bufferEvent?.Set(); } catch { }
-        lock (_stateGate)
+        bool decremented = false;
+        Interlocked.Increment(ref _stateGateWaiters);
+        try
         {
-            lock (_renderIoGate)
+            lock (_stateGate)
             {
-                try { _audioClient?.Stop(); } catch { }
+                Interlocked.Decrement(ref _stateGateWaiters);
+                decremented = true;
+                lock (_renderIoGate)
+                {
+                    try { _audioClient?.Stop(); } catch { }
+                }
             }
         }
+        finally
+        {
+            if (!decremented)
+                Interlocked.Decrement(ref _stateGateWaiters);
+        }
+
         // Join 必须在锁外执行，避免与渲染线程内 SignalFault / 回调形成互等
+        bool exited = true;
         var t = Interlocked.Exchange(ref _renderThread, null);
         if (t != null && t.IsAlive && t != Thread.CurrentThread)
         {
-            try { t.Join(1000); } catch { }
+            try
+            {
+                exited = t.Join(1000);
+                if (!exited)
+                    Volatile.Write(ref _timedOutRenderThread, t);
+            }
+            catch
+            {
+                exited = false;
+                Volatile.Write(ref _timedOutRenderThread, t);
+            }
         }
         OnRawAudioFlushed();
+        return exited;
     }
 
-    private void CleanupCom()
+    private void CleanupCom(bool renderThreadExited = true)
     {
         _clock?.Detach();
         AutoResetEvent? ev;
@@ -929,16 +1018,28 @@ public sealed class WasapiExclusiveDolbyBackend : IAudioSinkBackend
                 _bufferEvent = null;
             }
         }
-        try { ev?.Dispose(); } catch { }
+
+        try { ev?.Set(); } catch { }
+
+        bool canDisposeEvent = renderThreadExited;
+        if (!canDisposeEvent)
+        {
+            var timedOut = Volatile.Read(ref _timedOutRenderThread);
+            canDisposeEvent = timedOut == null || !timedOut.IsAlive || timedOut == Thread.CurrentThread;
+        }
+        if (canDisposeEvent)
+        {
+            Volatile.Write(ref _timedOutRenderThread, null);
+            try { ev?.Dispose(); } catch { }
+        }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
         ReleaseBackpressureWaiters();
-        Stop();
-        CleanupCom();
+        bool exited = StopCore();
+        CleanupCom(exited);
     }
 
     private sealed class NullAudioClock : IAudioClock

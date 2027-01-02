@@ -559,4 +559,17 @@ public class ExternalAudioClockTests
         Assert.False(clock.IsSeekTimedOutUnconverged);
         Assert.True(clock.IsDiscontinuous);
     }
+
+    [Fact]
+    public void WasapiClock_PlaybackRateRemainsFixedAtOneX()
+    {
+        var clock = new WasapiExclusiveAudioClock(new FakeWasapiClockSource());
+        Assert.Equal(1.0, clock.PlaybackRate);
+
+        clock.PlaybackRate = 2.0;
+        Assert.Equal(1.0, clock.PlaybackRate);
+
+        clock.PlaybackRate = 0.5;
+        Assert.Equal(1.0, clock.PlaybackRate);
+    }
 }

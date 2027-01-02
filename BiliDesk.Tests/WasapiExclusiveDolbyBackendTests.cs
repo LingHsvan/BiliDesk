@@ -44,6 +44,17 @@ public class WasapiExclusiveDolbyBackendTests
             6);
     }
 
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = Environment.TickCount64 + Math.Max(50L, (long)timeout.TotalMilliseconds);
+        while (!condition())
+        {
+            if (Environment.TickCount64 >= deadline)
+                throw new TimeoutException($"等待条件超时 ({timeout.TotalMilliseconds:0}ms)");
+            await Task.Yield();
+        }
+    }
+
     private static ushort ReadBurstSeq(byte[] burstFrame)
     {
         // BuildBurstFrame 做 16-bit 字节序交换：原 big-endian [seqHi, seqLo] 变为 little-endian [seqLo, seqHi]
@@ -73,7 +84,8 @@ public class WasapiExclusiveDolbyBackendTests
         });
 
         Assert.True(enteredWait.Wait(TimeSpan.FromSeconds(2)));
-        await Task.Delay(120);
+        await WaitUntilAsync(() => backend.BackpressureWaiterCountForTest == 1, TimeSpan.FromSeconds(2));
+        await Task.Yield();
         Assert.False(waitTask.IsCompleted); // 队列满时必须阻塞，不得丢弃前段音频
 
         var firstOut = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
@@ -110,7 +122,7 @@ public class WasapiExclusiveDolbyBackendTests
 
             using var cts = new CancellationTokenSource();
             var task = Task.Run(() => backend.WaitForQueueCapacity(cts.Token));
-            await Task.Delay(50);
+            await WaitUntilAsync(() => backend.BackpressureWaiterCountForTest == 1, TimeSpan.FromSeconds(2));
             cts.Cancel();
             Assert.False(await task.WaitAsync(TimeSpan.FromSeconds(2)));
         }
@@ -126,7 +138,7 @@ public class WasapiExclusiveDolbyBackendTests
             }
 
             var task = Task.Run(() => backend.WaitForQueueCapacity(CancellationToken.None));
-            await Task.Delay(50);
+            await WaitUntilAsync(() => backend.BackpressureWaiterCountForTest == 1, TimeSpan.FromSeconds(2));
             backend.OnRawAudioFlushed();
             Assert.True(await task.WaitAsync(TimeSpan.FromSeconds(2)));
         }
@@ -142,7 +154,7 @@ public class WasapiExclusiveDolbyBackendTests
             }
 
             var task = Task.Run(() => backend.WaitForQueueCapacity(CancellationToken.None));
-            await Task.Delay(50);
+            await WaitUntilAsync(() => backend.BackpressureWaiterCountForTest == 1, TimeSpan.FromSeconds(2));
             backend.Stop();
             Assert.False(await task.WaitAsync(TimeSpan.FromSeconds(2)));
         }
@@ -440,7 +452,8 @@ public class WasapiExclusiveDolbyBackendTests
 
         // Dispose 会依次调用 Stop 与 CleanupCom：必须等待持有 _stateGate -> _renderIoGate 的 Play 退出后才能返回
         var disposeTask = Task.Run(() => backend.Dispose());
-        await Task.Delay(120);
+        await WaitUntilAsync(() => backend.IsDisposedForTest && backend.StateGateWaiterCountForTest >= 1, TimeSpan.FromSeconds(2));
+        await Task.Yield();
         Assert.False(disposeTask.IsCompleted);
         Assert.False(Volatile.Read(ref startFinished));
 
@@ -682,7 +695,7 @@ public class WasapiExclusiveDolbyBackendTests
         Assert.True(enteredStart.Wait(TimeSpan.FromSeconds(2)));
 
         var disposeTask = Task.Run(() => backend.Dispose());
-        await Task.Delay(50);
+        await WaitUntilAsync(() => backend.IsDisposedForTest && backend.StateGateWaiterCountForTest >= 1, TimeSpan.FromSeconds(2));
 
         IMMDeviceEnumerator? enumerator = null;
         IMMDevice? device = null;
@@ -698,7 +711,8 @@ public class WasapiExclusiveDolbyBackendTests
             bufferFrames: 6144, sampleRate: 48_000, bytesPerSec: 768_000, Guid.Empty, CancellationToken.None,
             startRenderThread: () => threadStarts++));
 
-        await Task.Delay(50);
+        await WaitUntilAsync(() => backend.StateGateWaiterCountForTest >= 2, TimeSpan.FromSeconds(2));
+        await Task.Yield();
         Assert.False(disposeTask.IsCompleted);
         Assert.False(publishTask.IsCompleted);
 
@@ -720,6 +734,68 @@ public class WasapiExclusiveDolbyBackendTests
 
         Assert.False(backend.IsRunningForTest);
         Assert.Equal(0, faultCount);
+    }
+
+    [Fact]
+    public void Dispose_NeverSignalsFault_WhenBufferEventDisposedOrRenderLoopThrowsAfterDispose()
+    {
+        var backend = new WasapiExclusiveDolbyBackend();
+        int faultCount = 0;
+        backend.Faulted += _ => Interlocked.Increment(ref faultCount);
+        backend.EnableTestSession(48_000);
+
+        backend.Dispose();
+        backend.SignalFaultForTest("post-dispose fault");
+
+        var throwingClient = new FullFakeRenderClient(_ => throw new ObjectDisposedException("renderClient"));
+        backend.RunRenderIterationForTest(throwingClient, 6144);
+
+        Assert.Equal(0, faultCount);
+        Assert.False(backend.IsRunningForTest);
+    }
+
+    [Fact]
+    public void SetPlaybackRate_KeepsHardwareClockAtOneX()
+    {
+        var logs = new List<string>();
+        var clock = new WasapiExclusiveAudioClock(new DummyWasapiClockSource());
+        using var backend = new WasapiExclusiveDolbyBackend(logs.Add);
+        backend.EnableTestSession(48_000, clock: clock);
+
+        backend.SetPlaybackRate(2.0);
+        Assert.Equal(1.0, clock.PlaybackRate);
+        Assert.Single(logs);
+
+        backend.SetPlaybackRate(1.0);
+        Assert.Equal(1.0, clock.PlaybackRate);
+        Assert.Single(logs);
+    }
+
+    [Fact]
+    public void FlushEndOfStream_DrainsBufferedTailGroupAndAnchorsClock()
+    {
+        var clock = new WasapiExclusiveAudioClock(new DummyWasapiClockSource()) { IsActive = true };
+        using var backend = new WasapiExclusiveDolbyBackend();
+        backend.EnableTestSession(48_000, clock: clock);
+
+        var pkt = MakeEac3SingleBurstPacket(seq: 7, ptsTicks: TimeSpan.FromSeconds(12).Ticks);
+        Assert.True(backend.OnRawAudioPacket(in pkt));
+        Assert.Equal(0, backend.QueuedBurstCount);
+
+        Assert.True(backend.FlushEndOfStream());
+        Assert.Equal(1, backend.QueuedBurstCount);
+        Assert.Equal(TimeSpan.FromSeconds(12).Ticks, clock.GetPositionTicks());
+
+        var outBuf = new byte[Iec61937Eac3Packetizer.FrameSizeBytes];
+        backend.RenderIntoBufferForTest(outBuf);
+        Assert.Equal((ushort)7, ReadBurstSeq(outBuf));
+        Assert.False(backend.FlushEndOfStream());
+    }
+
+    private sealed class DummyWasapiClockSource : IWasapiClockSource
+    {
+        public int GetFrequency(out ulong frequency) { frequency = 768_000; return 0; }
+        public int GetPosition(out ulong position, out ulong qpcPosition) { position = 0; qpcPosition = 0; return 0; }
     }
 
     private sealed class FullFakeRenderClient(
