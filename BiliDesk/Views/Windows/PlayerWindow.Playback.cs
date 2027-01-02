@@ -1005,6 +1005,31 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>外置音频路由（如 WinRT 杜比）起播冷唤醒与对齐宽限期(毫秒)</summary>
     internal const long ExternalAudioStartupGraceMs = 2_500;
 
+    internal static void BeginExternalAudioStartupGrace(
+        long nowTickMs,
+        out long graceUntilTickMs,
+        out bool hasObservedAdvance,
+        out long baselineMs)
+    {
+        graceUntilTickMs = nowTickMs + ExternalAudioStartupGraceMs;
+        hasObservedAdvance = false;
+        baselineMs = -1;
+    }
+
+    internal static void UpdatePlaybackAdvanceTracking(
+        long timeMs,
+        ref long baselineMs,
+        ref bool hasObservedAdvance)
+    {
+        if (baselineMs < 0 || timeMs < baselineMs)
+        {
+            baselineMs = timeMs;
+            return;
+        }
+        if (!hasObservedAdvance && timeMs - baselineMs >= StallIdleToleranceMs)
+            hasObservedAdvance = true;
+    }
+
     internal static bool ShouldDeferStallForExternalAudio(
         bool externalAudioAligning,
         long nowTickMs,
@@ -2195,10 +2220,7 @@ public partial class PlayerWindow : FluentWindow
         if (timeMs >= 0 && timeMs < 24L * 3600 * 1000)
         {
             _lastKnownMs = timeMs;
-            if (_stallAdvanceBaselineMs < 0)
-                _stallAdvanceBaselineMs = timeMs;
-            else if (!_hasObservedPlaybackAdvance && timeMs - _stallAdvanceBaselineMs >= StallIdleToleranceMs)
-                _hasObservedPlaybackAdvance = true;
+            UpdatePlaybackAdvanceTracking(timeMs, ref _stallAdvanceBaselineMs, ref _hasObservedPlaybackAdvance);
         }
         // EOF 黑层: 能收到时间推进 = 视频正在出帧, 这一刻撤掉最准。
         RestoreVideoAreaBackground();

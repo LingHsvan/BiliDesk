@@ -1570,4 +1570,52 @@ public class WinRtDolbyPlaybackSyncTests
         // 达到上限 3 次后不再重建
         Assert.False(FlyleafPlayerEngine.ShouldAttemptRouteARecoveryRebuild(attempts: 3, nowMs: 100_000, lastAttemptMs: 1_750));
     }
+
+    [Fact]
+    public void BeginExternalAudioStartupGrace_ResetsAdvanceAndBaseline()
+    {
+        BiliDesk.Views.PlayerWindow.BeginExternalAudioStartupGrace(
+            nowTickMs: 10_000,
+            out var graceUntil,
+            out var hasObservedAdvance,
+            out var baselineMs);
+
+        Assert.Equal(10_000 + BiliDesk.Views.PlayerWindow.ExternalAudioStartupGraceMs, graceUntil);
+        Assert.False(hasObservedAdvance);
+        Assert.Equal(-1, baselineMs);
+    }
+
+    [Fact]
+    public void UpdatePlaybackAdvanceTracking_LowersBaselineOnBackwardSeekAndDetectsAdvance()
+    {
+        long baseline = -1;
+        bool advanced = false;
+
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(5_000, ref baseline, ref advanced);
+        Assert.Equal(5_000, baseline);
+        Assert.False(advanced);
+
+        // 回退 Seek 或起播瞬态跳变：下调更新基线，避免推进判断卡死
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(1_200, ref baseline, ref advanced);
+        Assert.Equal(1_200, baseline);
+        Assert.False(advanced);
+
+        // 推进不足阈值仍为 false
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(1_250, ref baseline, ref advanced);
+        Assert.False(advanced);
+
+        // 推进达到 60ms 阈值后置为 true
+        BiliDesk.Views.PlayerWindow.UpdatePlaybackAdvanceTracking(1_260, ref baseline, ref advanced);
+        Assert.True(advanced);
+    }
+
+    [Fact]
+    public void FormatEffectiveAudioRouteStatus_PreservesSwitchingAndRebuildingSuffix()
+    {
+        Assert.Equal("杜比全景声 · 切换中…", BiliDesk.Views.PlayerWindow.FormatEffectiveAudioRouteStatus("杜比全景声", false, true, 30250));
+        Assert.Equal("杜比全景声 · 重建中…", BiliDesk.Views.PlayerWindow.FormatEffectiveAudioRouteStatus("杜比全景声", true, true, 30250));
+        Assert.Equal("切换中…", BiliDesk.Views.PlayerWindow.FormatEffectiveAudioRouteStatus("", false, true, 30250));
+        Assert.Equal("音轨重建中…", BiliDesk.Views.PlayerWindow.FormatEffectiveAudioRouteStatus("", true, false, 0));
+        Assert.Equal("XAudio2", BiliDesk.Views.PlayerWindow.FormatEffectiveAudioRouteStatus("XAudio2", false, false, 0));
+    }
 }

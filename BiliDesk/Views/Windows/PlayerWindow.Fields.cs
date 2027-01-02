@@ -572,9 +572,8 @@ public partial class PlayerWindow : FluentWindow
     /// <summary>
     /// 撤掉 EOF 时压上的不透明黑, 把手势层还原成常态的近透明底。
     ///
-    /// 这是唯一还允许切黑手势层的路径(播完时 vout 被拆掉, 会露白底)。
-    /// 改窗口大小/最大化/全屏的白闪由 <see cref="ApplyHwndHostLetterboxBackground"/>
-    /// 在原生宿主窗口上治理, 不再走这里。
+    /// 这是唯一还允许切黑手势层的路径(播完时画面被拆掉, 会露白底)。
+    /// Flyleaf DirectComposition 宿主不再使用 Win32 Static 子窗口边带修复。
     /// </summary>
     private void RestoreVideoAreaBackground()
     {

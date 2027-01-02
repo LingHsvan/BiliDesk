@@ -266,10 +266,6 @@ public sealed class VideoPreviewService
                 EndActive();
                 return;
             }
-
-            var posTicks = session.Player.CurTime;
-            if (posTicks > 0 && VideoPreviewPolicy.ShouldLoop(posTicks / 10_000))
-                session.Player.SeekAccurate(0);
         }
         catch { /* 切流/拆解瞬间读快照可能抛, 忽略即可 */ }
     }
@@ -308,12 +304,27 @@ public sealed class VideoPreviewService
     internal static bool ShouldNotifyPreviewOpenFailed(bool failedToOpen, bool disposed)
         => failedToOpen && !disposed;
 
-    internal static bool WaitForRenderThreadExit(Thread? thread, int timeoutMs = TeardownJoinTimeoutMs)
+    internal static bool ShouldRequestPreviewLoopSeek(long posTicks, long nowTickMs, long lastLoopSeekTickMs)
+        => posTicks > 0
+           && VideoPreviewPolicy.ShouldLoop(posTicks / 10_000)
+           && (lastLoopSeekTickMs <= 0 || nowTickMs - lastLoopSeekTickMs >= 1_000);
+
+    internal static bool WaitForRenderThreadExit(Thread? thread, int timeoutMs = TeardownJoinTimeoutMs, Action<string>? logWarning = null)
     {
         if (thread == null || !thread.IsAlive || thread == Thread.CurrentThread)
             return true;
-        try { return thread.Join(timeoutMs); }
-        catch { return false; }
+        try
+        {
+            bool exited = thread.Join(timeoutMs);
+            if (!exited)
+                logWarning?.Invoke($"[VideoPreview] 渲染线程在 {timeoutMs}ms 内未退出");
+            return exited;
+        }
+        catch (Exception ex)
+        {
+            logWarning?.Invoke($"[VideoPreview] 等待渲染线程退出异常: {ex.Message}");
+            return false;
+        }
     }
 
     // ============================================================ 一次预览会话
@@ -324,7 +335,6 @@ public sealed class VideoPreviewService
     private sealed class PreviewSession
     {
         public IVideoPreviewTarget Target { get; }
-        public Player Player { get; }
 
         /// <summary>会话创建时刻(TickCount64), 供"最长存活时间"兜底。</summary>
         public long StartedAt { get; } = Environment.TickCount64;
@@ -333,6 +343,9 @@ public sealed class VideoPreviewService
         public bool HasFrame => Volatile.Read(ref _framesSeen) > 0;
         private int _framesSeen;
 
+        private readonly Player _player;
+        private readonly object _disposeGate = new();
+        private bool _playerDisposed;
         private readonly Dispatcher _dispatcher;
         private readonly Action<PreviewSession>? _onOpenFailed;
         private readonly Thread _renderThread;
@@ -371,9 +384,9 @@ public sealed class VideoPreviewService
                 config.Demuxer.AudioFormatOpt[kv.Key] = kv.Value;
             }
 
-            Player = new Player(config);
-            Player.Audio.Enabled = false;
-            Player.Subtitles.Enabled = false;
+            _player = new Player(config);
+            _player.Audio.Enabled = false;
+            _player.Subtitles.Enabled = false;
             PlayerRuntime.RegisterPlayer();
             _runtimeRegistered = true;
 
@@ -397,6 +410,7 @@ public sealed class VideoPreviewService
         private void RenderLoop()
         {
             long lastPresented = -1;
+            long lastLoopSeekTickMs = 0;
             bool failedToOpen = false;
             try
             {
@@ -407,10 +421,11 @@ public sealed class VideoPreviewService
                     {
                         if (_disposed) break;
                         lastPresented = -1;
+                        lastLoopSeekTickMs = 0;
                         try
                         {
                             // 在 _renderThread 上同步打开预览流，彻底消除 OpenAsync 与 Dispose 的并发竞态
-                            var openArgs = Player.Open(pendingUrl, defaultPlaylistItem: true, defaultVideo: true, defaultAudio: false, defaultSubtitles: false);
+                            var openArgs = _player.Open(pendingUrl, defaultPlaylistItem: true, defaultVideo: true, defaultAudio: false, defaultSubtitles: false);
                             if (_disposed) break;
                             if (!openArgs.Success)
                             {
@@ -427,13 +442,21 @@ public sealed class VideoPreviewService
                         continue;
                     }
 
-                    if (!Player.Video.IsOpened || !Player.IsPlaying)
+                    if (!_player.Video.IsOpened || !_player.IsPlaying)
                     {
                         Thread.Sleep(40);
                         continue;
                     }
 
-                    var presented = Player.Video.FramesPresented;
+                    long nowTickMs = Environment.TickCount64;
+                    if (ShouldRequestPreviewLoopSeek(_player.CurTime, nowTickMs, lastLoopSeekTickMs))
+                    {
+                        lastLoopSeekTickMs = nowTickMs;
+                        try { _player.SeekAccurate(0); } catch { }
+                        continue;
+                    }
+
+                    var presented = _player.Video.FramesPresented;
                     if (presented == lastPresented)
                     {
                         Thread.Sleep(20);
@@ -441,17 +464,17 @@ public sealed class VideoPreviewService
                     }
                     lastPresented = presented;
 
-                    var rotation = ((Player.Renderer?.Rotation ?? 0) + (Player.Video.Stream?.Rotation ?? 0)) % 360;
+                    var rotation = ((_player.Renderer?.Rotation ?? 0) + (_player.Video.Stream?.Rotation ?? 0)) % 360;
                     var (dispW, dispH) = ResolvePreviewSourceSize(
-                        Player.Video.Width,
-                        Player.Video.Height,
-                        Player.Video.AspectRatio.Value,
+                        _player.Video.Width,
+                        _player.Video.Height,
+                        _player.Video.AspectRatio.Value,
                         rotation);
                     var (w, h) = VideoPreviewPolicy.FitFrame(dispW, dispH);
                     if (w <= 0 || h <= 0) { w = 480; h = 270; }
 
                     BitmapSource? snap = null;
-                    try { snap = Player.Renderer?.TakeSnapshotBitmapSource((uint)w, (uint)h); }
+                    try { snap = _player.Renderer?.TakeSnapshotBitmapSource((uint)w, (uint)h); }
                     catch { }
 
                     if (snap != null && snap.PixelWidth > 0 && snap.PixelHeight > 0)
@@ -484,8 +507,15 @@ public sealed class VideoPreviewService
             }
             finally
             {
-                try { Player.CancelCurrentOperation(); } catch { }
-                try { Player.Dispose(); } catch { }
+                lock (_disposeGate)
+                {
+                    if (!_playerDisposed)
+                    {
+                        _playerDisposed = true;
+                        try { _player.CancelCurrentOperation(); } catch { }
+                        try { _player.Dispose(); } catch { }
+                    }
+                }
                 if (_runtimeRegistered)
                 {
                     _runtimeRegistered = false;
@@ -557,11 +587,20 @@ public sealed class VideoPreviewService
             if (Interlocked.Exchange(ref _teardownStarted, 1) != 0) return;
             _disposed = true;
             Volatile.Write(ref _pendingUrl, null);
-            try { Player.CancelCurrentOperation(); } catch { }
+            lock (_disposeGate)
+            {
+                if (!_playerDisposed)
+                {
+                    try { _player.CancelCurrentOperation(); } catch { }
+                }
+            }
             var renderThread = _renderThread;
             if (renderThread.IsAlive && renderThread != Thread.CurrentThread)
             {
-                Task.Run(() => WaitForRenderThreadExit(renderThread, TeardownJoinTimeoutMs));
+                Task.Run(() => WaitForRenderThreadExit(
+                    renderThread,
+                    TeardownJoinTimeoutMs,
+                    msg => App.ReportError(new TimeoutException(msg))));
             }
         }
     }

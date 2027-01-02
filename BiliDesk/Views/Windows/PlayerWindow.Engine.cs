@@ -299,17 +299,10 @@ public partial class PlayerWindow
             if (_closing) return;
             try
             {
-                var hwnd = FindVideoStaticWindow();
-                if (hwnd != IntPtr.Zero) VideoBackdropInterop.PaintClassBackgroundLetterbox(hwnd);
-            }
-            catch { }
-            try
-            {
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_closing) return;
                     RestoreVideoAreaBackground();
-                    StartVideoBackdropFix();
                 }));
             }
             catch { }
@@ -462,7 +455,11 @@ public partial class PlayerWindow
              (!string.IsNullOrEmpty(restartSnap.ActiveAudioRoute) &&
               !string.Equals(restartSnap.ActiveAudioRoute, "XAudio2", StringComparison.OrdinalIgnoreCase))))
         {
-            _externalAudioStartupGraceUntil = Environment.TickCount64 + ExternalAudioStartupGraceMs;
+            BeginExternalAudioStartupGrace(
+                Environment.TickCount64,
+                out _externalAudioStartupGraceUntil,
+                out _hasObservedPlaybackAdvance,
+                out _stallAdvanceBaselineMs);
         }
         LogAudioStateOnce();
 
@@ -534,7 +531,6 @@ public partial class PlayerWindow
         WritePlayerDebug(
             $"\n[Playing] eofBlack={_eofBlackActive} ended={_ended} " +
             $"bg={DescribeVideoAreaBg()} time={SafeReadTime()} state={EngineState}\n");
-        StartVideoBackdropFix();
         UpdatePlayButton();
         if (_isLive) StartLiveDanmakuClock();
         if (_isLive) NoteLivePlaying();

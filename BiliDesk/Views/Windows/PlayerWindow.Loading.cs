@@ -993,6 +993,7 @@ public partial class PlayerWindow : FluentWindow
         QualityList?.Items.Clear();
         _preferredAudioId = 0;
         _audioIds.Clear();
+        CancelPendingAudioTrackSwitch();
         if (AudioTrackPopup != null) AudioTrackPopup.IsOpen = false;
         FillAudioTrackMenu(0);
         _danmaku.Clear();
@@ -1069,7 +1070,6 @@ public partial class PlayerWindow : FluentWindow
         // 本次实际排序回到用户偏好(_commentSort); 新视频重新试热门, 热门空再回退成时间
         _effectiveCommentSort = _commentSort;
         _commentReturnRpid = 0;
-        _videoBackdropGuardTicks = 0;
         // 音频自愈的"上次检查时刻"(_audioHealCheckAt)不清: 它是宽限期计时基准,
         // 跨片保持最多把新片的第一次检查推迟 1.5s; 清零反而会在 aout 未就绪时立刻误检。
         // 遮罩安全网的"上次位置"同理要归零: 留着上一片的进度会让新片的第一次 TimeChanged
@@ -1483,7 +1483,7 @@ public partial class PlayerWindow : FluentWindow
         // UP 主粉丝/获赞代次: 与头像同一类, 换片源时 +1, 挡掉慢到的 card 响应。
         nameof(_upStatsGen),
         // 界面交互态
-        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_audioTrackRebuildInFlight), nameof(_audioSwitchRequestSeq), nameof(_audioSwitchCommittedSeq), nameof(_pendingAudioTrackId), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
+        nameof(_switchingQuality), nameof(_fillingQualityMenu), nameof(_switchingAudioTrack), nameof(_audioTrackRebuildInFlight), nameof(_audioSwitchRequestSeq), nameof(_audioSwitchCommittedSeq), nameof(_pendingAudioTrackId), nameof(_audioSwitchCts), nameof(_fillingAudioTrackMenu), nameof(_updatingSlider),
         nameof(_commentsLoaded), nameof(_postingComment), nameof(_longPressFired),
         // 长按快进的状态与 _longPressFired 同类(都是"这一次手势"的瞬时态): 换片必须复位。
         // _rateBeforeFastForward 也登记在这里 —— 它决定"松手恢复到几倍速",
@@ -1518,7 +1518,6 @@ public partial class PlayerWindow : FluentWindow
         nameof(_isReliableSeekSource),  // seek 可靠性标志: BuildMedia 按片源设置
         nameof(_dmClockRate),           // 弹幕时钟倍率: 换片后由 CalibrateDanmakuClock 重新校准
         nameof(_commentReturnRpid),     // 评论详情返回锚: 属于"上一条评论详情", 换片必须归零
-        nameof(_videoBackdropGuardTicks), // vout 底色守护计数: 3 秒自收尾的瞬态
         nameof(_audioHealCheckAt),      // 音频自愈上次检查时刻: 跨片保持宽限意义, 不必清(见该字段)
         // 合集: 「这个视频有没有合集」属于"这一片"的属性, 换片必须重算。
         // 不清的话换了普通视频入口还挂着, 点开是个空面板。

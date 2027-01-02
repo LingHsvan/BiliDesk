@@ -138,28 +138,47 @@ public class VideoPreviewPolicyTests
         Assert.True(VideoPreviewService.WaitForRenderThreadExit(null, 50));
         Assert.True(VideoPreviewService.WaitForRenderThreadExit(Thread.CurrentThread, 50));
 
+        var allowExit = new ManualResetEventSlim(false);
         var done = new ManualResetEventSlim(false);
         var quick = new Thread(() =>
         {
-            Thread.Sleep(30);
+            allowExit.Wait(TimeSpan.FromSeconds(5));
             done.Set();
         })
         { IsBackground = true };
         quick.Start();
+        allowExit.Set();
         Assert.True(VideoPreviewService.WaitForRenderThreadExit(quick, 2_000));
         Assert.True(done.IsSet);
 
         var gate = new ManualResetEventSlim(false);
         var stuck = new Thread(() => gate.Wait(TimeSpan.FromSeconds(5))) { IsBackground = true };
         stuck.Start();
+        string? loggedWarning = null;
         try
         {
-            Assert.False(VideoPreviewService.WaitForRenderThreadExit(stuck, 50));
+            Assert.False(VideoPreviewService.WaitForRenderThreadExit(stuck, 50, msg => loggedWarning = msg));
+            Assert.NotNull(loggedWarning);
+            Assert.Contains("50ms", loggedWarning);
         }
         finally
         {
             gate.Set();
             stuck.Join(2_000);
         }
+    }
+
+    [Fact]
+    public void ShouldRequestPreviewLoopSeek_RespectsLoopThresholdAndCooldown()
+    {
+        long beforeThresholdTicks = (VideoPreviewPolicy.LoopAfterMs - 1) * 10_000L;
+        long atThresholdTicks = VideoPreviewPolicy.LoopAfterMs * 10_000L;
+
+        Assert.False(VideoPreviewService.ShouldRequestPreviewLoopSeek(0, 10_000, 0));
+        Assert.False(VideoPreviewService.ShouldRequestPreviewLoopSeek(beforeThresholdTicks, 10_000, 0));
+        Assert.True(VideoPreviewService.ShouldRequestPreviewLoopSeek(atThresholdTicks, 10_000, 0));
+        // 1 秒冷却内不重复触发 SeekAccurate(0)
+        Assert.False(VideoPreviewService.ShouldRequestPreviewLoopSeek(atThresholdTicks, 10_999, 10_000));
+        Assert.True(VideoPreviewService.ShouldRequestPreviewLoopSeek(atThresholdTicks, 11_000, 10_000));
     }
 }

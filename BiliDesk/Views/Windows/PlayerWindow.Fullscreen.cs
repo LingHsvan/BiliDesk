@@ -115,10 +115,6 @@ public partial class PlayerWindow : FluentWindow
             // 已处于 Maximized 的窗口再改开关不生效(表现就是"全屏进去了, 任务栏还在")。先退成 Normal 再最大化即可。
             if (WindowState == WindowState.Maximized) WindowState = WindowState.Normal;
             WindowState = WindowState.Maximized;
-
-            // 进全屏同样会按新尺寸重建 vout, 新的 `Static` 子窗口又没被刷成近黑, 画面两侧/上下会露白边。
-            // 与退全屏对称, 这里也刷一次。
-            StartVideoBackdropFix();
         }
         else
         {
@@ -132,9 +128,6 @@ public partial class PlayerWindow : FluentWindow
             // 不要在这里补 WS_CAPTION: 由下面"窗口状态还原之后"那次 SyncCaptionForAcrylic 统一补
             // (那时 WindowState 已回到 Normal 才补得回来); 在这里补会因窗口仍是 Maximized 被跳过, 退全屏后就没动画了。
 
-            // 退出全屏后 libvlc 会按新尺寸重建 vout, 其中的 `Static` 子窗口是新的, 旧窗口上的近黑类背景刷随之消失,
-            // 视频区边缘会重新露出白色。这里必须重刷一次(与起播后同一个入口, 见 ApplyHwndHostLetterboxBackground)。
-            StartVideoBackdropFix();
             // 根网格底色还给主题(与 ApplyChrome 同理: 缩回过程露出的边角要主题色)。
             // 键必须是 PlayerPageBackgroundBrush 而不是 AppBackgroundBrush: 后者在云母/亚克力下是
             // "壁纸色调 + 半透明", 而播放器窗口已不申请材质, 用它会让退全屏后背景页变成特殊材质。

@@ -1386,24 +1386,36 @@ public partial class PlayerWindow : FluentWindow
             AudioTrackPopup.IsOpen = false;
     }
 
+    internal static string FormatEffectiveAudioRouteStatus(
+        string? baseStatus,
+        bool rebuildInFlight,
+        bool switchingAudioTrack,
+        int pendingAudioTrackId)
+    {
+        var status = baseStatus ?? string.Empty;
+        if (rebuildInFlight)
+            return string.IsNullOrEmpty(status) ? "音轨重建中…" : $"{status} · 重建中…";
+        if (switchingAudioTrack && pendingAudioTrackId > 0)
+            return string.IsNullOrEmpty(status) ? "切换中…" : $"{status} · 切换中…";
+        return status;
+    }
+
     private void UpdateAudioRouteStatusText()
     {
         if (AudioRouteStatusText == null) return;
         var snap = EngineSnapshot;
         var status = AudioTrackMenuPolicy.FormatRouteStatus(
             snap?.ActiveAudioRoute, snap?.AudioRouteBadge, snap?.CurrentAo);
-        if (_audioTrackRebuildInFlight)
-            status = string.IsNullOrEmpty(status) ? "音轨重建中…" : $"{status} · 重建中…";
-        else if (_switchingAudioTrack && _pendingAudioTrackId > 0)
-            status = string.IsNullOrEmpty(status) ? "切换中…" : $"{status} · 切换中…";
-        AudioRouteStatusText.Text = status;
+        AudioRouteStatusText.Text = FormatEffectiveAudioRouteStatus(
+            status, _audioTrackRebuildInFlight, _switchingAudioTrack, _pendingAudioTrackId);
     }
 
     private void ApplyAudioRouteStatusText(string statusText, int epoch)
     {
         if (_closing || epoch != _mediaEpoch) return;
         if (AudioRouteStatusText != null)
-            AudioRouteStatusText.Text = statusText;
+            AudioRouteStatusText.Text = FormatEffectiveAudioRouteStatus(
+                statusText, _audioTrackRebuildInFlight, _switchingAudioTrack, _pendingAudioTrackId);
     }
 
     private void CancelPendingAudioTrackSwitch()
@@ -1665,6 +1677,7 @@ public partial class PlayerWindow : FluentWindow
                 return;
             if (!stopped)
             {
+                HideLoading();
                 ShowFail(PlayerKernelHungText);
                 FillAudioTrackMenu(_currentAudioId);
                 return;
