@@ -361,4 +361,30 @@ public sealed class VideoQualityHotSwitchTests
         host.Interrupter.ReadRequest();
         Assert.Equal(0, staging1.Interrupter.InvokeShouldInterrupt());
     }
+
+    private sealed class StubExternalAudioClock(bool isActive, long positionTicks) : IExternalAudioClock
+    {
+        public bool IsActive { get; set; } = isActive;
+        public bool IsDiscontinuous { get; set; }
+        public double PlaybackRate { get; set; } = 1.0;
+        public long GetPositionTicks() => positionTicks;
+    }
+
+    [Fact]
+    public void Player_ResolveHotSwitchLiveClockTicks_PrefersActiveNonNegativeExternalClock()
+    {
+        long curTime = 12_340L * 10_000;
+
+        // 外置时钟为空 / 非活跃 / 返回负值时均回退 curTime（负 curTime 钳制为 0）
+        Assert.Equal(curTime, Player.ResolveHotSwitchLiveClockTicks(null, curTime));
+        Assert.Equal(0, Player.ResolveHotSwitchLiveClockTicks(null, -500));
+        Assert.Equal(curTime, Player.ResolveHotSwitchLiveClockTicks(new StubExternalAudioClock(false, 99_000L * 10_000), curTime));
+        Assert.Equal(curTime, Player.ResolveHotSwitchLiveClockTicks(new StubExternalAudioClock(true, -1), curTime));
+        Assert.Equal(0, Player.ResolveHotSwitchLiveClockTicks(new StubExternalAudioClock(true, -100), -500));
+
+        // 活跃外置时钟返回 0 或正值时优先采用外置时钟位置
+        Assert.Equal(0, Player.ResolveHotSwitchLiveClockTicks(new StubExternalAudioClock(true, 0), curTime));
+        long extPos = 15_678L * 10_000;
+        Assert.Equal(extPos, Player.ResolveHotSwitchLiveClockTicks(new StubExternalAudioClock(true, extPos), curTime));
+    }
 }
